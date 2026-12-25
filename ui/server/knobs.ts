@@ -2,7 +2,7 @@
 // so comments, order and formatting stay as the operator left them.
 import { availableParallelism } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { isScalar, parse, parseDocument } from "yaml";
+import { isMap, isScalar, parse, parseDocument } from "yaml";
 import type { Knob } from "../shared/contract.ts";
 import type { CountySettings, SharedSettings } from "./fleet.ts";
 
@@ -128,8 +128,13 @@ export function edit(text: string, edits: Edit[]): string {
   for (const { path, value: given } of edits) {
     const value = given === "unlimited" ? false : given;
     const node = doc.getIn(path, true);
-    if (value === null) doc.deleteIn(path);
-    else {
+    if (value === null) {
+      doc.deleteIn(path);
+      const parent = path.slice(0, -1);
+      const left = doc.getIn(parent);
+      if (parent.at(-1) === "pacing" && isMap(left) && !left.items.length)
+        doc.deleteIn(parent);
+    } else {
       if (isScalar(node) && node.range)
         places.push({
           from: node.range[0],
@@ -154,9 +159,12 @@ export function edit(text: string, edits: Edit[]): string {
     }
   }
   // Keys appear or go away: written in the style the file has already.
+  // ponytail: one style for all brackets; "{ a: 1 }" beside "[a]" gets "[ a ]".
   return doc.toString({
     lineWidth: 0,
     indentSeq: !/^( *)[^\s#-].*:\n\1- /m.test(text),
-    flowCollectionPadding: !/\{[^\s}]/.test(text),
+    flowCollectionPadding: !(/\{/.test(text) ? /\{[^\s}]/ : /\[[^\s\]]/).test(
+      text,
+    ),
   });
 }

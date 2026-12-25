@@ -187,7 +187,7 @@ function PublishCount() {
   const active =
     useLive("publishing")?.groups.filter((g) => isWorking(g.phase)).length ?? 0;
   return (
-    <span className={pill(active, "bg-sidebar-border")}>
+    <span className={pill(active, "bg-sidebar-border text-sidebar-foreground")}>
       {active}
       <span className="sr-only"> in progress</span>
     </span>

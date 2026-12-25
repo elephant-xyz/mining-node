@@ -42,6 +42,9 @@ function split(parts: StoragePart[], by: By) {
     .toSorted((a, b) => b.bytes - a.bytes);
 }
 
+/** On a phone a long name must not push the numbers out of sight. */
+const NAME = "text-left wrap-anywhere max-md:w-32 max-md:whitespace-normal";
+
 /** Who uses the space, one column per stage. */
 export function Breakdown({ parts, by }: { parts: StoragePart[]; by: By }) {
   const rows = split(parts, by);
@@ -88,16 +91,16 @@ function Row({ row, by, most }: { row: RowData; by: By; most: number }) {
             type="button"
             aria-expanded={open}
             onClick={() => setOpen(!open)}
-            className="flex h-9 w-full items-center gap-1 pointer-coarse:h-11 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+            className="flex min-h-9 w-full items-center gap-1 pointer-coarse:min-h-11 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
           >
             <ChevronRightIcon
               aria-hidden="true"
               className={cn(
-                "size-4 text-muted-foreground transition-transform motion-reduce:transition-none",
+                "size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none",
                 open && "rotate-90",
               )}
             />
-            {name(row.key)}
+            <span className={NAME}>{name(row.key)}</span>
           </button>
         </th>
         <Numbers row={row} most={most} />
@@ -114,7 +117,7 @@ function InsideRow({ row, by, most }: { row: RowData; by: By; most: number }) {
   return (
     <tr className="bg-background">
       <th scope="row" className="py-1.5 pr-3 pl-7 text-left font-normal">
-        {name(row.key)}
+        <div className={NAME}>{name(row.key)}</div>
       </th>
       <Numbers row={row} most={most} />
     </tr>

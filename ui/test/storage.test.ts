@@ -202,6 +202,7 @@ test("shows what takes the space, again after a restart", async (t) => {
   assert.ok(Math.abs(seen.disk.total - used - seen.disk.free) <= 50e6);
   assert.equal(seen.disk.free % 100e6, 0);
   assert.ok(Math.abs(Date.now() - seen.measuredAt) < 60_000);
+  assert.equal(seen.unmeasured, 0);
 
   // The old folders are not read again within a day, only remembered.
   const older = (s: { parts: StoragePart[] }) =>

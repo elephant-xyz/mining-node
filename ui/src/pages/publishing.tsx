@@ -11,7 +11,7 @@ import { PhaseMark } from "@/components/status";
 import { Ago, Clock, Roughly, Since, Until } from "@/components/time";
 import { Track } from "@/components/track";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isWorking, PHASE_NAMES, PHASES } from "@/lib/county";
+import { isMoving, PHASE_NAMES, PHASES } from "@/lib/county";
 import {
   byteRate,
   bytes,
@@ -27,8 +27,7 @@ import { cn } from "@/lib/utils";
 type Filter = "all" | "moving" | "review" | "stuck";
 const FILTERS: Record<Filter, (g: PublishGroup) => boolean> = {
   all: () => true,
-  moving: (g) =>
-    isWorking(g.phase) || g.phase === "queued" || g.phase === "upload-queued",
+  moving: isMoving,
   review: (g) => g.pr !== null,
   stuck: (g) => g.phase === "blocked" || g.phase === "failed",
 };
@@ -428,7 +427,9 @@ function Recent({ events }: { events: PublishEvent[] }) {
                     <Name group={e} />
                   </td>
                   <td className="text-right">
-                    {e.records === null ? null : `${count(e.records)} records`}
+                    {e.records === null
+                      ? null
+                      : `${count(e.records)} ${e.records === 1 ? "record" : "records"}`}
                   </td>
                   <td className="text-right">
                     {e.bytes === null ? null : bytes(e.bytes)}

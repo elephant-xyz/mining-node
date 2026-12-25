@@ -76,6 +76,8 @@ function path(
   y: (v: number) => number,
   floor?: (i: number) => number,
 ) {
+  // Alone it would be a line without a length.
+  const half = Math.max(4, x(1) - x(0)) / 2;
   const runs: number[][] = [];
   values.forEach((v, i) => {
     if (v === null) return;
@@ -84,13 +86,17 @@ function path(
   });
   return runs
     .map((run) => {
-      const top = run
-        .map((i) => `${x(i).toFixed(1)},${y(values[i]!).toFixed(1)}`)
+      const points =
+        run.length > 1
+          ? run.map((i) => ({ i, at: x(i) }))
+          : [-half, half].map((by) => ({ i: run[0]!, at: x(run[0]!) + by }));
+      const top = points
+        .map(({ i, at }) => `${at.toFixed(1)},${y(values[i]!).toFixed(1)}`)
         .join("L");
       if (!floor) return `M${top}`;
-      const back = run
+      const back = points
         .toReversed()
-        .map((i) => `${x(i).toFixed(1)},${floor(i).toFixed(1)}`)
+        .map(({ i, at }) => `${at.toFixed(1)},${floor(i).toFixed(1)}`)
         .join("L");
       return `M${top}L${back}Z`;
     })
@@ -144,6 +150,14 @@ function Plot({
 
   const time = (at: number) => x((at - from) / step);
   const until = from + (length - (shape === "bars" ? 0 : 1)) * step;
+  const labels = timeTicks(from, until, (right - LEFT) / 80)
+    .map(({ at, label }) => ({
+      at,
+      label,
+      x: Math.min(time(at), right - 16),
+    }))
+    // The last one is moved in and may meet its neighbour.
+    .filter((l, i, all) => i !== all.length - 2 || all[i + 1]!.x - l.x > 45);
 
   const seek = (clientX: number, box: DOMRect) =>
     setAt(
@@ -212,10 +226,10 @@ function Plot({
               </text>
             </g>
           ))}
-          {timeTicks(from, until, (right - LEFT) / 80).map(({ at, label }) => (
+          {labels.map(({ at, label, x }) => (
             <text
               key={at}
-              x={Math.min(time(at), right - 16)}
+              x={x}
               y={height - 4}
               textAnchor="middle"
               className="fill-muted-foreground text-[11px]"

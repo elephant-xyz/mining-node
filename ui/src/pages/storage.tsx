@@ -14,7 +14,7 @@ import { Panel } from "@/components/panel";
 import { Page } from "@/components/shell";
 import { Ago } from "@/components/time";
 import { Skeleton } from "@/components/ui/skeleton";
-import { bytes, percent } from "@/lib/format";
+import { bytes, count, percent } from "@/lib/format";
 import { useLive } from "@/lib/live";
 import { useParam } from "@/lib/router";
 import { linesOf, useHistory } from "@/lib/series";
@@ -67,6 +67,15 @@ function Content({ storage }: { storage: Storage }) {
           </>
         }
       >
+        {storage.unmeasured ? (
+          <p role="status" className="px-4 pb-2 text-muted-foreground">
+            Still measuring{" "}
+            {storage.unmeasured === 1
+              ? "one folder"
+              : `${count(storage.unmeasured)} folders`}
+            . Until then they count as everything else.
+          </p>
+        ) : null}
         <Breakdown key={by} parts={parts} by={by} />
       </Panel>
       <div className="grid gap-3 md:grid-cols-2">

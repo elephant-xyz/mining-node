@@ -59,6 +59,13 @@ publish:
     "retryMs: 5000\nstate: AZ\n",
   );
   assert.equal(
+    edit("groups: [a]\npacing: {minGapMs: 5}\n", [
+      { path: ["pacing", "minGapMs"], value: null },
+      { path: ["retryMs"], value: 5000 },
+    ]),
+    "groups: [a]\nretryMs: 5000\n",
+  );
+  assert.equal(
     edit("publishConcurrency: 1\n", [
       { path: ["publishConcurrency"], value: "unlimited" },
     ]),

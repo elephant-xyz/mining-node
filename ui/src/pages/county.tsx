@@ -193,7 +193,7 @@ function Kept({ parts }: { parts: StoragePart[] | undefined }) {
     <Panel title="Mining Is Stopped">
       <p className="px-4 pb-3">
         {parts
-          ? `${count(files("Downloads"))} downloads and ${count(files("Transformed records"))} transformed records are on the disk. After a start the county goes on from there.`
+          ? `${count(files("Transformed records"))} transformed records are on the disk, and ${count(files("Downloads"))} downloads that are not cleaned up yet. After a start the county goes on from there.`
           : "Counting what is on the disk…"}
       </p>
     </Panel>

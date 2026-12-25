@@ -7,6 +7,7 @@ import { apply } from "../../shared/patch.ts";
 import {
   finished,
   isDone,
+  isMoving,
   PHASE_NAMES,
   standing,
   summarize,
@@ -284,13 +285,7 @@ function draw() {
   const ends = open.flatMap((c) => c.etaAt ?? []);
   const left = (at: number) =>
     at - pipeline.at > YEAR ? "> 1 y" : roughly(at - pipeline.at);
-  const inLine = groups.filter(
-    (g) =>
-      !g.dryRun &&
-      ["queued", "reading", "building", "upload-queued", "uploading"].includes(
-        g.phase,
-      ),
-  ).length;
+  const inLine = groups.filter((g) => !g.dryRun && isMoving(g)).length;
 
   const head = (i: number, figure: string, note: string) => {
     text(heads[i]!.figure, figure);

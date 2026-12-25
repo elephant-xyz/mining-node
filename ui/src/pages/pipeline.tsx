@@ -21,6 +21,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   finished,
   isDone,
+  isMoving,
   isWorking,
   PHASE_NAMES,
   refused,
@@ -105,8 +106,7 @@ function Heads({
 }) {
   const storage = useLive("storage");
   const sources = counties.flatMap((c) => c.sources);
-  const inPhase = (...phases: PublishGroup["phase"][]) =>
-    groups.filter((g) => !g.dryRun && phases.includes(g.phase)).length;
+  const inLine = groups.filter((g) => !g.dryRun && isMoving(g)).length;
   const open = sources.filter((s) => !s.complete).length;
   const { prepare, transform, upload, publish } = totals;
   return (
@@ -149,10 +149,7 @@ function Heads({
         stage="upload"
         figure={short(upload.lastDay)}
         unit="in 24 h"
-        notes={[
-          `${inPhase("queued", "reading", "building", "upload-queued", "uploading")} in line`,
-          space(storage, "upload"),
-        ]}
+        notes={[`${inLine} in line`, space(storage, "upload")]}
       />
       <Head
         stage="publish"
@@ -427,7 +424,7 @@ const CountyRow = memo(function CountyRow({
               <HealthMark health={health} />
             </div>
             <div
-              className="h-4 truncate text-xs leading-4 text-muted-foreground max-lg:h-auto max-lg:min-h-4 max-lg:whitespace-normal lg:pointer-coarse:line-clamp-2 lg:pointer-coarse:h-auto lg:pointer-coarse:whitespace-normal"
+              className="h-4 truncate text-xs leading-4 text-muted-foreground max-lg:h-auto max-lg:min-h-4 max-lg:whitespace-normal lg:pointer-coarse:line-clamp-2 lg:pointer-coarse:h-auto lg:pointer-coarse:wrap-anywhere lg:pointer-coarse:whitespace-normal"
               title={note ?? undefined}
             >
               {county.etaAt ? (
@@ -835,7 +832,9 @@ function GroupLine({
           </div>
         ) : null}
         {p?.error ? (
-          <div className={cn("hidden text-xs pointer-coarse:block", ERROR)}>
+          <div
+            className={cn("hidden text-xs pointer-coarse:line-clamp-3", ERROR)}
+          >
             {readable(p.error)}
           </div>
         ) : null}

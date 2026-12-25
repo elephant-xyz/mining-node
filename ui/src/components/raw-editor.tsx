@@ -114,13 +114,15 @@ export function RawEditor({
     ) : (
       <Skeleton className="m-4 h-96" />
     );
-  const change = (next: string) =>
+  const change = (next: string) => {
+    setRefusal(null);
     setDraft(
       name,
       next === data.text
         ? null
         : { text: next, etag: draft?.etag ?? data.etag },
     );
+  };
   const save = async (apply: boolean) => {
     setBusy(true);
     try {

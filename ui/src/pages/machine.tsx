@@ -120,7 +120,7 @@ function Now({ machine }: { machine: Machine | undefined }) {
             <tr className="text-right text-xs text-muted-foreground">
               <th className="w-32 py-1.5 text-left font-normal">Program</th>
               <th className="px-2 font-normal">CPU cores</th>
-              <th className="w-31 px-2 font-normal">Memory</th>
+              <th className="w-36 px-2 font-normal">Memory</th>
               <th className="px-2 font-normal">Received</th>
               <th className="px-2 font-normal">Sent</th>
               <th className="px-2 font-normal">Disk read</th>

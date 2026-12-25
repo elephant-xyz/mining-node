@@ -14,6 +14,13 @@ const add = <T>(items: T[], of: (item: T) => number | null) =>
 const addKnown = <T>(items: T[], of: (item: T) => number | null) =>
   items.some((item) => of(item) !== null) ? add(items, of) : null;
 
+/** The last end, or null when one of them cannot be told. */
+const latest = (ends: (number | null)[]) =>
+  ends.reduce<number | null>(
+    (last, at) => (last === null || at === null ? null : Math.max(last, at)),
+    ends.length ? 0 : null,
+  );
+
 const DAY = 86_400_000;
 /** How much of its work a source has done, 0 to 1, or null when unknowable. */
 export function sourceShare(s: Source): number | null {
@@ -49,10 +56,10 @@ export function sumTransforms(groups: Group[]): Group["transform"] {
     active: of("active"),
     upstream: addKnown(groups, (g) => g.transform.upstream),
     perMinute: addKnown(groups, (g) => g.transform.perMinute),
-    etaAt: groups.reduce<number | null>(
-      (last, { transform: { etaAt } }) =>
-        etaAt === null ? last : Math.max(last ?? 0, etaAt),
-      null,
+    etaAt: latest(
+      groups
+        .filter(({ transform: t }) => t.waiting > 0 || t.etaAt !== null)
+        .map((g) => g.transform.etaAt),
     ),
   };
 }
@@ -73,9 +80,8 @@ export function summarize(county: County, publishing: PublishGroup[]) {
         : null,
     prepareShare: shares.length ? add(shares, (s) => s) / shares.length : null,
     preparePerMinute: addKnown(sources, (s) => s.perMinute),
-    prepareEtaAt: sources.reduce<number | null>(
-      (last, { etaAt }) => (etaAt === null ? last : Math.max(last ?? 0, etaAt)),
-      null,
+    prepareEtaAt: latest(
+      sources.filter((s) => !s.complete).map((s) => s.etaAt),
     ),
     retrying: add(sources, (s) => s.retrying),
     active: add(sources, (s) => s.active),
@@ -160,3 +166,12 @@ export const PHASE_NAMES: Record<PublishPhase, string> = {
 /** Work is going on right now. */
 export const isWorking = (phase: PublishPhase) =>
   ["uploading", "building", "proposing", "reading"].includes(phase);
+/** Being published or in a line for it. A failed one may be in line again. */
+export const isMoving = ({
+  phase,
+  position,
+}: Pick<PublishGroup, "phase" | "position">) =>
+  isWorking(phase) ||
+  phase === "queued" ||
+  phase === "upload-queued" ||
+  position !== null;

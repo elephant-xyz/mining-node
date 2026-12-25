@@ -294,6 +294,8 @@ export type Storage = {
   };
   /** When the oldest part was last measured. */
   measuredAt: Millis;
+  /** Folders nobody has looked into yet; the page counts them as the rest. */
+  unmeasured: number;
   /**
    * Flat on purpose: the page adds it up by stage, county, part or kind. The
    * keys only name a part, so that a new one does not move the others.

@@ -216,6 +216,10 @@ export const storage = Layer.effectDiscard(
         at: Date.now(),
         disk: { total, free: visible, ...limitsOf(now?.shared) },
         measuredAt: Math.min(ranAt, ...read.map(({ known }) => known.at)),
+        unmeasured:
+          flat.filter(({ place }) => !samples.has(place.path)).length +
+          deep.length -
+          read.length,
         // Across two disks the rest cannot be told.
         parts: addUp(measured, oneDisk ? total - free : 0),
       };

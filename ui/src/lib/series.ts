@@ -138,6 +138,8 @@ export const OUTCOME_METRICS: Metric[] = OUTCOMES.map(([metric]) => metric);
 /** Share of finished records that were refused or failed, in percent. */
 export function refusedShare(
   history: History | undefined,
+  /** Nothing is told of the time before. */
+  since = 0,
 ): ChartData | undefined {
   if (!history) return undefined;
   const of = (key: Metric) =>
@@ -155,7 +157,7 @@ export function refusedShare(
         color: "var(--warning)",
         values: Array.from({ length }, (_, i) => {
           const total = sum(all.map((v) => v[i] ?? null));
-          return total
+          return total && history.from + (i + 1) * history.step > since
             ? (sum(bad.map((v) => v[i] ?? null)) / total) * 100
             : null;
         }),

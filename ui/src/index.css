@@ -290,3 +290,14 @@
     animation: none !important;
   }
 }
+/* In index.html until the script is here; a fast line never sees it. */
+.first {
+  padding: 1rem;
+  color: var(--muted-foreground);
+  animation: 0s 0.4s both first;
+}
+@keyframes first {
+  from {
+    visibility: hidden;
+  }
+}

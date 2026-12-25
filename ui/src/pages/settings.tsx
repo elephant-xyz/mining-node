@@ -57,7 +57,8 @@ export function SettingsPage() {
         </div>
       ) : (
         <div
-          className="grid gap-3 md:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[19rem_minmax(0,1fr)]"
+          // The page's end stays below the screen, or it would jump.
+          className="grid min-h-dvh content-start gap-3 md:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[19rem_minmax(0,1fr)]"
           aria-busy="true"
         >
           <Skeleton className="h-96" />

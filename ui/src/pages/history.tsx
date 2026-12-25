@@ -68,6 +68,11 @@ export function HistoryPage() {
   const lines = (history: typeof done, keys: string[]) =>
     all ? biggest(history.data, label, keys) : undefined;
 
+  // Free space is only known for the time the dashboard was there.
+  const known = free.data?.series[0]?.values.findIndex((v) => v !== null) ?? 0;
+  const since =
+    free.data && known > 0 ? free.data.from + known * free.data.step : 0;
+
   return (
     <Page
       title="History"
@@ -82,6 +87,13 @@ export function HistoryPage() {
       }
     >
       <Unread />
+      {since ? (
+        <p className="mb-3 text-muted-foreground">
+          The dashboard was installed during this time. Records rejected before
+          that are shown when they were last tried, and their share is not
+          known.
+        </p>
+      ) : null}
       <div className="grid gap-3 md:grid-cols-2">
         <Chart
           title="Prepared"
@@ -108,7 +120,7 @@ export function HistoryPage() {
           title="Rejected or Failed"
           aside="share of finished records"
           shape="lines"
-          data={refusedShare(outcomes.data)}
+          data={refusedShare(outcomes.data, since)}
           format={share}
         />
         <Chart

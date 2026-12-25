@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { County, Source } from "../shared/contract.ts";
-import { isDone, sourceShare } from "../src/lib/county.ts";
+import type { County, PublishGroup, Source } from "../shared/contract.ts";
+import { isDone, isMoving, sourceShare, summarize } from "../src/lib/county.ts";
 import { roughly } from "../src/lib/format.ts";
 
 test("a walk through dates counts the days behind it, and all at the end", () => {
@@ -39,4 +39,21 @@ test("an estimate promises no minutes and no years", () => {
       s.replaceAll(/(\d) /g, "$1\u00a0"),
     ),
   );
+});
+
+test("a county ends with its last source, and nobody knows when one is unknown", () => {
+  const end = (...sources: Partial<Source>[]) =>
+    summarize({ sources, groups: [] } as unknown as County, []).prepareEtaAt;
+  const done = { complete: true, etaAt: null };
+  assert.equal(end({ etaAt: 5 }, { etaAt: 9 }, done), 9);
+  assert.equal(end({ etaAt: 5 }, { etaAt: null }, done), null);
+  assert.equal(end(done), null);
+});
+
+test("a failed group with a place in line is in line", () => {
+  const group = (phase: PublishGroup["phase"], position: number | null) =>
+    isMoving({ phase, position });
+  assert.equal(group("failed", 3), true);
+  assert.equal(group("failed", null), false);
+  assert.equal(group("queued", null), true);
 });
