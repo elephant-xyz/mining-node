@@ -3239,7 +3239,7 @@ test("a build reads its packed base directly if elephant-cli can", async (t) => 
   // The base is as it was after a build that dies.
   await p.seed("200", big("200"));
   p.faults.crashAt = "hash+";
-  await p.run();
+  assert.match((await p.run()).error!, /crash/);
   assert.deepEqual(await cars(), [packed]);
   delete p.faults.crashAt;
   const second = await p.run();
