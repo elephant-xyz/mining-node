@@ -629,7 +629,12 @@ test("nothing moves while another node owns the county", async (t) => {
 test("a finished join is used after a restart, and a damaged or unfinished one is made again", async (t) => {
   type Damage = (args: string[]) => Promise<unknown>;
   const cases: [string, number, Damage | undefined][] = [
-    ["finished", 1, undefined],
+    [
+      "finished, and Finder looked at it",
+      1,
+      (a) =>
+        writeFile(join(cliFlag(a, "--output"), "records", ".DS_Store"), "x"),
+    ],
     [
       "without one of its ZIPs",
       2,

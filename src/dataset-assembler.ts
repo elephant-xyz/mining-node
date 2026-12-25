@@ -540,13 +540,10 @@ async function verifyAssembledIndex(
 }
 
 async function countAssembledZips(outDir: string): Promise<number> {
-  const records = join(outDir, "records");
-  let count = 0;
-  for (const dir of await readdir(records).catch(() => []))
-    count += (await readdir(join(records, dir))).filter((name) =>
-      name.endsWith(".zip"),
-    ).length;
-  return count;
+  const files = await readdir(join(outDir, "records"), {
+    recursive: true,
+  }).catch(() => []);
+  return files.filter((name) => name.endsWith(".zip")).length;
 }
 
 async function writeAssemblyManifestFromPages(
