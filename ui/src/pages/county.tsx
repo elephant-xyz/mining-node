@@ -47,7 +47,7 @@ export function CountyPage({ name }: { name: string }) {
         <Link
           to="/"
           direction="nav-back"
-          className="-ml-1 inline-flex h-7 items-center gap-1 rounded-md px-1 text-muted-foreground hover:text-foreground"
+          className="-ml-1 inline-flex h-7 items-center pointer-coarse:h-11 gap-1 rounded-md px-1 text-muted-foreground hover:text-foreground"
         >
           <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
           Pipeline
@@ -77,9 +77,9 @@ function Content({ county }: { county: County }) {
     (g) => g.county === county.name,
   );
   const problems = useLive("problems");
-  const storage = useLive("storage")?.parts.filter(
-    (p) => p.county === county.name,
-  );
+  const disk = useLive("storage");
+  const storage =
+    disk && Object.values(disk.parts).filter((p) => p.county === county.name);
   const { canChange } = useSession();
   const { health, note } = standing(county, publishing ?? []);
   // Of a problem that several counties share, only what is about this one.
@@ -104,10 +104,7 @@ function Content({ county }: { county: County }) {
             </h1>
           </ViewTransition>
           <HealthMark health={health} />
-          <p
-            className="truncate text-muted-foreground max-sm:basis-full"
-            title={note ?? undefined}
-          >
+          <p className="text-muted-foreground max-sm:basis-full">
             {county.etaAt ? (
               <>
                 <span className="inline-block first-letter:uppercase">
@@ -119,7 +116,7 @@ function Content({ county }: { county: County }) {
             {county.running ? note : "Stopped"}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 pointer-coarse:gap-8">
           {canChange ? (
             <Link
               to={`/settings?file=${county.name}&view=raw`}
@@ -280,10 +277,9 @@ function SourceRow({ source: s }: { source: Source }) {
         </div>
         <div
           className={cn(
-            "max-w-72 truncate text-xs text-muted-foreground",
-            s.error && "text-warning",
+            "max-w-72 text-xs text-muted-foreground",
+            s.error && "break-words whitespace-normal text-warning",
           )}
-          title={s.error ?? undefined}
         >
           {s.pausedUntil ? (
             <>
@@ -333,6 +329,9 @@ function Transform({ groups }: { groups: Group[] }) {
           <thead className={table.head}>
             <tr className="text-right">
               <th className="text-left">Data group</th>
+              {/* What tells how it goes is in sight on a phone too. */}
+              <th>Time left, estimated</th>
+              <th>Rejected or failed</th>
               <th>Waiting</th>
               <th>Rate</th>
               <th>Done</th>
@@ -340,8 +339,6 @@ function Transform({ groups }: { groups: Group[] }) {
               <th>Rejected</th>
               <th>Failed validation</th>
               <th>Errors</th>
-              <th>Rejected or failed</th>
-              <th>Time left, estimated</th>
             </tr>
           </thead>
           <tbody className={table.body}>
@@ -350,13 +347,9 @@ function Transform({ groups }: { groups: Group[] }) {
               return (
                 <tr key={key} className="text-right align-top">
                   <Named name={name} note={sources.join(", ")} />
-                  <td>{count(t.waiting + t.retrying)}</td>
-                  <td className="whitespace-nowrap">{rate(t.perMinute)}</td>
-                  <td>{count(t.done)}</td>
-                  <td>{count(t.skipped)}</td>
-                  <td>{count(t.rejected)}</td>
-                  <td>{count(t.invalid)}</td>
-                  <td>{count(t.errored)}</td>
+                  <td className="whitespace-nowrap">
+                    {t.etaAt ? <Roughly at={t.etaAt} /> : "–"}
+                  </td>
                   <td
                     className={cn(
                       bad / finished(t) > 0.05 && "font-medium text-warning",
@@ -364,9 +357,13 @@ function Transform({ groups }: { groups: Group[] }) {
                   >
                     {percent(bad, finished(t))}
                   </td>
-                  <td className="whitespace-nowrap">
-                    {t.etaAt ? <Roughly at={t.etaAt} /> : "–"}
-                  </td>
+                  <td>{count(t.waiting + t.retrying)}</td>
+                  <td className="whitespace-nowrap">{rate(t.perMinute)}</td>
+                  <td>{count(t.done)}</td>
+                  <td>{count(t.skipped)}</td>
+                  <td>{count(t.rejected)}</td>
+                  <td>{count(t.invalid)}</td>
+                  <td>{count(t.errored)}</td>
                 </tr>
               );
             })}
@@ -395,7 +392,7 @@ function Past({ county }: { county: string }) {
       <div className="mt-2 mb-2 flex justify-end">
         <RangeChoice value={range} onChange={setRange} />
       </div>
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-3 md:grid-cols-2">
         <Chart
           title="Prepared"
           aside="records per hour"

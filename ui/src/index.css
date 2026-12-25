@@ -210,6 +210,22 @@
   }
 }
 
+/* Scrolls sideways, with a shade at every edge that hides something: a phone
+   shows no scrollbar. The first two layers move along and cover the shades. */
+@utility scroll-x {
+  overflow-x: auto;
+  --shade: color-mix(in oklch, var(--foreground) 22%, transparent);
+  background:
+    linear-gradient(to right, var(--card) 40%, transparent) left / 2.5rem 100%
+      no-repeat local,
+    linear-gradient(to left, var(--card) 40%, transparent) right / 2.5rem 100%
+      no-repeat local,
+    linear-gradient(to right, var(--shade), transparent) left / 0.75rem 100%
+      no-repeat,
+    linear-gradient(to left, var(--shade), transparent) right / 0.75rem 100%
+      no-repeat var(--card);
+}
+
 /* Keeps what runs from edge to edge clear of a notch at its sides. */
 @utility px-safe {
   padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);

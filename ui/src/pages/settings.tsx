@@ -47,7 +47,7 @@ export function SettingsPage() {
         </p>
       ) : null}
       {data && file ? (
-        <div className="grid items-start gap-3 lg:grid-cols-[19rem_minmax(0,1fr)]">
+        <div className="grid items-start gap-3 md:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[19rem_minmax(0,1fr)]">
           <Files files={data} chosen={file.name} onChoose={setName} />
           <File key={file.name} file={file} />
         </div>
@@ -57,7 +57,7 @@ export function SettingsPage() {
         </div>
       ) : (
         <div
-          className="grid gap-3 lg:grid-cols-[19rem_minmax(0,1fr)]"
+          className="grid gap-3 md:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[19rem_minmax(0,1fr)]"
           aria-busy="true"
         >
           <Skeleton className="h-96" />
@@ -82,7 +82,7 @@ function Files({
   const find = text.trim().toLowerCase();
   const shown = files.filter((f) => f.title.toLowerCase().includes(find));
   return (
-    <Panel title="Files" className="lg:sticky lg:top-16">
+    <Panel title="Files" className="md:sticky md:top-16">
       <div className="border-t p-2">
         <Input
           type="search"
@@ -95,14 +95,14 @@ function Files({
           className="h-8"
         />
       </div>
-      <ul className="max-h-56 overflow-y-auto overscroll-contain px-2 pb-2 lg:max-h-[calc(100dvh-13rem)]">
+      <ul className="max-h-56 overflow-y-auto overscroll-contain px-2 pb-2 md:max-h-[calc(100dvh-13rem)]">
         {shown.map((f) => (
           <li key={f.name}>
             <button
               type="button"
               aria-current={f.name === chosen ? "true" : undefined}
               onClick={() => onChoose(f.name)}
-              className="flex w-full items-baseline justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none aria-[current]:bg-accent aria-[current]:font-medium aria-[current]:text-accent-foreground"
+              className="flex w-full items-baseline justify-between gap-3 rounded-md px-2 py-1.5 text-left pointer-coarse:py-3 hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none aria-[current]:bg-accent aria-[current]:font-medium aria-[current]:text-accent-foreground"
             >
               <span className="truncate">{f.title}</span>
               <Mark file={f} unsaved={drafts.has(f.name)} />

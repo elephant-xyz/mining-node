@@ -53,13 +53,14 @@ export function Breakdown({ parts, by }: { parts: StoragePart[]; by: By }) {
             <th className="w-1/4 text-left">
               {BY.find(([k]) => k === by)![1]}
             </th>
+            {/* The one that counts is in sight on a phone too. */}
+            <th>Total</th>
             <th className="w-1/4 max-md:hidden">
               <span className="sr-only">Share</span>
             </th>
             {PARTS_OF_DISK.map(([stage, name]) => (
               <th key={stage}>{name}</th>
             ))}
-            <th>Total</th>
             <th>Files</th>
           </tr>
         </thead>
@@ -87,7 +88,7 @@ function Row({ row, by, most }: { row: RowData; by: By; most: number }) {
             type="button"
             aria-expanded={open}
             onClick={() => setOpen(!open)}
-            className="flex h-9 w-full items-center gap-1 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+            className="flex h-9 w-full items-center gap-1 pointer-coarse:h-11 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
           >
             <ChevronRightIcon
               aria-hidden="true"
@@ -131,6 +132,15 @@ function Numbers({ row, most }: { row: RowData; most: number }) {
   const estimated = row.parts.some((p) => p.estimated && p.bytes);
   return (
     <>
+      <td className="text-right font-medium">
+        {estimated ? (
+          <span title="Counted from samples">
+            <span aria-hidden="true">≈&thinsp;</span>
+            <span className="sr-only">about </span>
+          </span>
+        ) : null}
+        {bytes(row.bytes)}
+      </td>
       <td className="max-md:hidden" aria-hidden="true">
         <span className="flex h-2 gap-0.5">
           {stages.map(([size, name, color]) =>
@@ -152,15 +162,6 @@ function Numbers({ row, most }: { row: RowData; most: number }) {
           {size ? bytes(size) : null}
         </td>
       ))}
-      <td className="text-right font-medium">
-        {estimated ? (
-          <span title="Counted from samples">
-            <span aria-hidden="true">≈&thinsp;</span>
-            <span className="sr-only">about </span>
-          </span>
-        ) : null}
-        {bytes(row.bytes)}
-      </td>
       <td className="text-right text-muted-foreground">
         {files === null ? null : short(files)}
       </td>

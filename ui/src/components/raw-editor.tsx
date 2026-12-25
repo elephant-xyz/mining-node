@@ -217,7 +217,7 @@ export function RawEditor({
                 </p>
               ) : null}
               {checked?.changes ? <Changes changes={checked.changes} /> : null}
-              <span className="min-w-48 flex-1 text-xs text-muted-foreground max-sm:basis-full max-sm:group-data-typing:hidden">
+              <span className="min-w-48 flex-1 text-xs text-muted-foreground max-sm:basis-full group-data-typing:hidden">
                 {changed
                   ? name
                     ? whatApplyDoes(name)
@@ -231,7 +231,7 @@ export function RawEditor({
                       variant="ghost"
                       size="sm"
                       aria-pressed={showChanges}
-                      className="max-sm:group-data-typing:hidden"
+                      className="group-data-typing:hidden"
                       onClick={() => setShowChanges(!showChanges)}
                     >
                       {showChanges ? "Hide Edits" : "Show Edits"}
@@ -241,7 +241,7 @@ export function RawEditor({
                     variant="outline"
                     size="sm"
                     disabled={busy}
-                    className="max-sm:group-data-typing:hidden"
+                    className="group-data-typing:hidden"
                     onClick={discard}
                   >
                     Discard
@@ -297,7 +297,7 @@ function SaveBar({ children }: { children: ReactNode }) {
         data-save-bar
         data-typing={keyboard > 0 || undefined}
         style={{ bottom: Math.max(0, keyboard - top) }}
-        className="group sticky z-10 flex flex-wrap items-center justify-end gap-2 rounded-b-lg border-t bg-card px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] data-typing:pb-2.5 max-sm:[&>button]:flex-1 pointer-coarse:[&_button]:min-h-11 [@media(max-height:30rem)]:static"
+        className="group sticky z-10 flex flex-wrap items-center justify-end gap-2 rounded-b-lg border-t bg-card px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] data-typing:pb-2.5 max-sm:[&>button]:flex-1 not-data-typing:[@media(max-height:40rem)]:static [@media(max-height:30rem)]:static"
       >
         {children}
       </div>
@@ -312,16 +312,13 @@ function Changes({ changes }: { changes: Change[] }) {
   const [wide] = useState(() => matchMedia("(min-width: 64rem)").matches);
   if (!changes.length)
     return (
-      <p className="w-full text-xs text-muted-foreground max-sm:group-data-typing:hidden">
+      <p className="w-full text-xs text-muted-foreground group-data-typing:hidden">
         The node already runs on these settings. Only comments, order or layout
         differ.
       </p>
     );
   return (
-    <details
-      open={wide}
-      className="w-full text-xs max-sm:group-data-typing:hidden"
-    >
+    <details open={wide} className="w-full text-xs group-data-typing:hidden">
       <summary className="cursor-pointer font-medium pointer-coarse:py-3.5">
         {changes.length === 1
           ? "1 setting changes for the node"

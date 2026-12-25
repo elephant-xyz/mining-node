@@ -36,10 +36,7 @@ export function Track({
             value > 0 ? (
               <span
                 key={tone}
-                className={cn(
-                  "min-w-0.5 transition-[width] duration-500 ease-out motion-reduce:transition-none",
-                  TONES[tone],
-                )}
+                className={cn("min-w-0.5", TONES[tone])}
                 style={{ width: `${Math.min(100, (value / total) * 100)}%` }}
               />
             ) : null,

@@ -191,19 +191,22 @@ Warm neutrals, espresso ink and one green. All values, light and dark, live in `
 - `Page` gives a page its title, its actions on the right, 16px side padding and a 1600px limit. The pipeline alone runs edge to edge. `Title` names the browser tab: page, then node.
 - Every page ends in the same line: the releases and who is looking. It stands at the bottom of the window, or after the content when that is longer. Do not stretch panels to reach it.
 - What runs from edge to edge keeps clear of a notch with `px-safe`; the band and the last line also at the top and the bottom.
-- Panels sit 12px apart, in one column, and in two from 1024px (`lg`).
-- `lg` is the main break. Below it the band takes two rows and its page list scrolls sideways.
+- Panels sit 12px apart, in one column, and in two from 768px (`md`).
+- `lg` is the main break. Below it the band takes two rows: the one with the name scrolls away, the page list stays and scrolls sideways.
+- A phone that is folded or turned keeps its place on the page (`lib/keep-place.ts`).
 - The pipeline's heads, county rows and opened rows share one set of columns (`COLUMNS`). Change it there only.
 
 **The Standing Still Rule.** A page has its final height before its numbers arrive: "–" in a table, "Loading…" in a chart, a `Skeleton` of the real size. A count that comes and goes keeps its place (`invisible`). The room for the scrollbar is always there.
 
-**The Wide Table Rule.** A wide table scrolls sideways inside its panel (`table.wrap`), never the page. Do not drop columns to make it fit.
+**The Wide Table Rule.** A wide table scrolls sideways inside its panel (`table.wrap`), never the page, and a shade at the edge says that there is more. Do not drop columns to make it fit; put the ones that matter most right after the name. One exception: below `md` the data groups are cards, because a list of names without states says nothing.
 
 **The Phone Strip Rule.** Below `lg` a closed county is one compact strip: name, state, one five-part track, and the prepare and transform rates. The five stages appear only when it is opened. Never stack five cells for every county.
 
+**The Finger Rule.** With a finger (`pointer-coarse:`) whatever is pressed is 44px high, icon buttons are 44px wide too, and fields have 16px letters, or an iPhone zooms in. Stop acts at once, so it stands apart from its neighbours. A finger cannot read a `title`: an error must also be on the page as text.
+
 ## Elevation & Depth
 
-Flat. Pages use 1px lines and the step from `--background` to `--card`, no shadows. Only what floats over the page (menu, select, chart readout) has a small shadow. A dialog has a hairline ring and a dimmed page behind it.
+Flat. Pages use 1px lines and the step from `--background` to `--card`, no shadows but the shade at the edge of a wide table. Only what floats over the page (menu, select, chart readout) has a small shadow. A dialog has a hairline ring and a dimmed page behind it.
 
 ## Shapes
 
@@ -231,7 +234,7 @@ Outline, 28px high (`size="sm"`), with an icon if it helps. One filled button at
 
 ### Navigation
 
-One sticky espresso band: mark and node name, pages, CPU, RAM and free disk, theme. A new page goes into `PAGES` in `shell.tsx` and `load` in `App.tsx`. Counts in it are pills of one width.
+One sticky espresso band: mark and node name, pages, CPU, RAM and free disk (on a phone the disk alone), share, theme. Whoever came by a share link sees no addresses and no Settings (`GUEST` in `lib/live.ts`). A new page goes into `PAGES` in `shell.tsx` and `load` in `App.tsx`. Counts in it are pills of one width.
 
 ### Track
 
@@ -247,7 +250,7 @@ One sticky espresso band: mark and node name, pages, CPU, RAM and free disk, the
 
 ### Motion
 
-Going into a county slides forward, coming back slides back. Other pages change at once, like the band: a fade between them reads as blinking. Live numbers never animate; only tracks and core bars glide. Everything respects reduced motion.
+Going into a county slides forward, coming back slides back. Other pages change at once, like the band: a fade between them reads as blinking. Live numbers, tracks, core bars and the icons of running work stand still: something always runs here, and motion without an end costs more than the rest of the page. Only a button that waits for its answer spins. Everything respects reduced motion.
 
 ## Do's and Don'ts
 

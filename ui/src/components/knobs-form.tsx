@@ -158,7 +158,7 @@ export function KnobsForm({
                       return (
                         <td key={key} className="whitespace-nowrap">
                           {knob ? field(knob, `${label}, ${id}`) : null}
-                          {key === "pacing.minGapMs" && gap ? (
+                          {key === "pacing.minGapMs" && gap != null ? (
                             <span className="ml-2 text-xs text-muted-foreground">
                               now {count(gap)}
                             </span>

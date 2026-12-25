@@ -48,28 +48,28 @@ export function StoragePage() {
 function Content({ storage }: { storage: Storage }) {
   const [text, setBy] = useParam("by", "county");
   const by = (BY.some(([key]) => key === text) ? text : "county") as By;
-  const oldest = Math.min(...storage.parts.map((p) => p.at));
+  const parts = measured(Object.values(storage.parts));
   const free = useHistory("30d", { metrics: ["diskFree"], by: "metric" });
   const used = useHistory("30d", { metrics: ["storage"], by: "part" });
   return (
     <div className="grid gap-3" ref={remember}>
-      <Disk storage={storage} />
+      <Disk disk={storage.disk} parts={parts} />
       <Panel
         title="Use"
         aside={
           <>
-            {storage.parts.length ? (
+            {parts.length ? (
               <span className="max-sm:hidden">
-                Oldest measurement <Ago at={oldest} />
+                Oldest measurement <Ago at={storage.measuredAt} />
               </span>
             ) : null}
             <Choice label="Group by" value={by} options={BY} onChange={setBy} />
           </>
         }
       >
-        <Breakdown key={by} parts={measured(storage.parts)} by={by} />
+        <Breakdown key={by} parts={parts} by={by} />
       </Panel>
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-3 md:grid-cols-2">
         <Chart
           title="Free Space"
           aside="30 days"
@@ -80,7 +80,7 @@ function Content({ storage }: { storage: Storage }) {
         <Chart
           title="Used by Mining"
           aside="30 days"
-          data={linesOf(byStage(used.data, storage.parts), PARTS_OF_DISK)}
+          data={linesOf(byStage(used.data, parts), PARTS_OF_DISK)}
           format={bytes}
         />
       </div>
@@ -91,7 +91,7 @@ function Content({ storage }: { storage: Storage }) {
 /** The history knows what was stored; its stage is the one it has now. */
 function byStage(history: History | undefined, parts: StoragePart[]) {
   if (!history) return undefined;
-  const stages = new Map(measured(parts).map((p) => [p.what, p.stage]));
+  const stages = new Map(parts.map((p) => [p.what, p.stage]));
   const groups = Map.groupBy(history.series, (s) => stages.get(s.key) ?? "");
   return {
     ...history,
@@ -108,8 +108,13 @@ function byStage(history: History | undefined, parts: StoragePart[]) {
 }
 
 /** The whole disk as one bar, free space at the end. */
-function Disk({ storage: { disk, ...storage } }: { storage: Storage }) {
-  const parts = measured(storage.parts);
+function Disk({
+  disk,
+  parts,
+}: {
+  disk: Storage["disk"];
+  parts: StoragePart[];
+}) {
   const mining = total(parts);
   const segments = [
     ...PARTS_OF_DISK.map(([stage, name, color]) => ({

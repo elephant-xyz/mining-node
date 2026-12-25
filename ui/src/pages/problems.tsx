@@ -142,7 +142,7 @@ function Rejected({
       title="Why Records Are Rejected"
       aside={
         <>
-          <label className="flex items-center gap-2 py-2">
+          <label className="flex items-center gap-2 py-2 pointer-coarse:min-h-11">
             <Checkbox
               checked={skipped !== ""}
               onCheckedChange={(on) => setSkipped(on ? "1" : "")}

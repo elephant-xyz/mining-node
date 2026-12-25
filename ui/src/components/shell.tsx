@@ -1,5 +1,17 @@
-import { MonitorIcon, MoonIcon, SunIcon, type LucideIcon } from "lucide-react";
-import { useSyncExternalStore, ViewTransition, type ReactNode } from "react";
+import {
+  MonitorIcon,
+  MoonIcon,
+  Share2Icon,
+  SunIcon,
+  type LucideIcon,
+} from "lucide-react";
+import {
+  useState,
+  useSyncExternalStore,
+  ViewTransition,
+  type ReactNode,
+} from "react";
+import { toast } from "sonner";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -8,9 +20,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { NodeMenu } from "@/components/node-menu";
+import type { ShareDialog } from "@/components/share-dialog";
+import { Spinner } from "@/components/ui/spinner";
 import { useSession } from "@/lib/api";
 import { bytes, percent } from "@/lib/format";
-import { useLink, useLive } from "@/lib/live";
+import { GUEST, useLink, useLive } from "@/lib/live";
 import { Link, useRouter } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { isWorking } from "@/lib/county";
@@ -22,7 +36,7 @@ const PAGES = [
   ["/storage", "Storage"],
   ["/machine", "Machine"],
   ["/history", "History"],
-  ["/settings", "Settings"],
+  ...(GUEST ? [] : [["/settings", "Settings"] as const]),
 ] as const;
 
 function Mark() {
@@ -46,14 +60,15 @@ export function Shell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <header
-        className="px-safe sticky top-0 z-30 bg-sidebar pt-[env(safe-area-inset-top)] text-sidebar-foreground"
+        className="px-safe sticky top-0 max-lg:-top-10 max-lg:pointer-coarse:-top-11 z-30 bg-sidebar pt-[env(safe-area-inset-top)] text-sidebar-foreground"
         // The band stands still while pages change under it.
         style={{ viewTransitionName: "band" }}
       >
-        <div className="flex h-12 items-center gap-x-1 px-4 max-lg:h-auto max-lg:flex-wrap max-lg:pt-2">
+        <div className="flex h-12 items-center gap-x-1 px-4 max-lg:h-auto max-lg:flex-wrap max-lg:pt-2 max-lg:pointer-coarse:gap-y-1.5 max-lg:pointer-coarse:pt-1.5">
           <NodeName />
           <Pages />
           <Vitals />
+          <ShareButton />
           <ThemeMenu />
         </div>
       </header>
@@ -94,7 +109,7 @@ function NodeName() {
     <div className="mr-1 flex min-w-0 items-center gap-0.5 max-lg:mr-auto max-sm:flex-1 max-sm:basis-0">
       <Link
         to="/"
-        className="flex h-8 min-w-0 items-center gap-2 rounded-md text-sm font-semibold focus-visible:outline-2 focus-visible:outline-current [&>svg]:shrink-0"
+        className="flex h-8 min-w-0 items-center gap-2 rounded-md pointer-coarse:-my-1.5 pointer-coarse:h-11 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-current [&>svg]:shrink-0"
       >
         <Mark />
         <span
@@ -105,18 +120,27 @@ function NodeName() {
           {node?.id ?? "Mining Node"}
         </span>
       </Link>
-      <NodeMenu />
+      {GUEST ? null : <NodeMenu />}
     </div>
   );
 }
 
 // A narrow window shows only some of the pages at once.
 const intoView = (link: HTMLElement | null) => {
-  const show = () =>
-    link?.scrollIntoView({ inline: "center", block: "nearest" });
+  if (!link) return;
+  const nav = link.parentElement!;
+  // Not scrollIntoView, which may move the page as well.
+  const show = () => {
+    nav.scrollLeft +=
+      link.getBoundingClientRect().left -
+      (nav.clientWidth - link.offsetWidth) / 2;
+  };
   show();
   // The names get wider when their font arrives.
   void document.fonts.ready.then(show);
+  // A phone was folded or turned.
+  addEventListener("resize", show);
+  return () => removeEventListener("resize", show);
 };
 
 function Pages() {
@@ -125,7 +149,7 @@ function Pages() {
   return (
     <nav
       aria-label="Pages"
-      className="flex h-12 items-stretch max-lg:no-scrollbar max-lg:order-last max-lg:-mx-4 max-lg:h-10 max-lg:w-[calc(100%+2rem)] max-lg:overflow-x-auto max-lg:px-2"
+      className="flex h-12 items-stretch max-lg:no-scrollbar max-lg:order-last max-lg:-mx-4 max-lg:h-10 max-lg:pointer-coarse:h-11 max-lg:w-[calc(100%+2rem)] max-lg:overflow-x-auto max-lg:px-2"
     >
       {PAGES.map(([to, name]) => (
         <Link
@@ -188,15 +212,16 @@ function Vitals() {
     storage.disk.free < storage.disk.lowAt;
   return (
     <div className="ml-auto flex items-center gap-4 pr-2 text-xs text-sidebar-muted max-xl:gap-3 max-xl:pr-0 max-sm:gap-2">
-      {cores ? (
-        <Vital to="/machine" name="CPU" value={percent(busy, cores.length)} />
-      ) : null}
-      {machine ? (
-        <Vital
-          to="/machine"
-          name="RAM"
-          value={percent(machine.memory.used, machine.memory.total)}
-        />
+      {machine && cores ? (
+        // A phone has no room for all three; the disk is what runs out.
+        <div className="contents max-[30rem]:hidden">
+          <Vital to="/machine" name="CPU" value={percent(busy, cores.length)} />
+          <Vital
+            to="/machine"
+            name="RAM"
+            value={percent(machine.memory.used, machine.memory.total)}
+          />
+        </div>
       ) : null}
       {storage ? (
         <Vital
@@ -223,7 +248,7 @@ function Vital({
   return (
     <Link
       to={to}
-      className="rounded-sm whitespace-nowrap hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current"
+      className="rounded-sm whitespace-nowrap pointer-coarse:-my-3.5 pointer-coarse:py-3.5 hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current"
     >
       <span className={cn(warn && "max-sm:sr-only")}>{name} </span>
       <span
@@ -236,6 +261,55 @@ function Vital({
         {warn ? ` ${warn}` : null}
       </span>
     </Link>
+  );
+}
+
+/** For who may share it. While it is shared, the band says so on every page. */
+function ShareButton() {
+  const share = useLive("share");
+  const [open, setOpen] = useState(false);
+  const [Dialog, setDialog] = useState<typeof ShareDialog>();
+  if (!share) return null;
+  return (
+    <>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        title="Share This Dashboard"
+        onClick={() =>
+          void import("@/components/share-dialog").then(
+            (m) => {
+              setDialog(() => m.ShareDialog);
+              setOpen(true);
+            },
+            () => toast.error("Reload the page and try again"),
+          )
+        }
+        className={cn(
+          "flex h-8 min-w-8 shrink-0 items-center justify-center gap-1.5 rounded-md pointer-coarse:-my-1.5 pointer-coarse:h-11 pointer-coarse:min-w-11 text-xs text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current",
+          share.state === "on" &&
+            "bg-sidebar-accent px-2 font-medium text-sidebar-foreground",
+        )}
+      >
+        {share.state === "starting" ? (
+          <Spinner aria-label="Getting a link" />
+        ) : (
+          <Share2Icon className="size-4" aria-hidden="true" />
+        )}
+        {share.state === "on" ? (
+          <span>
+            <span className="max-sm:sr-only">Shared · </span>
+            {share.guests}
+            <span className="sr-only"> looking now</span>
+          </span>
+        ) : (
+          <span className="sr-only">Share</span>
+        )}
+      </button>
+      {Dialog ? (
+        <Dialog share={share} open={open} onOpenChange={setOpen} />
+      ) : null}
+    </>
   );
 }
 
@@ -262,7 +336,7 @@ function ThemeMenu() {
     <DropdownMenu>
       <DropdownMenuTrigger
         aria-label="Theme"
-        className="grid size-8 place-items-center rounded-md text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current"
+        className="grid size-8 shrink-0 place-items-center rounded-md pointer-coarse:-my-1.5 pointer-coarse:-mr-3 pointer-coarse:size-11 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-2 focus-visible:outline-current"
       >
         <Icon className="size-4" aria-hidden="true" />
       </DropdownMenuTrigger>
@@ -292,7 +366,9 @@ function Notice() {
   const node = useLive("node");
   const text =
     link === "lost"
-      ? "The dashboard lost its connection. These numbers are old; it keeps trying."
+      ? GUEST
+        ? "The connection is lost, or this link has ended. These numbers are old. Ask for a new link if they stay old."
+        : "The dashboard lost its connection. These numbers are old; it keeps trying."
       : !node
         ? null
         : !node.up && !node.restateUp

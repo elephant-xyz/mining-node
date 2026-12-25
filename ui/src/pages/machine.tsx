@@ -11,7 +11,6 @@ import { byteRate, bytes, percent } from "@/lib/format";
 import { useLive, useRecentMachine } from "@/lib/live";
 import { useParam } from "@/lib/router";
 import { linesOf, RANGES, useHistory, type Range } from "@/lib/series";
-import { cn } from "@/lib/utils";
 
 const NAMES: Record<Component, string> = {
   cli: "elephant-cli",
@@ -103,9 +102,7 @@ function Now({ machine }: { machine: Machine | undefined }) {
                   className="relative flex-1 overflow-hidden rounded-sm bg-muted"
                 >
                   <div
-                    className={cn(
-                      "absolute inset-0 origin-bottom bg-input transition-transform duration-1000 ease-linear motion-reduce:transition-none",
-                    )}
+                    className="absolute inset-0 origin-bottom bg-input"
                     style={{ transform: `scaleY(${busy})` }}
                   />
                 </div>
@@ -116,7 +113,7 @@ function Now({ machine }: { machine: Machine | undefined }) {
       </section>
       <section
         aria-label="Use by program"
-        className="relative overflow-x-auto rounded-lg border bg-card px-4 py-2"
+        className="scroll-x relative rounded-lg border bg-card px-4 py-2"
       >
         <table className="w-full min-w-168 table-fixed whitespace-nowrap">
           <thead>
@@ -275,7 +272,7 @@ function Four({
 }) {
   const all = machine?.clusters.reduce((n, c) => n + c.cores.length, 0);
   return (
-    <div className="grid gap-3 lg:grid-cols-2">
+    <div className="grid gap-3 md:grid-cols-2">
       <Chart
         title="CPU"
         aside={all ? `cores in use, of ${all}` : null}

@@ -38,7 +38,7 @@ export function Causes({ reasons }: { reasons: Reason[] }) {
           <button
             type="button"
             onClick={() => setAll(true)}
-            className="h-9 w-full px-4 text-left font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="h-9 w-full px-4 text-left pointer-coarse:h-11 font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
           >
             Show {list.length - SHOWN} more
           </button>
@@ -64,7 +64,7 @@ function Row({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className="grid w-full grid-cols-[1rem_minmax(0,1fr)_5rem_3.5rem] items-center gap-x-3 px-4 py-2 text-left hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none focus-visible:ring-inset sm:grid-cols-[1rem_minmax(0,1fr)_minmax(0,1fr)_5rem_3.5rem]"
+        className="grid w-full grid-cols-[1rem_minmax(0,1fr)_5rem_3.5rem] items-center gap-x-3 px-4 py-2 text-left pointer-coarse:min-h-11 hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none focus-visible:ring-inset sm:grid-cols-[1rem_minmax(0,1fr)_minmax(0,1fr)_5rem_3.5rem]"
       >
         <ChevronRightIcon
           aria-hidden="true"
@@ -73,7 +73,7 @@ function Row({
             open && "rotate-90",
           )}
         />
-        <span className="truncate" title={cause.code}>
+        <span className="sm:truncate" title={cause.code}>
           {reasonName(cause.code)}
           {cause.kind === "skipped" ? (
             <span className="text-muted-foreground"> (nothing to publish)</span>
@@ -109,7 +109,7 @@ function Places({ places }: { places: Reason[] }) {
               type="button"
               aria-pressed={r === place}
               onClick={() => setChosen(key(r))}
-              className="flex w-full justify-between gap-3 rounded-md px-2 py-1 text-left hover:bg-muted aria-pressed:bg-accent aria-pressed:font-medium aria-pressed:text-accent-foreground"
+              className="flex w-full justify-between gap-3 rounded-md px-2 py-1 text-left pointer-coarse:py-3 hover:bg-muted aria-pressed:bg-accent aria-pressed:font-medium aria-pressed:text-accent-foreground"
             >
               <span className="truncate">
                 {titles.get(r.county) ?? r.county}, {r.group}

@@ -37,7 +37,7 @@ export const None = ({ children }: { children: ReactNode }) => (
 
 /** Table parts with the density of this app. */
 export const table = {
-  wrap: "relative overflow-x-auto border-t",
+  wrap: "scroll-x relative rounded-b-lg border-t",
   table: "w-full",
   head: "text-xs text-muted-foreground [&_th]:h-8 [&_th]:px-3 [&_th]:font-normal [&_th]:whitespace-nowrap [&_th:first-child]:pl-4 [&_th:last-child]:pr-4",
   body: "[&_td]:px-3 [&_td]:py-1.5 [&_td:first-child]:pl-4 [&_td:last-child]:pr-4 [&_tr]:border-t",

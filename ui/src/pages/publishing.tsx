@@ -22,6 +22,7 @@ import {
 } from "@/lib/format";
 import { useLive } from "@/lib/live";
 import { Link, useParam } from "@/lib/router";
+import { cn } from "@/lib/utils";
 
 type Filter = "all" | "moving" | "review" | "stuck";
 const FILTERS: Record<Filter, (g: PublishGroup) => boolean> = {
@@ -48,7 +49,7 @@ function Content({ publishing }: { publishing: Publishing }) {
       .filter((g) => phases.includes(g.phase))
       .toSorted((a, b) => (a.position ?? 0) - (b.position ?? 0));
   return (
-    <div className="grid gap-3 lg:grid-cols-2">
+    <div className="grid gap-3 md:grid-cols-2">
       <Lane
         title="Build"
         aside={
@@ -199,7 +200,7 @@ function Groups({ groups }: { groups: PublishGroup[] }) {
   return (
     <Panel
       title="Data Groups"
-      className="lg:col-span-2"
+      className="md:col-span-2"
       aside={
         <Choice
           label="Show"
@@ -225,6 +226,13 @@ function Groups({ groups }: { groups: PublishGroup[] }) {
   );
 }
 
+/** On a phone every row is a card, and the numbers say what they are. */
+const CARDS =
+  "max-md:block max-md:[&_td]:p-0! max-md:[&_td:nth-child(n+3)]:text-xs max-md:[&_td:nth-child(n+3)]:text-muted-foreground max-md:[&_tr]:flex max-md:[&_tr]:flex-wrap max-md:[&_tr]:gap-x-4 max-md:[&_tr]:gap-y-0.5 max-md:[&_tr]:px-4 max-md:[&_tr]:py-2.5";
+const Word = ({ children }: { children: string }) => (
+  <span className="md:hidden">{children}</span>
+);
+
 export function GroupTable({
   groups,
   name = (g) => <Name group={g} />,
@@ -234,8 +242,8 @@ export function GroupTable({
 }) {
   return (
     <div className={table.wrap}>
-      <table className={table.table}>
-        <thead className={table.head}>
+      <table className={cn(table.table, "max-md:block")}>
+        <thead className={cn(table.head, "max-md:hidden")}>
           <tr className="text-right">
             <th className="text-left">Data group</th>
             <th className="text-left">State</th>
@@ -246,11 +254,13 @@ export function GroupTable({
             <th className="text-left">Next</th>
           </tr>
         </thead>
-        <tbody className={table.body}>
+        <tbody className={cn(table.body, CARDS)}>
           {groups.map((g) => (
             <tr key={g.id} className="align-top">
-              <td className="max-w-80 whitespace-nowrap">{name(g)}</td>
-              <td className="min-w-52">
+              <td className="max-w-80 whitespace-nowrap max-md:basis-full">
+                {name(g)}
+              </td>
+              <td className="min-w-52 max-md:basis-full">
                 <span className="flex items-center gap-1.5 whitespace-nowrap">
                   <PhaseMark phase={g.phase} />
                   {g.pr && g.phase === "review" ? (
@@ -272,19 +282,31 @@ export function GroupTable({
                 </span>
                 {g.error ? (
                   <span
-                    className="mt-0.5 line-clamp-2 max-w-md text-xs break-words text-muted-foreground"
+                    className="mt-0.5 line-clamp-2 max-w-md pointer-coarse:line-clamp-none text-xs break-words text-muted-foreground"
                     title={g.error}
                   >
                     {readable(g.error)}
                   </span>
                 ) : null}
               </td>
-              <td className="text-right">{count(g.newRecords)}</td>
-              <td className="text-right">{count(g.published)}</td>
-              <td className="text-right whitespace-nowrap">
+              <td className="text-right">
+                {count(g.newRecords)}
+                <Word> new</Word>
+              </td>
+              <td className="text-right">
+                {count(g.published)}
+                <Word> published</Word>
+              </td>
+              <td
+                className={cn(
+                  "text-right whitespace-nowrap",
+                  !g.car && "max-md:hidden",
+                )}
+              >
                 {bytes(g.car?.bytes)}
               </td>
               <td className="whitespace-nowrap">
+                <Word>Last: </Word>
                 {g.last ? (
                   g.last.url ? (
                     <a
@@ -303,6 +325,7 @@ export function GroupTable({
                 )}
               </td>
               <td className="whitespace-nowrap">
+                <Word>Next: </Word>
                 <Next group={g} />
               </td>
             </tr>
@@ -357,7 +380,7 @@ const KINDS: Record<PublishEvent["kind"], string> = {
 };
 function Recent({ events }: { events: PublishEvent[] }) {
   return (
-    <Panel title="Finished" className="lg:col-span-2">
+    <Panel title="Finished" className="md:col-span-2">
       {events.length ? (
         <div className={`${table.wrap} max-h-120 overflow-y-auto`}>
           <table className={table.table}>
@@ -426,12 +449,12 @@ function Recent({ events }: { events: PublishEvent[] }) {
 function Loading() {
   return (
     <div
-      className="grid min-h-dvh content-start gap-3 lg:grid-cols-2"
+      className="grid min-h-dvh content-start gap-3 md:grid-cols-2"
       aria-busy="true"
     >
       <Skeleton className="h-40" />
       <Skeleton className="h-40" />
-      <Skeleton className="h-96 lg:col-span-2" />
+      <Skeleton className="h-96 md:col-span-2" />
     </div>
   );
 }

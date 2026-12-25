@@ -28,7 +28,7 @@ import {
   standing,
   summarize,
 } from "@/lib/county";
-import { bytes, count, percent, rate, short } from "@/lib/format";
+import { bytes, count, percent, rate, readable, short } from "@/lib/format";
 import { useLive } from "@/lib/live";
 import { Link, useParam } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -113,7 +113,7 @@ function Heads({
     <div
       role="row"
       className={cn(
-        "border-b bg-card max-lg:grid max-lg:grid-cols-2 sm:max-lg:grid-cols-3 lg:sticky lg:top-12 lg:z-20",
+        "border-b bg-card max-lg:grid max-lg:grid-cols-2 min-[35rem]:max-lg:grid-cols-3 min-[56rem]:max-lg:grid-cols-[1.2fr_.85fr_1.1fr_1.15fr_.9fr_.95fr] lg:sticky lg:top-12 lg:z-20",
         ROW,
       )}
     >
@@ -157,7 +157,7 @@ function Heads({
         figure={short(publish.lastDay)}
         unit={
           <>
-            <span className="lg:max-xl:hidden">proposed </span>in 24 h
+            <span className="min-[56rem]:max-xl:hidden">proposed </span>in 24 h
           </>
         }
         notes={[`${groups.filter((g) => g.pr).length} in review`]}
@@ -174,7 +174,7 @@ const addTotals = (sources: Source[]) =>
 const space = (storage: Storage | undefined, stage: string) =>
   storage
     ? bytes(
-        storage.parts.reduce(
+        Object.values(storage.parts).reduce(
           (sum, p) => (p.stage === stage ? sum + p.bytes : sum),
           0,
         ),
@@ -208,7 +208,7 @@ function Head({
   );
 }
 const HEAD =
-  "min-w-0 border-l px-3 py-3 max-lg:border-b lg:first:border-l-0 lg:first:pl-4";
+  "min-w-0 border-l px-3 py-3 [@media(max-height:30rem)]:py-1.5 max-lg:border-b lg:first:border-l-0 lg:first:pl-4";
 const Figure = ({
   unit,
   children,
@@ -382,7 +382,7 @@ const CountyRow = memo(function CountyRow({
       >
         <div
           role="rowheader"
-          className="flex min-w-0 items-center gap-1 lg:pl-1.5"
+          className="flex min-w-0 items-center gap-1 max-lg:pr-14 lg:pl-1.5"
         >
           <button
             type="button"
@@ -395,7 +395,7 @@ const CountyRow = memo(function CountyRow({
                 .filter((name) => name && name !== county.name);
               onToggle((open ? rest : [...rest, county.name]).join());
             }}
-            className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+            className="grid size-8 shrink-0 place-items-center rounded-md pointer-coarse:-m-1.5 pointer-coarse:size-11 text-muted-foreground hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
           >
             <ChevronRightIcon
               aria-hidden="true"
@@ -415,7 +415,7 @@ const CountyRow = memo(function CountyRow({
                 <Link
                   to={`/county/${county.name}`}
                   direction="nav-forward"
-                  className="truncate font-semibold underline-offset-3 hover:underline"
+                  className="truncate font-semibold underline-offset-3 pointer-coarse:-my-3 pointer-coarse:py-3 hover:underline"
                 >
                   {county.title}
                 </Link>
@@ -423,7 +423,7 @@ const CountyRow = memo(function CountyRow({
               <HealthMark health={health} />
             </div>
             <div
-              className="h-4 truncate text-xs leading-4 text-muted-foreground"
+              className="h-4 truncate text-xs leading-4 text-muted-foreground max-lg:h-auto max-lg:min-h-4 max-lg:whitespace-normal lg:pointer-coarse:line-clamp-2 lg:pointer-coarse:h-auto lg:pointer-coarse:whitespace-normal"
               title={note ?? undefined}
             >
               {county.etaAt ? (
@@ -513,7 +513,7 @@ const CountyRow = memo(function CountyRow({
         />
         <div
           role="cell"
-          className="grid place-items-center max-lg:absolute max-lg:top-3 max-lg:right-4"
+          className="grid place-items-center max-lg:absolute max-lg:top-3 max-lg:right-4 max-lg:pointer-coarse:top-2"
         >
           <StartStop county={county} variant="ghost" size="icon-sm" />
         </div>
@@ -640,6 +640,9 @@ function Inside({
   );
 }
 
+// A finger cannot ask for the title, so there the whole error is shown.
+const ERROR =
+  "text-warning pointer-coarse:break-words pointer-coarse:whitespace-normal";
 const LINE = "py-1.5 lg:col-span-full lg:grid lg:grid-cols-subgrid";
 
 /** On a narrow window the stage is named here, for there are no columns. */
@@ -697,7 +700,7 @@ function SourceLine({ source: s }: { source: Source }) {
         <div
           className={cn(
             "truncate text-xs text-muted-foreground",
-            s.error && !s.pausedUntil && "text-warning",
+            s.error && !s.pausedUntil && ERROR,
           )}
           title={s.error ?? undefined}
         >
@@ -749,7 +752,7 @@ function JoinLine({ join: j }: { join: Join }) {
         <div
           className={cn(
             "truncate text-xs text-muted-foreground",
-            j.error && "text-warning",
+            j.error && ERROR,
           )}
           title={j.error ?? undefined}
         >
@@ -819,6 +822,11 @@ function GroupLine({
             </span>
           </div>
         ) : null}
+        {p?.error ? (
+          <div className={cn("hidden text-xs pointer-coarse:block", ERROR)}>
+            {readable(p.error)}
+          </div>
+        ) : null}
       </Part>
       <Part stage="publish">
         <div>{count(p?.published)}</div>
@@ -855,7 +863,7 @@ function FirstProblems() {
   return first ? (
     <Link
       to="/problems"
-      className="flex items-center gap-2 border-b bg-destructive-soft px-4 py-2 font-medium text-destructive hover:underline"
+      className="flex items-center gap-2 border-b bg-destructive-soft px-4 py-2 font-medium text-destructive pointer-coarse:py-3 hover:underline"
     >
       <SeverityMark severity="stop" />
       <span className="truncate">{first.title}</span>
@@ -873,7 +881,7 @@ function Slowdown() {
   return slow ? (
     <Link
       to="/problems"
-      className="flex items-center gap-2 border-b bg-card px-4 py-2 hover:underline"
+      className="flex items-center gap-2 border-b bg-card px-4 py-2 pointer-coarse:py-3 hover:underline"
     >
       <SeverityMark severity="slow" />
       <span className="truncate">
@@ -894,13 +902,13 @@ function Slowdown() {
 }
 
 function Stopped({ counties }: { counties: County[] }) {
-  const parts = useLive("storage")?.parts ?? [];
+  const parts = Object.values(useLive("storage")?.parts ?? {});
   if (!counties.length) return null;
   const used = (name: string) =>
     parts.reduce((sum, p) => (p.county === name ? sum + p.bytes : sum), 0);
   return (
     <details className="group px-4 py-3">
-      <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-md font-medium text-muted-foreground hover:text-foreground">
+      <summary className="flex w-fit pointer-coarse:min-h-11 cursor-pointer list-none items-center gap-1 rounded-md font-medium text-muted-foreground hover:text-foreground">
         <ChevronRightIcon
           aria-hidden="true"
           className="size-4 transition-transform group-open:rotate-90 motion-reduce:transition-none"
@@ -909,11 +917,14 @@ function Stopped({ counties }: { counties: County[] }) {
       </summary>
       <ul className="mt-2 grid gap-x-6 sm:grid-cols-2 lg:grid-cols-4">
         {counties.map((c) => (
-          <li key={c.name} className="flex h-9 items-center justify-between">
+          <li
+            key={c.name}
+            className="flex h-9 items-center justify-between pointer-coarse:h-12"
+          >
             <Link
               to={`/county/${c.name}`}
               direction="nav-forward"
-              className="truncate underline-offset-3 hover:underline"
+              className="truncate underline-offset-3 pointer-coarse:py-3 hover:underline"
             >
               {c.title}
             </Link>

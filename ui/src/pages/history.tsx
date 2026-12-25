@@ -61,14 +61,14 @@ export function HistoryPage() {
       actions={
         <div className="flex flex-wrap gap-2">
           {/* On a phone a line of its own, however long the name. */}
-          <div className="max-sm:w-full">
+          <div className="max-[30rem]:w-full">
             <CountySelect value={county} onChange={setCounty} />
           </div>
           <RangeChoice value={range} onChange={setRange} />
         </div>
       }
     >
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-3 md:grid-cols-2">
         <Chart
           title="Prepared"
           aside={HOURLY}

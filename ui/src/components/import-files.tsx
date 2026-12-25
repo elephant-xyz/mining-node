@@ -112,7 +112,7 @@ export function ImportFiles() {
               const usable = state === "new" || state === "changed";
               return (
                 <li key={name} className="border-b px-4 last:border-b-0">
-                  <label className="flex items-start gap-3 py-2">
+                  <label className="flex items-start gap-3 py-2 pointer-coarse:py-3">
                     <Checkbox
                       className="mt-0.5"
                       disabled={!usable}

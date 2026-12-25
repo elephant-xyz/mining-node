@@ -2,10 +2,10 @@ import {
   CircleAlertIcon,
   CircleCheckIcon,
   CirclePauseIcon,
+  CirclePlayIcon,
   CircleStopIcon,
   ClockIcon,
   GitPullRequestArrowIcon,
-  LoaderCircleIcon,
   OctagonXIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -31,7 +31,6 @@ function Mark({
     />
   );
 }
-const working = "text-info animate-spin motion-reduce:animate-none";
 
 const HEALTH = {
   ok: [CircleCheckIcon, "text-success", "Running"],
@@ -48,10 +47,10 @@ export function HealthMark({ health }: { health: County["health"] }) {
 }
 
 const PHASE: Record<PublishPhase, readonly [LucideIcon, string]> = {
-  uploading: [LoaderCircleIcon, working],
-  building: [LoaderCircleIcon, working],
-  proposing: [LoaderCircleIcon, working],
-  reading: [LoaderCircleIcon, working],
+  uploading: [CirclePlayIcon, "text-info"],
+  building: [CirclePlayIcon, "text-info"],
+  proposing: [CirclePlayIcon, "text-info"],
+  reading: [CirclePlayIcon, "text-info"],
   "upload-queued": [ClockIcon, "text-muted-foreground"],
   queued: [ClockIcon, "text-muted-foreground"],
   waiting: [ClockIcon, "text-muted-foreground"],
