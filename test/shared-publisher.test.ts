@@ -3153,7 +3153,10 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   const key = `${PINAL.fips}~permit`;
   const dry = h.invoke("SharedPublisher", key, "run", { dryRun: true });
   const stage = dry.then((s) => (s as { stage: string }).stage);
-  assert.equal(await Promise.race([stage, wait(5_000)]), "dry-run");
+  assert.equal(
+    await Promise.race([stage, wait(5_000, undefined, { ref: false })]),
+    "dry-run",
+  );
 
   go();
   await Promise.all(runs);
