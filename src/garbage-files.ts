@@ -27,6 +27,7 @@ import {
   groupKey,
   lock,
   lockOwnerAlive,
+  LockBusy,
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
 import {
@@ -247,14 +248,6 @@ async function isLockedOrUnsafe(dir: string): Promise<boolean> {
   }
 }
 
-function isLockContention(error: unknown): boolean {
-  const msg = errorMessage(error);
-  return (
-    msg.startsWith("Another publish is running") ||
-    msg.startsWith("Cannot lock ")
-  );
-}
-
 async function noSymlinkSegments(
   root: string,
   targetPath: string,
@@ -286,7 +279,7 @@ async function tryAcquireManagedLock(
   try {
     return { status: "acquired", release: await lock(dir) };
   } catch (e) {
-    if (isLockContention(e)) return { status: "busy" };
+    if (e instanceof LockBusy) return { status: "busy" };
     return { status: "error", message: errorMessage(e) };
   }
 }
