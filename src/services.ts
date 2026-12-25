@@ -982,6 +982,8 @@ export function services(
       ctx.objectSendClient(fleet, initial.nodeId).sourceDone(result),
   });
   const sharedPub = sharedPublisher({
+    updating: () => updating !== undefined,
+    atWork: publishersAtWork,
     root,
     nodeId: initial.nodeId,
     storage: initial.storage,
@@ -994,10 +996,7 @@ export function services(
     atlas: options?.atlas,
     limitPublish: publishLimiter.run,
     limitUpload: uploadLanes.run,
-    updating: () => updating !== undefined,
-    atWork: publishersAtWork,
-    mayPackCars: () =>
-      !updating && !pendingRelease() && process.uptime() >= 3600,
+    mayPackCars: () => !pendingRelease() && process.uptime() >= 3600,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
     compactDone: (ctx, result) =>

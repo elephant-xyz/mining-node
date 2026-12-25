@@ -749,6 +749,10 @@ export function sharedPublisher(deps: {
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
   let packing = false;
+  const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
+    deps.limitPublish ? deps.limitPublish(fn) : fn();
+  const runUploadLimited: LimitUpload = (car, fn) =>
+    deps.limitUpload ? deps.limitUpload(car, fn) : fn();
   async function working<T>(key: string, call: () => Promise<T>): Promise<T> {
     deps.atWork?.add(key);
     try {
@@ -757,10 +761,6 @@ export function sharedPublisher(deps: {
       deps.atWork?.delete(key);
     }
   }
-  const runPublishLimited = <T>(fn: () => Promise<T>): Promise<T> =>
-    deps.limitPublish ? deps.limitPublish(fn) : fn();
-  const runUploadLimited: LimitUpload = (car, fn) =>
-    deps.limitUpload ? deps.limitUpload(car, fn) : fn();
   async function resolvePublisherConfig(
     fips: string,
     gKey: string,
@@ -1534,7 +1534,7 @@ export function sharedPublisher(deps: {
                 continue;
               await checkCleanup(assignment);
               if (!garbageCollectionConfig(await deps.load()).packCars) return;
-              if (!deps.mayPackCars?.()) return;
+              if (deps.updating?.() || !deps.mayPackCars?.()) return;
               const { cli } = await deps.resolve();
               await packCar(
                 work,
