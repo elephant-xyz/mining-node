@@ -767,11 +767,8 @@ test("the largest dailyCap means no cap, so no request waits to be counted", asy
   };
   const pacer = restate.pacer();
   const gate = pacer.gate({ county: "a", site: "x", pacing }, ready);
-  const ids = await Promise.all(
-    Array.from({ length: 6 }, () => gate.acquire()),
-  );
+  await Promise.all(Array.from({ length: 6 }, () => gate.acquire()));
   assert.deepEqual(restate.writes(), []);
-  await gate.release(ids[0], 200);
   await pacer.close();
   assert.equal((await restate.site("x"))?.count, 6);
 });
