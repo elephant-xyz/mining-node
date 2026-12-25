@@ -481,6 +481,12 @@ export function countOutputs(
   return (last ?? -1) + 1;
 }
 
+/** Unless a change of the configuration has just taken them: `listDb` throws. */
+function lostOutputs(listDb: () => CountyDb, message: string) {
+  listDb();
+  return new Blocked(message);
+}
+
 /**
  * Counts the outputs. A county database that lost some gives their positions
  * to other ones, which the cursor would skip for good. So every planned output
@@ -498,7 +504,8 @@ async function countKeptOutputs(
   const listed = outputsOf(group, plan.configCommit);
   const total = countOutputs(listDb(), group, plan.configCommit);
   if (total < pinCursor)
-    throw new Blocked(
+    throw lostOutputs(
+      listDb,
       `The county database has ${total} outputs of ${group}, but ${pinCursor} were already taken from it; restore its latest copy`,
     );
   for (let from = 0; from < pinCursor; from += INGEST_PAGE_SIZE) {
@@ -516,7 +523,8 @@ async function countKeptOutputs(
       .where(and(listed, positions(from, to)))
       .all();
     if (page.length !== to - from)
-      throw new Blocked(
+      throw lostOutputs(
+        listDb,
         `The county database is missing outputs of ${group} before ${pinCursor}; restore its latest copy`,
       );
     for (const { position, slotId, workId, ...producer } of page) {
@@ -531,7 +539,8 @@ async function countKeptOutputs(
         WHERE ${listed} AND ${eq(publications.slotId, slotId)}
           AND ${positions(position + 1, pinCursor)}`);
       if (!later)
-        throw new Blocked(
+        throw lostOutputs(
+          listDb,
           `The county database lost outputs of ${group}: number ${position} was not taken, but the cursor is at ${pinCursor}; restore its latest copy`,
         );
     }
@@ -562,14 +571,14 @@ export const countRedone = (
     .sync();
 
 function readOutputs(
-  db: CountyDb,
+  listDb: () => CountyDb,
   county: CanonicalCounty,
   group: string,
   configCommit: string,
   from: number,
   to: number,
 ): CatalogWork[] {
-  const rows = db
+  const rows = listDb()
     .select()
     .from(publications)
     .where(and(outputsOf(group, configCommit), positions(from, to)))
@@ -577,7 +586,8 @@ function readOutputs(
     .all();
   // The cursor counts positions, so going past a gap would lose an output.
   if (rows.length !== to - from)
-    throw new Blocked(
+    throw lostOutputs(
+      listDb,
       `Expected outputs ${from} to ${to - 1} of ${group}, found ${rows.length}`,
     );
   return rows.map((row) => ({
@@ -2028,9 +2038,9 @@ export function sharedPublisher(deps: {
       pageOffset: number,
       targetOffset: number,
     ) => {
-      const db = listDb();
+      const db = deps.countyDbs.get(fips);
       const page = readOutputs(
-        db,
+        listDb,
         county,
         publicationGroup,
         plan.configCommit,
@@ -2371,7 +2381,7 @@ export function sharedPublisher(deps: {
               ) {
                 const db = listDb();
                 for (const entry of readOutputs(
-                  db,
+                  listDb,
                   county,
                   publicationGroup,
                   plan.configCommit,
