@@ -14,7 +14,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { ConfigFile, Knobs, RawFile } from "../shared/contract.ts";
+import type {
+  Checked,
+  ConfigFile,
+  Knobs,
+  RawFile,
+} from "../shared/contract.ts";
 import type {
   ChangeKnobs,
   Imported,
@@ -22,6 +27,7 @@ import type {
   SaveFile,
 } from "../shared/requests.ts";
 import { Refused } from "./api.ts";
+import { changesBetween, schemaRemarks, syntaxRemarks } from "./check.ts";
 import { Control } from "./control.ts";
 import { Env } from "./env.ts";
 import { Fleet, titleOf, type CountySettings } from "./fleet.ts";
@@ -68,11 +74,13 @@ export function readSettings(
 }
 
 /** The node's own test: comments and formatting do not count, order does. */
-const same = (file: object, applied: object | undefined) => {
-  const text = (from: object | undefined) =>
-    JSON.stringify({ ...from, enabled: undefined, counties: undefined });
-  return text(file) === text(applied);
-};
+const compared = (from: object | undefined) => ({
+  ...from,
+  enabled: undefined,
+  counties: undefined,
+});
+const same = (file: object, applied: object | undefined) =>
+  JSON.stringify(compared(file)) === JSON.stringify(compared(applied));
 
 /** The settings files in a ZIP, and the entries that are something else. */
 export const unzip = Effect.fnUntraced(function* (bytes: Uint8Array) {
@@ -113,6 +121,8 @@ export class ConfigFiles extends Context.Service<
   {
     readonly list: Effect.Effect<ConfigFile[], Refused>;
     raw(name: string): Effect.Effect<RawFile, Refused>;
+    /** Writes nothing. */
+    check(name: string, text: string): Effect.Effect<Checked, Refused>;
     save(name: string, change: SaveFile): Effect.Effect<RawFile, Refused>;
     knobs(name: string): Effect.Effect<Knobs, Refused>;
     change(name: string, change: ChangeKnobs): Effect.Effect<Knobs, Refused>;
@@ -403,6 +413,26 @@ export class ConfigFiles extends Context.Service<
           ];
         }),
         raw,
+        check: Effect.fnUntraced(function* (name, text) {
+          const { settings, wrong } = readSettings(name, text);
+          if (settings === null) {
+            const remarks = syntaxRemarks(text);
+            return {
+              remarks: remarks.length
+                ? remarks
+                : [{ from: 0, to: 0, kind: "error", message: wrong }],
+              changes: null,
+            };
+          }
+          const running = yield* Effect.orElseSucceed(applied, () => null);
+          const now = running?.get(name);
+          return {
+            remarks: schemaRemarks(name, text),
+            changes: now
+              ? changesBetween(compared(now), compared(settings))
+              : null,
+          };
+        }),
         save: (name, { text, etag, apply }) =>
           alone(
             Effect.gen(function* () {

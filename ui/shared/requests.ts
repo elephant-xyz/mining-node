@@ -19,6 +19,8 @@ export const SaveFile = Schema.Struct({
 });
 export type SaveFile = typeof SaveFile.Type;
 
+export const CheckFile = Schema.Struct({ text: SaveFile.fields.text });
+
 export const ChangeKnobs = Schema.Struct({
   etag: Schema.String,
   changes: Schema.NonEmptyArray(
