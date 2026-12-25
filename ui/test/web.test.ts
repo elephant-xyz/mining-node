@@ -423,10 +423,7 @@ test("serves the page to this computer and nothing to a foreign site", async (t)
 });
 
 test("everybody on the tailnet may change things", async (t) => {
-  const { ask, node, root } = await start(t);
-  // From before everybody could. It must not shut anybody out.
-  mkdirSync(join(root, "own"), { recursive: true });
-  writeFileSync(join(root, "own/access.json"), '{"allow":["ann@example.com"]}');
+  const { ask, node } = await start(t);
   const { json: session } = await ask("GET", "/api/session", undefined, BOB);
   assert.deepEqual(
     [session.who, session.canChange, session.reason],
@@ -563,7 +560,10 @@ test("the local network looks, over HTTPS too, until it is shut out", async (t) 
   }
 
   mkdirSync(join(root, "own"), { recursive: true });
-  for (const text of ['{"lan":false}', "{broken"]) {
+  // The first two have a list of logins, which is not read any more.
+  writeFileSync(join(root, "own/access.json"), '{"allow":["a@example.com"]}');
+  assert.equal((await over("http")("/")).status, 200);
+  for (const text of ['{"allow":[],"lan":false}', '{"lan":false}', "{broken"]) {
     writeFileSync(join(root, "own/access.json"), text);
     t.mock.method(console, "warn", () => {});
     await assert.rejects(over("http")("/"), /ECONNRESET|hang up/);

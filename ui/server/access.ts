@@ -166,8 +166,9 @@ export function identify(
     return trusted(peer, "tailscale");
   if (!within(loopback, address)) return null;
   const local = isLocalName(hostOf(headers.host ?? ""));
-  // Tailscale Serve and other proxies also come from this computer. Only Serve
-  // keeps the name it was asked for and lets nobody else write the login.
+  // Tailscale Serve and other proxies also come from this computer. Serve lets
+  // nobody else write the login. A proxy that rewrites the name is caught here,
+  // one that keeps it is not: see the warning in docs/dashboard.md.
   if (Object.keys(headers).some((name) => PROXY.test(name))) {
     const login = headers["tailscale-user-login"];
     return login && !local ? trusted(login, "tailscale") : null;
