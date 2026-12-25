@@ -20,8 +20,8 @@ const status = (over: object, more: object = {}) =>
     Self: {
       DNSName: "studio.tail1.ts.net.",
       UserID: 7,
-      TailscaleIPs: ["100.127.42.52", "fd7a:115c:a1e0::552b:2a35"],
-      Addrs: ["192.168.68.117:41641", "8.8.4.4:1090", "[2001:db8::1]:41641"],
+      TailscaleIPs: ["100.100.1.2", "fd7a:115c:a1e0::1:2"],
+      Addrs: ["192.168.1.117:41641", "8.8.4.4:1090", "[2001:db8::1]:41641"],
       ...over,
     },
     User: { 7: { LoginName: "ann@example.com" } },
@@ -35,7 +35,7 @@ test("only this computer and tailnet addresses get a connection", () => {
     "::1",
     "::ffff:127.0.0.1",
     "100.64.0.1",
-    "::ffff:100.127.42.52",
+    "::ffff:100.100.1.2",
     "fd7a:115c:a1e0::1",
   ])
     assert.equal(mayConnect(address), true, address);
@@ -56,11 +56,11 @@ test("a tagged machine belongs to nobody", () => {
     hosts: [
       "studio.tail1.ts.net",
       "studio",
-      "100.127.42.52",
-      "[fd7a:115c:a1e0::552b:2a35]",
+      "100.100.1.2",
+      "[fd7a:115c:a1e0::1:2]",
     ],
     name: "studio",
-    ip: "100.127.42.52",
+    ip: "100.100.1.2",
     owner: "ann@example.com",
     tun: true,
     publicIp: "8.8.4.4",
@@ -96,8 +96,8 @@ test("a foreign site cannot reach the dashboard through a browser", () => {
     "[::1]:80",
     "Studio.tail1.ts.net",
     "studio",
-    "100.127.42.52",
-    "[fd7a:115c:a1e0::552b:2a35]:80",
+    "100.100.1.2",
+    "[fd7a:115c:a1e0::1:2]:80",
   ])
     assert.equal(get(host), null, host);
   for (const host of [
@@ -212,7 +212,7 @@ test("only neighbours on a private network are near", () => {
   const lan = lanOf({
     lo0: [at("127.0.0.1", "8", none, true)],
     en0: [
-      at("192.168.68.110", "24"),
+      at("192.168.1.110", "24"),
       at("fe80::1", "64"),
       at("2001:db8:1::5", "64"),
     ],
@@ -221,8 +221,8 @@ test("only neighbours on a private network are near", () => {
     utun4: [at("100.113.1.2", "32", none), at("10.8.0.2", "24", none)],
   });
   for (const address of [
-    "192.168.68.7",
-    "::ffff:192.168.68.7",
+    "192.168.1.7",
+    "::ffff:192.168.1.7",
     "fe80::9%en0",
     "2001:db8:1::77",
   ])
@@ -241,7 +241,7 @@ test("only neighbours on a private network are near", () => {
     undefined,
   ])
     assert.equal(lan.has(address), false, address);
-  assert.deepEqual(lan.hosts, ["192.168.68.110", "[2001:db8:1::5]"]);
+  assert.deepEqual(lan.hosts, ["192.168.1.110", "[2001:db8:1::5]"]);
 });
 
 test("a peer does not become this computer while Tailscale starts", async (t) => {
