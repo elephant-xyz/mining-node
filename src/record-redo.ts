@@ -266,6 +266,14 @@ function releaseInputs(tx: Tx, archiveIds: string[], now: number) {
     .run();
 }
 
+function checkVersion(db: CountyDb | Tx, { configCommit }: CountyPlan) {
+  if (!isCurrentVersion(db, configCommit))
+    fail(
+      "The county is switching to another config version, ask again with that one",
+      409,
+    );
+}
+
 /** Queues the picked records. Safe to repeat: what is redone is not picked. */
 async function startRedo(
   db: CountyDb,
@@ -283,6 +291,7 @@ async function startRedo(
     if (!queued.length) continue;
     db.transaction(
       (tx) => {
+        checkVersion(tx, plan);
         const ids = queued.map(({ archiveId }) => archiveId);
         // Anything left from an earlier try starts afresh. New downloads also
         // end the redos that still wanted the old ones.
@@ -314,6 +323,7 @@ async function stopRedo(
   for (;;) {
     const ids = db.transaction(
       (tx) => {
+        checkVersion(tx, plan);
         const open = tx
           .select({ rowid: sql`rowid` })
           .from(redos)
@@ -542,19 +552,12 @@ type Deps = LiveConfigDeps & {
  */
 async function inVersion<T>(
   db: CountyDb,
-  { configCommit }: CountyPlan,
+  plan: CountyPlan,
   work: () => Promise<T>,
 ): Promise<T> {
-  const check = () => {
-    if (!isCurrentVersion(db, configCommit))
-      fail(
-        "The county is switching to another config version, ask again with that one",
-        409,
-      );
-  };
-  check();
+  checkVersion(db, plan);
   const result = await work();
-  check();
+  checkVersion(db, plan);
   return result;
 }
 
