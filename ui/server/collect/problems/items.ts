@@ -47,6 +47,7 @@ export function problemsOf(known: Known): Problem[] {
     ...verdicts(known),
     ...publishing(known),
     ...transforms(known),
+    ...joins(known),
     ...[...sources(known)].toSorted((a, b) => (b.count ?? 0) - (a.count ?? 0)),
     ...scripts(known),
   ];
@@ -144,7 +145,7 @@ function* pace({ live, verdicts }: Known): Generator<Draft> {
       id: `pace:${stage}`,
       severity: "slow",
       stage,
-      title: `${stage === "prepare" ? "Prepare" : "Transform"} is slow: ${n(perMinute)} records a minute, usually about ${n(Number(usual.toPrecision(2)))}`,
+      title: `${stage === "prepare" ? "Prepare" : "Transform"} is slow: ${n(perMinute)} records a minute ${stage === "prepare" ? "from open sources" : "where records wait"}, usually about ${n(Number(usual.toPrecision(2)))}`,
       hint: moving
         ? `${moving === 1 ? "One county is" : `${moving} counties are`} switching to a new configuration and ${moving === 1 ? "waits" : "wait"} meanwhile.`
         : null,
@@ -196,6 +197,28 @@ function* verdicts({ verdicts, titles, live }: Known): Generator<Draft> {
         : hint,
     };
   }
+}
+
+/** Whole data groups that stand still, for however few records. */
+function* joins({ live }: Known): Generator<Draft> {
+  for (const { name, title, running, joins, sources } of live.pipeline
+    ?.counties ?? [])
+    for (const join of joins)
+      if (running && join.stuck)
+        yield {
+          id: `held:${name}/${join.id}`,
+          severity: "slow",
+          stage: "prepare",
+          county: name,
+          where: join.id,
+          title: `${short(title)} ${join.stuck}`,
+          detail: join.error,
+          hint: sources.some(
+            (s) => join.sources.includes(s.id) && s.kind === "bulk",
+          )
+            ? null
+            : "The node keeps trying. A record that its site does not have must be taken off the source's list.",
+        };
 }
 
 /** Errors the node writes down while everything goes as planned. */

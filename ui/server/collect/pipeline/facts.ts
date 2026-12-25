@@ -3,6 +3,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CountyInfo, Plan } from "../../fleet.ts";
 import { HOUR, MINUTE } from "../../history.ts";
+import { PATIENCE } from "../problems/facts.ts";
+import { recordName } from "../problems/samples.ts";
+import { cause, commonest } from "../problems/texts.ts";
 
 /** What the node keeps about a source, as far as it is shown. */
 export type Progress = {
@@ -24,6 +27,8 @@ export type SourceFacts = {
   /** Wanted dates that could not be listed or still miss records. */
   failedDates: number;
   retrying: number;
+  /** A few of them that failed again and again, and why. Not told for dates. */
+  stubborn: { names: string[]; error: string | null };
   lastTen: number;
   lastHour: number;
   /** A date the walk was at a day ago, or when it began. */
@@ -86,14 +91,29 @@ export function readSources(
         | undefined;
       const progress: Progress = JSON.parse(row?.progress ?? "{}");
       const { list } = progress;
+      const failed = `FROM requests WHERE source_id = ? AND config_commit = ?
+             AND next_retry_at IS NOT NULL ${list ? "AND run_id = ?" : "AND run_id <> 'catch-up' AND (run_id >= ? OR run_id NOT LIKE '%-backfill-%')"}`;
+      const which = [id, plan.configCommit, list ?? through];
       const { retrying } = db
-        .prepare(
-          `SELECT count(*) AS retrying FROM requests WHERE source_id = ? AND config_commit = ?
-             AND next_retry_at IS NOT NULL ${list ? "AND run_id = ?" : "AND run_id <> 'catch-up' AND (run_id >= ? OR run_id NOT LIKE '%-backfill-%')"}`,
-        )
-        .get(id, plan.configCommit, list ?? through) as {
-        retrying: number;
-      };
+        .prepare(`SELECT count(*) AS retrying ${failed}`)
+        .get(...which) as { retrying: number };
+      const stubborn =
+        kindOf(county, plan, id) === "dates"
+          ? []
+          : (
+              db
+                .prepare(
+                  // Those that failed most often wait longest.
+                  `SELECT record_key AS key, row, attempts, last_error AS error ${failed}
+                   ORDER BY next_retry_at DESC LIMIT 50`,
+                )
+                .all(...which) as {
+                key: string;
+                row: string;
+                attempts: number;
+                error: string | null;
+              }[]
+            ).filter(({ attempts }) => attempts >= PATIENCE);
       const { lastHour, lastTen } = db
         .prepare(
           `SELECT count(*) AS lastHour, count(*) FILTER (WHERE registered_at > ?) AS lastTen
@@ -137,6 +157,10 @@ export function readSources(
           progress,
           failedDates: row?.failedDates ?? 0,
           retrying,
+          stubborn: {
+            names: stubborn.slice(0, 3).map((r) => recordName(r.key, r.row)),
+            error: commonest(stubborn.map((r) => cause(r.error))),
+          },
           lastTen,
           lastHour,
           walk: walk?.date ? { date: walk.date, at: walk.at } : null,

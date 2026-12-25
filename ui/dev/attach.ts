@@ -24,6 +24,7 @@ const cwd = new URL("..", import.meta.url).pathname;
 const out = `dist/${values.name}`; // Its own, so several can be built at once.
 for (const [part, config] of [
   ["page", "vite.config.ts"],
+  ["page", "vite.tv.config.ts"],
   ["server", "vite.server.config.ts"],
 ])
   execFileSync(

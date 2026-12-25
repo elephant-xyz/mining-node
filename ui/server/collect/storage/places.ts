@@ -167,12 +167,24 @@ export async function placesOf(
       "rollback",
     ].map((name) => join(root, name)),
     join(data, "publish"), // CLI versions
-    join(home, ".elephant-cli"),
     ...["camoucat", "camoucore", "elephant-cli"].map((name) =>
       join(home, "Library/Caches", name),
     ),
   ])
     deep.push(system(path, "Releases and tools", "Program"));
+
+  // One folder of 7,000 files for every version of the scripts. Each is
+  // remembered on its own, so that a restart goes on where it was.
+  const cli = join(home, ".elephant-cli");
+  for (const name of await list(cli)) {
+    const inside =
+      name === "cli-configurations" ? await list(join(cli, name)) : [""];
+    for (const version of inside)
+      deep.push({
+        ...system(join(cli, name, version), "Releases and tools", "Program"),
+        part: basename(cli),
+      });
+  }
 
   // The time before counties shared their records between data groups.
   for (const name of await list(join(data, "publish-runs")))

@@ -1,6 +1,10 @@
 // The one HTTP server: the page, the event stream and everything a viewer may
 // ask or change.
-import { NodeHttpServer, NodeStream } from "@effect/platform-node";
+import {
+  NodeHttpServer,
+  NodeHttpServerRequest,
+  NodeStream,
+} from "@effect/platform-node";
 import { ByteSize, Context, Effect, Layer, Semaphore, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import {
@@ -20,6 +24,7 @@ import { createServer } from "node:http";
 import { createSecureServer } from "node:http2";
 import { isIPv4, type Socket } from "node:net";
 import { readFile } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { constants, createGzip } from "node:zlib";
 import { Access } from "./access.ts";
@@ -85,6 +90,10 @@ class Doors extends Context.Service<
 const at = (host: string, port: number, scheme = "http") =>
   `${scheme}://${host}${port === (scheme === "http" ? 80 : 443) ? "" : `:${port}`}`;
 
+/** The address on the mining computer itself. */
+const homeOf = (name: string | null, env: Env["Service"], open: boolean) =>
+  at(`${name ?? "miner"}.localhost`, open ? env.publicPort : env.port);
+
 const view = HttpApiBuilder.group(
   api,
   "view",
@@ -97,12 +106,7 @@ const view = HttpApiBuilder.group(
     const addresses = Effect.fnUntraced(function* (trusted: boolean) {
       const { publicPort, tlsPort } = env;
       const name = yield* access.name;
-      const found: Addresses = {
-        here: at(
-          `${name ?? "miner"}.localhost`,
-          doors.http ? publicPort : env.port,
-        ),
-      };
+      const found: Addresses = { here: homeOf(name, env, doors.http) };
       const near = yield* access.near;
       if (near?.length) {
         found.localIp = near.find(isIPv4);
@@ -404,7 +408,7 @@ const compress = HttpMiddleware.compression({
 /** The numbers come with the page, so they need no second round trip. */
 const withState = Effect.fnUntraced(function* (
   page: HttpServerResponse.HttpServerResponse,
-  dist: string,
+  file: string,
   via: Asker["via"],
   { id, state }: ReturnType<Live["Service"]["snapshot"]>,
 ) {
@@ -413,9 +417,7 @@ const withState = Effect.fnUntraced(function* (
     !page.headers["content-type"]?.startsWith("text/html")
   )
     return page;
-  const html = yield* Effect.promise(() =>
-    readFile(join(dist, "index.html"), "utf8"),
-  );
+  const html = yield* Effect.promise(() => readFile(file, "utf8"));
   // Texts from outside must not end the script.
   const json = JSON.stringify(state).replaceAll("<", "\\u003c");
   return HttpServerResponse.text(
@@ -437,13 +439,22 @@ const guard = <R>(dist: string, door: Effect.Effect<Pass, never, R>) =>
         (handler) =>
           Effect.gen(function* () {
             const request = yield* HttpServerRequest.HttpServerRequest;
+            // For televisions, see src/tv.
+            const file = /^\/tv(\.html)?(\?|$)/.test(request.url)
+              ? "tv.html"
+              : "index.html";
             const response = yield* pass(request).pipe(
               Effect.matchEffect({
                 onFailure: Effect.succeed,
                 onSuccess: ({ trusted, via }) =>
                   compress(
                     Effect.flatMap(handler, (page) =>
-                      withState(page, dist, via, live.snapshot(trusted)),
+                      withState(
+                        page,
+                        join(dist, file),
+                        via,
+                        live.snapshot(trusted),
+                      ),
                     ),
                   ),
               }),
@@ -607,17 +618,49 @@ const guests =
       { disableLogger: true, disableListenLog: true },
     ).pipe(Layer.provide(Layer.succeed(Doors, { http: false, tls: null })));
 
+const isOwn = (address = "") =>
+  Object.values(networkInterfaces()).some((all) =>
+    all?.some((a) => a.address === address.replace(/^::ffff:|%.*$/g, "")),
+  );
+/**
+ * The door for everybody but guests. On the mining computer the .local name
+ * leads to the page where changes are possible, which has another name.
+ */
+const front = Effect.gen(function* () {
+  const env = yield* Env;
+  const access = yield* Access;
+  const doors = yield* Doors;
+  return Effect.fnUntraced(function* (
+    request: HttpServerRequest.HttpServerRequest,
+  ) {
+    const { method, url, headers } = request;
+    if (
+      method !== "GET" ||
+      !/^\/(?!api\/)/.test(url) ||
+      !headers.accept?.includes("text/html")
+    )
+      return yield* Effect.mapError(access.admit(request), answer);
+    const { remoteAddress } =
+      NodeHttpServerRequest.toIncomingMessage(request).socket;
+    const name = yield* access.name;
+    if (
+      name &&
+      headers.host?.toLowerCase().replace(/:\d+$/, "") === name + ".local" &&
+      isOwn(remoteAddress)
+    )
+      return yield* Effect.fail(
+        HttpServerResponse.redirect(homeOf(name, env, doors.http) + url),
+      );
+    return yield* Effect.mapError(access.admit(request), (e) =>
+      HttpServerResponse.text(e.message, { status: e.status }),
+    );
+  });
+});
+
 export const web = (dist: string) =>
   HttpRouter.serve(
     Layer.mergeAll(
-      guard(
-        dist,
-        Effect.map(
-          Access,
-          (access) => (request) =>
-            Effect.mapError(access.admit(request), answer),
-        ),
-      ),
+      guard(dist, front),
       HttpApiBuilder.layer(api).pipe(
         Layer.provide([view, operate]),
         Layer.provide(gate),

@@ -1,4 +1,4 @@
-import { ChevronDownIcon, CopyIcon, FileDownIcon } from "lucide-react";
+import { ChevronDownIcon, CopyIcon, FileDownIcon, TvIcon } from "lucide-react";
 import { useRef } from "react";
 import { toast } from "sonner";
 import type { Addresses, Session } from "../../shared/contract.ts";
@@ -70,6 +70,11 @@ export function NodeMenu() {
             ) : null;
           })}
         </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem render={<a href="/tv" />}>
+          <TvIcon aria-hidden="true" />
+          TV view
+        </DropdownMenuItem>
         {secure && via !== "network" ? (
           <>
             <DropdownMenuSeparator />

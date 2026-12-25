@@ -2,7 +2,13 @@ import { NodeServices } from "@effect/platform-node";
 import { Effect, Fiber, Layer, Stream } from "effect";
 import { TestClock } from "effect/testing";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +20,7 @@ import {
   countEnded,
   type Counts,
 } from "../server/collect/pipeline/counts.ts";
+import { readSources } from "../server/collect/pipeline/facts.ts";
 import {
   countyOf,
   pacesOf,
@@ -112,9 +119,8 @@ function database() {
   return { db, download, end };
 }
 
-test("counts every record once, across the past, the present and a restart", async () => {
-  const own = mkdtempSync(join(tmpdir(), "pipeline-"));
-  const { db, download, end } = database();
+/** The pipeline on a node that answers from here. */
+const running = (own: string, db: DatabaseSync, planned = () => plan) => {
   const services = Layer.mergeAll(Live.layer, History.layer).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
@@ -153,7 +159,7 @@ test("counts every record once, across the past, the present and a restart", asy
               ],
             }),
             active: Effect.succeed([county]),
-            plan: () => Effect.succeed(plan),
+            plan: () => Effect.sync(planned),
             db: () => Effect.succeed(db),
             commit: () => Effect.succeed("new"),
           }),
@@ -161,6 +167,15 @@ test("counts every record once, across the past, the present and a restart", asy
       ),
     ),
   );
+  return pipeline.pipe(
+    Layer.provideMerge(services),
+    Layer.provideMerge(Layer.merge(TestClock.layer(), NodeServices.layer)),
+  );
+};
+
+test("counts every record once, across the past, the present and a restart", async () => {
+  const own = mkdtempSync(join(tmpdir(), "pipeline-"));
+  const { db, download, end } = database();
   /** Starts the dashboard, looks at it, and stops it. */
   const session = Effect.gen(function* () {
     const live = yield* Live;
@@ -191,11 +206,7 @@ test("counts every record once, across the past, the present and a restart", asy
     return { flows, pipeline: live.get("pipeline")!, node: live.get("node") };
   });
   const run = () =>
-    session.pipe(
-      Effect.provide(pipeline.pipe(Layer.provideMerge(services))),
-      Effect.provide(Layer.merge(TestClock.layer(), NodeServices.layer)),
-      Effect.runPromise,
-    );
+    session.pipe(Effect.provide(running(own, db)), Effect.runPromise);
 
   try {
     const now = Date.now();
@@ -271,6 +282,60 @@ test("counts every record once, across the past, the present and a restart", asy
   }
 });
 
+test("a data group that comes back is counted again, without an alarm", async (t) => {
+  const own = mkdtempSync(join(tmpdir(), "pipeline-"));
+  t.after(() => rmSync(own, { recursive: true }));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { db, download, end } = database();
+  for (let i = 0; i < 3; i++)
+    end(download(Date.now() - 5 * HOUR), "property", Date.now() - 4 * HOUR);
+  const few = {
+    ...plan,
+    dataGroups: ["Sales History"],
+    publications: { "Sales History": ["sales"] },
+  };
+  db.exec(
+    `UPDATE sources SET progress = '{"list":"list-1","expected":3,"listDone":true}'`,
+  );
+  let now = plan;
+  await Effect.gen(function* () {
+    const live = yield* Live;
+    yield* Effect.forkChild(Stream.runDrain(live.events(true)));
+    const pass = Effect.gen(function* () {
+      for (let i = 0; i < 12; i++) {
+        t.mock.timers.tick(5_000);
+        yield* TestClock.adjust("5 seconds");
+      }
+      const [pinal] = live.get("pipeline")!.counties;
+      return {
+        note: pinal!.note,
+        all: pinal!.groups.map((g) => [
+          g.name,
+          g.transform.done,
+          g.transform.waiting,
+        ]),
+      };
+    });
+    const both = [
+      ["County", 3, 3],
+      ["Sales History", 0, 0],
+    ];
+    assert.deepEqual(yield* pass, { note: null, all: both });
+    now = few;
+    assert.deepEqual((yield* pass).all, [["Sales History", 0, 0]]);
+    // The node makes the steps anew, the finished ones finished.
+    db.exec("UPDATE steps SET rowid = rowid + 100");
+    now = plan;
+    assert.deepEqual(yield* pass, { note: null, all: both });
+    // Nobody takes them on.
+    for (let i = 0; i < 10; i++) yield* pass;
+    assert.equal(
+      (yield* pass).note,
+      "Nothing in County was transformed in the last hour",
+    );
+  }).pipe(Effect.provide(running(own, db, () => now)), Effect.runPromise);
+});
+
 test("tells when the work ends, what is paused and what needs a person", () => {
   const now = Date.parse("2026-12-25T10:00:00Z");
   const counts = (o: Partial<Counts>): Counts => ({
@@ -289,7 +354,13 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     since: now - 20 * HOUR,
     last: now - HOUR,
   });
-  const idle = { failedDates: 0, retrying: 0, lastTen: 0, lastHour: 0 };
+  const idle = {
+    failedDates: 0,
+    retrying: 0,
+    stubborn: { names: [], error: null },
+    lastTen: 0,
+    lastHour: 0,
+  };
   const facts: Facts = {
     county,
     plan,
@@ -332,7 +403,8 @@ test("tells when the work ends, what is paused and what needs a person", () => {
       ["sales_history", { ten: 100, hour: 6000 }],
     ]),
     measured: true,
-    // What the last minutes were like does not matter to the estimates.
+    idleAt: new Map(),
+    // Longer work is estimated by the day, not by the last ten minutes.
     paces: {
       sources: new Map([
         ["assessor", pace(5)],
@@ -363,6 +435,32 @@ test("tells when the work ends, what is paused and what needs a person", () => {
   // Fast enough, so it ends with its source.
   assert.equal(sales!.etaAt, now + 5 * HOUR);
   assert.equal(seen.etaAt, now + 5 * HOUR);
+
+  // What the present speed ends within the hour needs no usual one.
+  const quick = countyOf(
+    {
+      ...facts,
+      paces: { ...facts.paces, sources: new Map() },
+      sources: new Map([
+        ["assessor", { ...facts.sources.get("assessor")!, lastTen: 200 }],
+        [
+          "permits",
+          {
+            ...idle,
+            progress: { cursor: "2023-12-31", pass: "initial" },
+            walk: null,
+          },
+        ],
+      ]),
+      finished: new Map([["county", { ten: 500, hour: 500 }]]),
+    },
+    now,
+  );
+  assert.deepEqual(
+    [quick.sources[0]!.etaAt, quick.groups[0]!.transform.etaAt],
+    // 600 at 20 a minute, and 1,260 at 50.
+    [now + 30 * MINUTE, now + 30 * MINUTE],
+  );
 
   // One source without an end leaves the county without one.
   const unknown = countyOf(
@@ -461,6 +559,19 @@ test("tells when the work ends, what is paused and what needs a person", () => {
     countyOf(failing, now).note,
     "Nothing arrived from app1.pinal.gov in the last hour",
   );
+  // New work gets a few minutes before its silence means something.
+  const fresh = (minutes: number) =>
+    countyOf(
+      {
+        ...facts,
+        active: new Map(),
+        finished: new Map(),
+        idleAt: new Map([["county", now - minutes * MINUTE]]),
+      },
+      now,
+    ).note;
+  assert.equal(fresh(9), null);
+  assert.equal(fresh(11), "Nothing in County was transformed in the last hour");
   assert.deepEqual(
     [countyOf({ ...facts, verdict: "owner mismatch" }, now)].map((c) => [
       c.health,
@@ -528,4 +639,121 @@ test("rejections that are done again leave the right kinds behind", () => {
   db.exec("UPDATE steps SET status = 'ready' WHERE archive_id = 'a'");
   const [now] = countEnded(db, "new", all).values();
   assert.deepEqual([now!.rejected, now!.invalid, now!.errored], [1, 0, 0]);
+});
+
+test("a join that waits only for failing downloads says so", () => {
+  const { db } = database();
+  const joined: Plan = {
+    ...plan,
+    sources: {
+      assessor: { mode: "direct", host: "a.example.gov" },
+      rolls: { mode: "direct", host: "b.example.gov" },
+    },
+    datasets: {
+      parcels: { sources: ["assessor", "rolls"], assemble: "join.js" },
+    },
+    transforms: {
+      property: { dataset: "parcels" },
+      sales: { dataset: "parcels" },
+    },
+    publications: { County: ["property"], "Sales History": ["sales"] },
+  };
+  db.exec("DELETE FROM sources");
+  const add = db.prepare("INSERT INTO sources VALUES (?, 'new', ?)");
+  const list = { list: "list-1", expected: 100 };
+  add.run("assessor", JSON.stringify({ ...list, prepared: 98 }));
+  add.run("rolls", JSON.stringify({ ...list, prepared: 100, listDone: true }));
+  const fail = db.prepare(
+    `INSERT INTO requests (source_id, config_commit, run_id, record_index, record_key, row, attempts, next_retry_at, last_error)
+     VALUES ('assessor', 'new', 'list-1', ?, 'r-hash', ?, ?, ?, 'HTTP 404')`,
+  );
+  const seen = (stored: number) => {
+    const info = {
+      ...county,
+      settings: {
+        state: "AZ",
+        sources: { assessor: { list: "a.csv" }, rolls: { list: "b.csv" } },
+      },
+    };
+    const { joins, note, health } = countyOf(
+      {
+        county: info,
+        plan: joined,
+        sources: readSources(db, info, joined, Date.now()),
+        stored: new Map([
+          ["assessor", stored],
+          ["rolls", 100],
+        ]),
+        joins: [],
+        counts: new Map(),
+        pacers: new Map(),
+        active: new Map([["assessor/fetch", 1]]),
+        paces: { sources: new Map(), groups: new Map() },
+        idleAt: new Map(),
+        switching: false,
+        finished: new Map(),
+        measured: true,
+        verdict: "running",
+      },
+      Date.now(),
+    );
+    return [health, note, joins[0]!.stuck, joins[0]!.error];
+  };
+  // Failed once or twice: it may work the next time.
+  fail.run(1, '{"parcel_id":"12-3"}', 2, 9);
+  fail.run(2, '{"parcel_id":"12-4"}', 1, 8);
+  assert.deepEqual(seen(98), ["ok", null, null, null]);
+  db.exec("UPDATE requests SET attempts = 7 WHERE record_index = 1");
+  // Another record can still be downloaded.
+  assert.deepEqual(seen(97).slice(2), [null, null]);
+  const stuck =
+    "County and Sales History wait for 2 downloads that keep failing";
+  assert.deepEqual(seen(98), [
+    "attention",
+    stuck,
+    stuck,
+    "assessor cannot download 12-3 and 1 more: HTTP 404",
+  ]);
+});
+
+test("follows other data groups within seconds", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "fleet-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  writeFileSync(join(root, "config.applied.json"), '{"nodeId":"studio"}');
+  t.mock.timers.enable({ apis: ["Date"], now: 1e12 });
+  let asked = 0;
+  await Effect.gen(function* () {
+    const fleet = yield* Fleet;
+    const look = (dataGroups: string[]) =>
+      fleet.plan({ ...county, settings: { state: "AZ", dataGroups } });
+    yield* look(["County"]);
+    t.mock.timers.tick(500_000);
+    yield* look(["County"]);
+    assert.equal(asked, 1);
+    // The node may need a moment for its plan.
+    assert.deepEqual((yield* look(["County", "Tax"]))!.dataGroups, [
+      "County",
+      "Tax",
+    ]);
+    assert.equal(asked, 2);
+  }).pipe(
+    Effect.provide(
+      Fleet.layer.pipe(
+        Layer.provide([
+          Layer.succeed(
+            Env,
+            Env.of({ config: join(root, "config.yaml"), data: root } as never),
+          ),
+          Layer.mock(Restate, {
+            call: () => {
+              asked++;
+              const dataGroups = asked === 1 ? ["County"] : ["County", "Tax"];
+              return Effect.succeed({ plan: { ...plan, dataGroups } } as never);
+            },
+          }),
+        ]),
+      ),
+    ),
+    Effect.runPromise,
+  );
 });

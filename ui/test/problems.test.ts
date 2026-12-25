@@ -351,7 +351,7 @@ test("says that work is slow, but not just after a start", () => {
   const notice = [
     [
       "pace:transform",
-      "Transform is slow: 70 records a minute, usually about 1,200",
+      "Transform is slow: 70 records a minute where records wait, usually about 1,200",
       "One county is switching to a new configuration and waits meanwhile.",
     ],
   ];
@@ -359,6 +359,36 @@ test("says that work is slow, but not just after a start", () => {
   assert.deepEqual(seen(now - 31 * 60_000), notice);
   assert.deepEqual(seen(now - 29 * 60_000), []);
   assert.deepEqual(seen(null, true), []);
+});
+
+test("tells of a join that waits for a failing download", () => {
+  const stuck = "County and Tax wait for one download that keeps failing";
+  const error = "clerk cannot download 12-3: HTTP 404";
+  const join = { id: "parcels", sources: ["clerk"], done: 0, total: 9 };
+  const [item, ...more] = problemsOf(
+    known({
+      live: {
+        pipeline: {
+          at: 0,
+          slow: [],
+          totals: {} as never,
+          counties: [
+            {
+              ...lake([source({ kind: "list" })]),
+              joins: [
+                { ...join, state: "waiting", stuck, error },
+                { ...join, state: "waiting", stuck: null, error: null },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+  );
+  assert.deepEqual(
+    [item!.severity, item!.title, item!.detail, more],
+    ["slow", `Lake ${stuck}`, error, []],
+  );
 });
 
 test("a node that is down is the first problem", () => {

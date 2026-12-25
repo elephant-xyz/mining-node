@@ -1,3 +1,7 @@
+// A browser from before 2023 cannot draw this page, but it can draw the one for
+// televisions. Nothing newer than Chrome 76 knows may be written in this file.
+if (!Map.groupBy || !window.CSSLayerBlockRule) location.replace("/tv");
+
 // A device that trusts this node's certificate moves on to HTTPS; any other one
 // stays here. See server/tls.ts.
 if (location.protocol === "http:" && location.hostname.endsWith(".local"))
@@ -19,7 +23,7 @@ if (location.protocol === "http:" && location.hostname.endsWith(".local"))
     document.documentElement.dataset.theme = theme;
     document
       .querySelector("meta[name=theme-color]")
-      ?.setAttribute("content", theme === "dark" ? "#151212" : "#423e3e");
+      .setAttribute("content", theme === "dark" ? "#151212" : "#423e3e");
   };
   apply();
   system.addEventListener("change", apply);

@@ -202,7 +202,13 @@ export class Fleet extends Context.Service<
             const current = yield* commit(county);
             if (
               known &&
-              now - known.at < 600_000 &&
+              now - known.at <
+                // The node plans other data groups within seconds, and the
+                // configuration version stays the same.
+                (String(known.plan.dataGroups) ===
+                String(county.settings.dataGroups)
+                  ? 600_000
+                  : 10_000) &&
               (!current || known.plan.configCommit === current)
             )
               return known.plan;
@@ -211,7 +217,7 @@ export class Fleet extends Context.Service<
               `HarvestFleet/${nodeId}/pinnedPlan`,
               county.name,
             );
-            if (!answer) return known?.plan ?? null;
+            if (!answer?.plan) return known?.plan ?? null;
             plans.set(county.name, { at: now, plan: answer.plan });
             return answer.plan;
           }).pipe(

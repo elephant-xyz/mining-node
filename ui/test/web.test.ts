@@ -94,6 +94,7 @@ async function start(
   mkdirSync(join(root, "counties"));
   mkdirSync(join(root, "page/assets"), { recursive: true });
   writeFileSync(join(root, "page/index.html"), "<body>Miner</body>");
+  writeFileSync(join(root, "page/tv.html"), "<body>Television</body>");
   writeFileSync(join(root, "page/theme.js"), "");
   writeFileSync(join(root, "page/assets/app-1.js"), "let a = 1;".repeat(500));
   const path = (name: string) =>
@@ -345,11 +346,15 @@ test("the page gets everything once and then the changes, packed or not", async 
 
 test("serves the page to this computer and nothing to a foreign site", async (t) => {
   const { ask } = await start(t);
-  const page = await ask("GET", "/counties/pinellas", undefined, {
-    accept: "text/html",
-  });
+  const html = { accept: "text/html" };
+  const page = await ask("GET", "/counties/pinellas", undefined, html);
   assert.match(page.bytes.toString(), /^<body>Miner<script .*<\/body>$/);
   assert.equal(page.headers["cache-control"], "no-store");
+  for (const path of ["/tv", "/tv.html", "/tv?x"])
+    assert.match(
+      (await ask("GET", path, undefined, html)).bytes.toString(),
+      /^<body>Television<script .* id="live".*<\/body>$/,
+    );
   const theme = await ask("GET", "/theme.js");
   assert.equal(theme.headers["cache-control"], "private, max-age=86400");
   assert.match(
@@ -492,6 +497,24 @@ test("the local network looks, over HTTPS too, until it is shut out", async (t) 
   }
   // Somebody in the network can point that name at this computer's own port.
   assert.equal((await ask("GET", "/", undefined, { host: name })).status, 403);
+  // A browser on this computer goes on to the page that can change things.
+  const html = { accept: "text/html,*/*;q=0.8" };
+  const home = `http://${name.replace(/local$/, "localhost")}:${publicPort}`;
+  const moved = [
+    await over("http")("/county/lake?a=1", html),
+    await over("https")("/county/lake?a=1", html),
+    await ask("GET", "/county/lake?a=1", undefined, { host: name, ...html }),
+  ];
+  assert.deepEqual(
+    moved.map(({ status, headers }) => [status, headers.location]),
+    Array(3).fill([302, home + "/county/lake?a=1"]),
+  );
+  // Nothing else does, and a refused page is a text to read.
+  assert.equal((await over("http")("/api/session", html)).status, 200);
+  assert.equal((await over("http")("/", { ...html, host: near })).status, 200);
+  const refused = await over("http")("/", { ...html, host: "evil.example" });
+  assert.equal(refused.status, 403);
+  assert.match(refused.text, /^This address does not belong/);
 
   const client = connect(`https://${near}:${tlsPort}`, {
     ca,
@@ -596,8 +619,11 @@ test("sources on one site change together, in both counties", async (t) => {
       changes: [{ path: ["sources", "permits", "pacing", key], value }],
     });
   assert.equal((await change("minGapMs", 1500)).status, 200);
-  assert.equal(node.calls.at(-1)!.path, "/NodeSettings/n1/apply");
-  assert.equal(node.calls.at(-1)!.body, '["pinellas","volusia"]');
+  const applied = node.calls.filter((c) => c.path.endsWith("/apply"));
+  assert.deepEqual(
+    applied.map((c) => c.body),
+    ['["pinellas","volusia"]'],
+  );
   assert.equal(text("pinellas"), PINELLAS.replace("900", "1500"));
   assert.equal(text("volusia"), VOLUSIA.replace("900", "1500"));
 
@@ -1032,6 +1058,10 @@ test("a guest looks and can do nothing else", async (t) => {
   assert.match(
     (await guest("GET", "/", { ...headers, accept: "text/html" })).body,
     /Miner<script .* data-via="link"/,
+  );
+  assert.match(
+    (await guest("GET", "/tv", { ...headers, accept: "text/html" })).body,
+    /Television<script .* data-via="link"/,
   );
   const asset = await guest("GET", "/assets/app-1.js", headers);
   assert.match(asset.body, /let a = 1;/);

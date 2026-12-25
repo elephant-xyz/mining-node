@@ -38,20 +38,27 @@ export function schemaRemarks(name: string, text: string): Remark[] {
 
 function remarksIn(node: ParsedNode | Node | null, schema: Schema): Remark[] {
   if (!node || isAlias(node)) return [];
-  const tried = kinds(schema).map((kind) => remarksOf(node, kind));
+  const all = kinds(schema);
+  // A group with a mistake is still meant as one where "false" would do, too.
+  const shape = isMap(node) ? "object" : isSeq(node) ? "array" : null;
+  const own = all.filter(({ type }) => shape && (!type || type === shape));
+  const tried = (own.length ? own : all).map((kind) =>
+    remarksOf(node, kind, schema),
+  );
   // The kind it was meant to be is the one it fits best.
   return tried.reduce((best, now) => (now.length < best.length ? now : best));
 }
 
-function remarksOf(node: Node, schema: Schema): Remark[] {
+/** `whole` has every kind that the setting may be. */
+function remarksOf(node: Node, schema: Schema, whole: Schema): Remark[] {
   const [from, to] = node.range!;
   const remark = (message: string, at = [from, to]): Remark[] => [
     { from: at[0]!, to: at[1]!, kind: "hint", message },
   ];
   const wrong = () =>
     remark(
-      `The node takes ${accepts(schema)} here.` +
-        (schema.description ? ` ${schema.description}.` : ""),
+      `The node takes ${accepts(whole)} here.` +
+        (whole.description ? ` ${whole.description}.` : ""),
     );
   if (isMap<Node, Node | null>(node)) {
     // A schema without a type takes anything.

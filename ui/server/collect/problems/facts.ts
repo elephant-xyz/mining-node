@@ -11,7 +11,7 @@ export type Facts = {
     source: string;
     /** Dates or lists with such downloads. */
     runs: number;
-    /** Failed at least five times: half an hour of trying. */
+    /** Failed at least PATIENCE times. */
     stubborn: number;
     error: string | null;
   }[];
@@ -28,7 +28,8 @@ export type Facts = {
 };
 
 const PAGE = 2000;
-const PATIENCE = 5;
+/** Failures of one download: half an hour of trying. */
+export const PATIENCE = 5;
 const CODES = 200;
 const REST = "Other reasons";
 export const NO_CODE = "UNKNOWN";

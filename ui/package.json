@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "server": "node --watch-path=server --watch-path=shared server/main.ts",
-    "build": "vite build && vite build --config vite.server.config.ts",
+    "build": "vite build && vite build --config vite.tv.config.ts && vite build --config vite.server.config.ts",
     "typecheck": "tsc -b",
     "check": "oxlint --deny-warnings . && oxfmt --check . && tsc -b",
     "format": "oxfmt --write .",

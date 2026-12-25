@@ -345,14 +345,20 @@ test(
   { skip: process.platform !== "linux" },
   () => {
     const before = readLinux();
-    while (Date.now() - before.at < 500);
+    // Half a second of the processor, however long a busy machine takes for it.
+    const start = process.cpuUsage();
+    for (let used = 0; used < 500_000;) {
+      const { user, system } = process.cpuUsage(start);
+      used = user + system;
+    }
     const after = readLinux();
     const seen = between(
       before,
       after,
       rolesOf(after.processes, { ...env, pid: process.pid }),
     );
-    assert.ok(seen.cpu.dashboard > 0.7, `${seen.cpu.dashboard} of one core`);
+    const ms = seen.cpu.dashboard * (after.at - before.at);
+    assert.ok(ms > 350, `${ms} ms of 500`);
     assert.ok(seen.memory.parts.dashboard > 10e6);
     assert.ok(seen.memory.used < seen.memory.total);
   },

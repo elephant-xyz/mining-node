@@ -26,6 +26,7 @@
   "include": [
     "vite.config.ts",
     "vite.server.config.ts",
+    "vite.tv.config.ts",
     "server",
     "shared",
     "test",

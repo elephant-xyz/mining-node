@@ -94,7 +94,10 @@ export type County = {
   health: "ok" | "waiting" | "attention" | "stopped";
   /** One short sentence that explains a health other than ok. */
   note: string | null;
-  /** An estimate at the speed of the last 24 hours: all of it is transformed. */
+  /**
+   * An estimate: all of it is transformed. At the speed of the last 24 hours,
+   * or of the last ten minutes when that ends it within the hour.
+   */
   etaAt: Millis | null;
   sources: Source[];
   joins: Join[];
@@ -139,6 +142,8 @@ export type Join = {
   state: "waiting" | "ready" | "running" | "completed" | "failed";
   done: number;
   total: number | null;
+  /** Said when only failing downloads are left to wait for. `error` names them. */
+  stuck: string | null;
   error: string | null;
 };
 

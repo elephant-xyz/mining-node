@@ -113,6 +113,8 @@ test("shows what takes the space, again after a restart", async (t) => {
     zip({ "page.html": noise }),
   );
   put("data/counties/12105.sqlite", noise);
+  for (const version of ["a", "b"])
+    put(`.elephant-cli/cli-configurations/${version}/script.js`, noise);
 
   const base = Layer.mergeAll(Live.layer, History.layer, Fleet.layer).pipe(
     Layer.provideMerge(Restate.layer),
@@ -159,6 +161,12 @@ test("shows what takes the space, again after a restart", async (t) => {
   const seen = await watch(
     (parts) =>
       has("Older downloads")(parts) && has("Transformed records")(parts),
+  );
+  // Every version is read and remembered alone, and shown as one.
+  const scripts = seen.parts.filter(({ part }) => part === ".elephant-cli");
+  assert.deepEqual(
+    scripts.map(({ files }) => files),
+    [2],
   );
   const brief = seen.parts
     .filter(

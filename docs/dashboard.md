@@ -21,6 +21,12 @@ For somebody without Tailscale, [make a link](#share-it-by-a-link). The menu bes
 
 There is no `http://<hostname>.elephant`: no device finds a name that ends like that by itself, and in a foreign network anybody could answer for it. On the mining Mac, `http://<hostname>.elephant.localhost` works without any setup.
 
+## On a television
+
+Type the Mac's local IP address and `/tv` into the television's browser, such as `http://192.168.1.20/tv`. "TV view" in the menu beside the node's name opens the same picture on a computer. It is one dark screen for reading from across the room, and nothing on it needs a remote: what needs a person, how fast records are prepared and transformed compared with the last 24 hours, the records proposed in that time, free disk space, CPU, and every running county. Counties that do not fit take turns every 15 seconds. When the connection is lost, the line at the top turns red and the numbers fade.
+
+It works in browsers from 2021 on. The other pages need a browser from late 2023, and an older one comes to `/tv` by itself. A guest with a [share link](#share-it-by-a-link) can open it too: open the link first, then add `/tv` to the address. Turn off the television's screen saver. Tested with Chromium 76, 79, 94 and 108, the versions in Samsung and LG sets of 2021, 2023 and 2024, but not on a real television.
+
 ## Who sees what
 
 | Visitor                                                     | Numbers | Error texts, records, settings | Changes |
@@ -32,7 +38,7 @@ There is no `http://<hostname>.elephant`: no device finds a name that ends like 
 | Whoever has a [share link](#share-it-by-a-link)             | yes     | no                             | no      |
 | Anyone else                                                 | no      | no                             | no      |
 
-A Mac with a Tailscale tag belongs to nobody. Only visitors who may make changes see the public IP address and the Tailscale addresses. The local network may never change anything, not even from the Mac itself through its `.local` name: anybody in a network can pretend to be a `.local` name.
+A Mac with a Tailscale tag belongs to nobody. Only visitors who may make changes see the public IP address and the Tailscale addresses. The local network may never change anything, not even from the Mac itself through its `.local` name: anybody in a network can pretend to be a `.local` name. So the Mac itself is sent on to its `.localhost` name when it opens that one.
 
 `~/.local/share/elephant-miner/dashboard/access.json` changes both rules. `allow` takes Tailscale logins. `lan: false` shuts the local network out, for a Mac in an office or another place with strangers:
 

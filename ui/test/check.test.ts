@@ -60,6 +60,26 @@ test("marks what the node would refuse where it stands", () => {
   ]);
 });
 
+test("names every kind of value a setting may have", () => {
+  assert.deepEqual(
+    remarks(
+      "nodeId: n1\ncounties: {}\ntransformConcurrency: 0\nheartbeat: { ipAdress: x }\n",
+      "",
+    ),
+    [
+      ["nodeId", "Missing: storage."],
+      [
+        "0",
+        "The node takes false, or a whole number from 1 here. Transforms at once, for all counties. false means no limit.",
+      ],
+      [
+        "ipAdress",
+        "This dashboard does not know ipAdress. Check the spelling.",
+      ],
+    ],
+  );
+});
+
 test("marks the first mistake in the YAML", () => {
   assert.equal(syntaxRemarks(COUNTY).length, 0);
   const [remark, ...more] = syntaxRemarks("state: MD\nstate: FL\n");

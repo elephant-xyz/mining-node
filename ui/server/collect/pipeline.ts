@@ -23,6 +23,7 @@ import {
   outputPoints,
   rowsSince,
   stepsSince,
+  waitingIn,
   type Backfill,
   type Counts,
   type Rows,
@@ -71,6 +72,8 @@ type Track = {
   switching: boolean;
   /** The history knows its last hour. */
   measured: boolean;
+  /** When a data group last had nothing to do, or we began to look. */
+  idleAt: Map<string, number>;
   /** For the history, written once a minute. */
   points: Point[];
 };
@@ -217,6 +220,12 @@ const collect = Effect.gen(function* () {
     return found;
   };
 
+  /** Whatever waits now gets time to start before anybody is alarmed. */
+  const anew = (t: Track) => {
+    for (const group of groupsOf(t.plan).values())
+      t.idleAt.set(group, Date.now());
+  };
+
   const load = Effect.fnUntraced(function* (
     county: CountyInfo,
     plan: Plan,
@@ -240,6 +249,7 @@ const collect = Effect.gen(function* () {
       paces: { sources: new Map(), groups: new Map() },
       switching: false,
       measured: false,
+      idleAt: new Map(),
       points: [],
     };
     const saved = yield* history.note(`pipeline:${fips}`);
@@ -259,6 +269,7 @@ const collect = Effect.gen(function* () {
       t.endedAt = mark.at;
       settle(t, all, now);
     }
+    anew(t);
     yield* seed(t);
     yield* readPaces(t, now);
     tracks.set(name, t);
@@ -283,6 +294,15 @@ const collect = Effect.gen(function* () {
     for (const { source, n } of downloads)
       stored.set(source, (stored.get(source) ?? 0) + n);
     t.rows = rows;
+    const groups = groupsOf(plan);
+    const busy = new Set(
+      [...groups].flatMap(([id, group]) => {
+        const count = counts.get(id);
+        return count && waitingIn(count) > 0 ? group : [];
+      }),
+    );
+    for (const group of groups.values())
+      if (!busy.has(group)) t.idleAt.set(group, Date.now());
   };
 
   const recount = (t: Track, now: number) => {
@@ -652,7 +672,13 @@ const collect = Effect.gen(function* () {
     }
     if (known?.plan.configCommit !== commit || known.db !== db)
       return yield* load(county, plan, db);
+    const other = String(known.plan.dataGroups) !== String(plan.dataGroups);
     Object.assign(known, { county, plan, switching: false });
+    if (other) {
+      // A data group that comes back brings its records with it.
+      known.countedAt = 0;
+      anew(known);
+    }
     advance(known);
     return known;
   });

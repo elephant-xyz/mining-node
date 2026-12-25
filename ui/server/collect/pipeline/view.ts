@@ -9,7 +9,8 @@ import type {
 } from "../../../shared/contract.ts";
 import { groupKey, type CountyInfo, type Plan } from "../../fleet.ts";
 import { HOUR, MINUTE } from "../../history.ts";
-import type { Counts } from "./counts.ts";
+import { list } from "../problems/items.ts";
+import { waitingIn, type Counts } from "./counts.ts";
 import {
   kindOf,
   siteOf,
@@ -57,6 +58,14 @@ export function pacesOf({ from, step, series }: History, now: number) {
 /** What came to a halt has no end in sight. */
 const alive = (pace: Pace | undefined, now: number) =>
   pace && now - pace.last < 4 * HOUR ? pace : undefined;
+/**
+ * The pace of a day has its idle hours in it, which says nothing about work
+ * that the speed of the last ten minutes ends within the hour.
+ */
+const minutesLeft = (rest: number, lastTen: number, pace: Pace | undefined) => {
+  const soon = (rest / lastTen) * 10;
+  return soon < 60 ? soon : pace ? rest / pace.perMinute : null;
+};
 
 export type Facts = {
   county: CountyInfo;
@@ -74,6 +83,8 @@ export type Facts = {
   switching: boolean;
   /** Records a data group finished in the last ten minutes and the last hour. */
   finished: ReadonlyMap<string, { ten: number; hour: number }>;
+  /** When a data group last had nothing to do, or we began to look. */
+  idleAt: ReadonlyMap<string, number>;
   /** Whether `finished` covers the last hour. */
   measured: boolean;
   /** What the node says about the county. */
@@ -91,6 +102,7 @@ const UNKNOWN: SourceFacts = {
   progress: {},
   failedDates: 0,
   retrying: 0,
+  stubborn: { names: [], error: null },
   lastTen: 0,
   lastHour: 0,
   walk: null,
@@ -184,10 +196,12 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
   // A pause is a part of the usual day.
   const usual = facts.paces.sources.get(id);
   const pace = pausedUntil ? usual : alive(usual, now);
-  if (!complete && !facts.switching && pace) {
+  if (!complete && !facts.switching) {
     const rest = Math.max(0, (total ?? 0) - done - retrying);
-    if (kind === "list" && rest) etaAt = now + (rest / pace.perMinute) * MINUTE;
-    else if (dates && !walkedAll && walk && cursor) {
+    const minutes = minutesLeft(rest, lastTen, pace);
+    if (kind === "list" && rest && minutes !== null)
+      etaAt = now + minutes * MINUTE;
+    else if (pace && dates && !walkedAll && walk && cursor) {
       const walked = dayNumber(walk.date) - dayNumber(cursor);
       const days = dayNumber(cursor) - dayNumber(dates.to) + 1;
       if (walked >= 3)
@@ -228,16 +242,21 @@ function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
   const status = row?.phase === "failed" ? "failed" : row?.status;
   const ids = facts.plan.datasets[id]!.sources;
   const lists = sources.filter((s) => ids.includes(s.id));
+  const state =
+    status === "ready" ||
+    status === "running" ||
+    status === "completed" ||
+    status === "failed"
+      ? status
+      : "waiting";
+  const held =
+    state === "waiting"
+      ? heldBy(facts, id, lists)
+      : { stuck: null, error: null };
   return {
     id,
     sources: ids,
-    state:
-      status === "ready" ||
-      status === "running" ||
-      status === "completed" ||
-      status === "failed"
-        ? status
-        : "waiting",
+    state,
     done: row?.stored ?? 0,
     total:
       row?.declared ??
@@ -245,7 +264,43 @@ function joinOf(facts: Facts, id: string, sources: readonly Source[]): Join {
       (lists.every((s) => s.kind === "list" && s.total !== null)
         ? Math.max(...lists.map((s) => s.total!))
         : null),
-    error: row?.error ?? null,
+    stuck: held.stuck,
+    error: held.error ?? row?.error ?? null,
+  };
+}
+
+/** A join starts when it has every record, so one that never comes stops it. */
+function heldBy(
+  { plan, sources }: Facts,
+  id: string,
+  feeds: readonly Source[],
+): Pick<Join, "stuck" | "error"> {
+  const rest = feeds
+    .filter((s) => !s.complete)
+    .map((s) => ({ s, ...(sources.get(s.id) ?? UNKNOWN).stubborn }));
+  if (
+    !rest.some(({ names }) => names.length) ||
+    rest.some(({ s }) => !s.retrying || isOpen(s))
+  )
+    return { stuck: null, error: null };
+  const n = rest.reduce((sum, { s }) => sum + s.retrying, 0);
+  const groups = Object.entries(plan.publications).flatMap(([name, ids]) =>
+    ids.some((t) => plan.transforms[t]!.dataset === id) ? name : [],
+  );
+  return {
+    stuck: `${list(groups)} ${groups.length === 1 ? "waits" : "wait"} for ${n === 1 ? "one download that keeps" : `${n.toLocaleString("en-US")} downloads that keep`} failing`,
+    error: rest
+      .map(({ s, names, error }) => {
+        const more = s.retrying - names.length;
+        const what = more
+          ? [
+              ...names,
+              `${more.toLocaleString("en-US")} ${names.length ? "more" : "of its records"}`,
+            ]
+          : names;
+        return `${s.id} cannot download ${list(what)}${error ? `: ${error}` : ""}`;
+      })
+      .join("; "),
   };
 }
 
@@ -289,11 +344,7 @@ function groupOf(
     number,
     number,
   ];
-  const waiting = Math.max(
-    0,
-    sum((c) => c.total) -
-      (done + skipped + rejected + invalid + errored + retrying),
-  );
+  const waiting = Math.max(0, sum(waitingIn));
   const upstream = own.reduce<number | null>(
     (n, { missing }) => (n === null || missing === null ? null : n + missing),
     0,
@@ -315,13 +366,17 @@ function groupOf(
       n,
     );
   }, 0);
-  const pace = alive(paces.groups.get(key), now);
   const rest = waiting + retrying + coming;
+  const minutes = minutesLeft(
+    rest,
+    finished.get(key)?.ten ?? 0,
+    alive(paces.groups.get(key), now),
+  );
   const open = feeds.filter(isOpen);
   const unknown =
     switching ||
     // With nothing in line it ends with its sources, however fast it is.
-    (!pace && (rest > coming || own.some(({ join }) => join))) ||
+    (minutes === null && (rest > coming || own.some(({ join }) => join))) ||
     open.some((s) => s.etaAt === null) ||
     own.some(({ join }) => join?.state === "failed" || join?.total === null);
   return {
@@ -345,7 +400,7 @@ function groupOf(
           ? null
           : wholeMinute(
               Math.max(
-                now + (pace ? rest / pace.perMinute : 0) * MINUTE,
+                now + (minutes ?? 0) * MINUTE,
                 ...open.map((s) => s.etaAt!),
               ),
             ),
@@ -375,6 +430,7 @@ export function healthOf(
   joins: readonly Join[] = [],
   groups: readonly Group[] = [],
   facts?: Facts,
+  now = Date.now(),
 ): Pick<County, "health" | "note"> {
   const attention = (note: string) => ({ health: "attention", note }) as const;
   const state = verdict?.split(": ")[0];
@@ -408,6 +464,8 @@ export function healthOf(
   const failed = joins.find((j) => j.state === "failed");
   if (failed)
     return attention(`Joining ${failed.sources.join(" and ")} failed`);
+  const held = joins.find((j) => j.stuck);
+  if (held) return attention(held.stuck!);
   if (facts && [...facts.counts.values()].some((c) => c.blocked))
     return attention("One bad record holds up a transform");
   if (known) return { health: known[0], note: known[1] };
@@ -428,7 +486,9 @@ export function healthOf(
       t.waiting &&
       !t.active &&
       facts?.measured &&
-      !facts.finished.get(key)?.hour,
+      !facts.finished.get(key)?.hour &&
+      // New work starts within a minute or two.
+      now - (facts.idleAt.get(key) ?? 0) > 10 * MINUTE,
   );
   if (stuck)
     return attention(
@@ -484,7 +544,10 @@ export function countyOf(facts: Facts, now: number): County {
   );
   const etas = unfinished.map(({ transform }) => transform.etaAt);
   return {
-    ...quiet(county, healthOf(facts.verdict, sources, joins, groups, facts)),
+    ...quiet(
+      county,
+      healthOf(facts.verdict, sources, joins, groups, facts, now),
+    ),
     etaAt:
       etas.length && etas.every((at) => at !== null) ? Math.max(...etas) : null,
     sources,

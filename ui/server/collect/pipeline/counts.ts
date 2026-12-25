@@ -18,6 +18,10 @@ export type Counts = Ended & {
   /** One record holds up the whole transform. */
   blocked: number;
 };
+/** Records that nobody has tried yet. */
+export const waitingIn = (c: Counts) =>
+  c.total -
+  (c.done + c.skipped + c.rejected + c.invalid + c.errored + c.retrying);
 /** The newest row of each table that has been counted. */
 export type Rows = { steps: number; records: number; publications: number };
 
