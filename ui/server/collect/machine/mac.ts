@@ -98,7 +98,6 @@ export function parseMac(text: string, cores = cpus()): Reading {
         purgeable +
         pages("Pages wired down") +
         pages("Pages occupied by compressor"),
-      cached: pages("File-backed pages") + purgeable,
       swap: Number(/used = ([\d.]+)M/.exec(text)?.[1]) * 2 ** 20,
       pressure:
         { "1": "normal" as const, "2": "warning" as const }[

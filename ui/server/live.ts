@@ -11,7 +11,7 @@ import {
   Stream,
 } from "effect";
 import { redact } from "../../src/redact.ts";
-import type { Live as Sections, Section } from "../shared/contract.ts";
+import type { Live as Sections, Reason, Section } from "../shared/contract.ts";
 
 const isText = (key: string, value: unknown): value is string =>
   typeof value === "string" && /^(error|detail|note)$/.test(key);
@@ -24,6 +24,20 @@ function forOthers(this: object, key: string, value: unknown) {
     return "Only people who may make changes see the error";
   // A problem's detail is mostly such a text.
   if (key === "detail" && "severity" in this) return null;
+  // So is a reason without a name of its own.
+  if (key === "reasons") {
+    const named = (value as Reason[]).map((r) =>
+      /^[A-Z][A-Z\d_]*$/.test(r.code) ? r : { ...r, code: "OTHER" },
+    );
+    return [
+      ...Map.groupBy(named, (r) =>
+        JSON.stringify([r.county, r.group, r.transform, r.kind, r.code]),
+      ).values(),
+    ].map((same) => ({
+      ...same[0]!,
+      count: same.reduce((sum, r) => sum + r.count, 0),
+    }));
+  }
   return forTrusted(key, value);
 }
 

@@ -18,6 +18,8 @@ export class Env extends Context.Service<
     readonly port: number;
     /** Also listen here, on every interface; 0 turns it off. */
     readonly publicPort: number;
+    /** The same with HTTPS, for the name in the local network. */
+    readonly tlsPort: number;
     readonly readOnly: boolean;
     readonly version: string;
   }
@@ -35,6 +37,9 @@ export class Env extends Context.Service<
       const port = (name: string, or: number) =>
         Config.Port(name).pipe(Config.withDefault(or));
       const root = dirname(config);
+      const publicPort = yield* Config.Int("DASHBOARD_PUBLIC_PORT").pipe(
+        Config.withDefault(80),
+      );
       return Env.of({
         root,
         config,
@@ -48,8 +53,10 @@ export class Env extends Context.Service<
         ingress: `http://127.0.0.1:${yield* port("MINING_RESTATE_INGRESS_PORT", 18080)}`,
         workerPort: yield* port("MINING_WORKER_PORT", 19080),
         port: yield* port("DASHBOARD_PORT", 18888),
-        publicPort: yield* Config.Int("DASHBOARD_PUBLIC_PORT").pipe(
-          Config.withDefault(80),
+        publicPort,
+        // Whoever closed the other one did not ask for this one.
+        tlsPort: yield* Config.Int("DASHBOARD_TLS_PORT").pipe(
+          Config.withDefault(publicPort && 443),
         ),
         readOnly: yield* Config.Boolean("DASHBOARD_READ_ONLY").pipe(
           Config.withDefault(false),

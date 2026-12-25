@@ -10,16 +10,19 @@ import {
 } from "effect/http-api";
 import {
   METRICS,
+  type Checked,
   type ConfigFile,
   type History,
   type Knobs,
   type Metric,
+  type Neighbour,
   type RawFile,
   type Sample,
   type Session,
 } from "../shared/contract.ts";
 import {
   ChangeKnobs,
+  CheckFile,
   CountyCommand,
   SaveFile,
   type Imported,
@@ -33,7 +36,12 @@ export class Refused extends Schema.TaggedError<Refused>()("Refused", {
 }) {}
 
 /** Who asks. `reason` says how to get access when it is not trusted. */
-export type Asker = { who: string; trusted: boolean; reason: string | null };
+export type Asker = {
+  who: string;
+  via: Session["via"];
+  trusted: boolean;
+  reason: string | null;
+};
 export class Viewer extends Context.Service<Viewer, Asker>()(
   "dashboard/Viewer",
 ) {}
@@ -72,6 +80,9 @@ export const api = HttpApi.make("dashboard")
     HttpApiGroup.make("view").add(
       HttpApiEndpoint.get("session", "/session", {
         success: answer<Session>(),
+      }),
+      HttpApiEndpoint.get("nodes", "/nodes", {
+        success: answer<Neighbour[]>(),
       }),
       HttpApiEndpoint.get("history", "/history", {
         query: {
@@ -114,6 +125,11 @@ export const api = HttpApi.make("dashboard")
         query: { name: FileName },
         payload: SaveFile,
         success: answer<RawFile>(),
+      }),
+      HttpApiEndpoint.post("check", "/config/check", {
+        query: { name: FileName },
+        payload: CheckFile,
+        success: answer<Checked>(),
       }),
       HttpApiEndpoint.get("knobs", "/config/knobs", {
         query: { name: FileName },

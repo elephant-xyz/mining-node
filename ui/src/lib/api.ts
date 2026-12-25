@@ -1,10 +1,12 @@
 // Questions and commands. Live numbers never come from here.
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type {
+  Checked,
   ConfigFile,
   History,
   Knobs,
   Metric,
+  Neighbour,
   RawFile,
   Reason,
   Sample,
@@ -66,6 +68,7 @@ export type HistoryQuestion = {
 
 export const api = {
   session: () => ask<Session>("/session"),
+  nodes: () => ask<Neighbour[]>("/nodes"),
   history: ({ metrics, ...rest }: HistoryQuestion) =>
     ask<History>("/history" + query({ metrics: metrics.join(), ...rest })),
   samples: ({ county, transform, kind, code }: Reason) =>
@@ -78,6 +81,8 @@ export const api = {
     ),
   files: () => ask<ConfigFile[]>("/config"),
   raw: (name: string) => ask<RawFile>("/config/raw" + query({ name })),
+  check: (name: string, text: string) =>
+    send<Checked>("POST", "/config/check" + query({ name }), { text }),
   save: (name: string, file: SaveFile) =>
     send<RawFile>("PUT", "/config/raw" + query({ name }), file),
   knobs: (name: string) => ask<Knobs>("/config/knobs" + query({ name })),
@@ -184,5 +189,11 @@ export function useAsk<T>(
   return { data: data as T | undefined, error };
 }
 
-const NOBODY: Session = { canChange: false, who: "", reason: null };
+const NOBODY: Session = {
+  canChange: false,
+  who: "",
+  via: "network",
+  reason: null,
+  addresses: { here: "" },
+};
 export const useSession = () => useAsk("session", api.session).data ?? NOBODY;

@@ -51,6 +51,7 @@ export type SharedSettings = {
   transformConcurrency?: number | false;
   ocrTransformConcurrency?: number | false;
   storage?: { provider: string; root: string };
+  heartbeat?: false | { ipAddress?: string };
   garbageCollection?: {
     enabled?: boolean;
     diskPressure?: {

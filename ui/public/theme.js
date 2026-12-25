@@ -1,3 +1,14 @@
+// A device that trusts this node's certificate moves on to HTTPS; any other one
+// stays here. See server/tls.ts.
+if (location.protocol === "http:" && location.hostname.endsWith(".local"))
+  fetch(`https://${location.host}/theme.js`, {
+    method: "HEAD",
+    mode: "no-cors",
+  }).then(
+    () => location.replace(location.href.replace("http:", "https:")),
+    () => {},
+  );
+
 // Runs before the first paint, so the page never flashes the other theme.
 (() => {
   const system = matchMedia("(prefers-color-scheme: dark)");

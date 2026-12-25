@@ -32,6 +32,8 @@ export type NodeState = {
   /** The worker port answers. */
   up: boolean;
   restateUp: boolean;
+  /** When its process started; null when that is not known. */
+  startedAt: Millis | null;
   /** A new release waits for running work to finish. */
   draining: boolean;
   /** Free space holds mining back. */
@@ -46,20 +48,22 @@ export type NodeState = {
 
 export type Pipeline = {
   at: Millis;
-  totals: Record<Stage, StageTotal>;
+  totals: Record<Exclude<Stage, "source">, StageTotal>;
   counties: County[];
+  /** Stages far below their average of the last 24 hours. */
+  slow: { stage: Stage; perMinute: number; usual: number }[];
 };
 
 export type StageTotal = {
-  /** Records per minute over the last ten minutes; null when not measured yet. */
+  /** Records per minute over the last ten minutes; null when not measured. */
   perMinute: number | null;
-  /** Records in the last 24 hours. */
+  /** Records in the last 24 hours: only for upload and publish. */
   lastDay: number | null;
   /** Records waiting to enter this stage; null when the end is not known. */
   waiting: number | null;
   /** Units of work in progress now. */
   active: number;
-  /** Records per minute, one value for each of the last 60 minutes. */
+  /** The last 60 minutes, records in each: only for prepare and transform. */
   spark: number[];
 };
 
@@ -68,12 +72,11 @@ export type County = {
   name: string;
   /** "San Diego, CA" */
   title: string;
-  fips: string;
   running: boolean;
   health: "ok" | "waiting" | "attention" | "stopped";
   /** One short sentence that explains a health other than ok. */
   note: string | null;
-  /** When the last unfinished record would be transformed at today's pace. */
+  /** An estimate at the speed of the last 24 hours: all of it is transformed. */
   etaAt: Millis | null;
   sources: Source[];
   joins: Join[];
@@ -106,7 +109,7 @@ export type Source = {
     /** The gap between requests the pacer has learned, live. */
     gapMs: number | null;
     dailyCap: number | null;
-    /** Requests made today. */
+    /** Requests made today; the node counts them only for a site with a cap. */
     today: number | null;
   };
 };
@@ -167,8 +170,10 @@ export type Publishing = {
   at: Millis;
   /** Builds allowed at once; null for no limit. */
   slots: number | null;
+  /** An estimate: everything in line to be built is built. */
+  builtAt: Millis | null;
   groups: PublishGroup[];
-  /** Newest first, finished steps of the last days. */
+  /** Newest first: the last finished step of each file, and failures. */
   recent: PublishEvent[];
 };
 
@@ -210,7 +215,7 @@ export type PublishEvent = {
   kind: "built" | "uploaded" | "proposed" | "merged" | "failed";
   records: number | null;
   bytes: number | null;
-  /** How long the step took. */
+  /** How long it took to build and upload, as far as that is known. */
   ms: number | null;
   url: string | null;
 };
@@ -237,7 +242,6 @@ export type Machine = {
   memory: {
     total: number;
     used: number;
-    cached: number;
     swap: number;
     pressure: "normal" | "warning" | "critical";
     parts: Record<Component, number>;
@@ -268,7 +272,7 @@ export type Storage = {
 
 export type StoragePart = {
   stage: "prepare" | "transform" | "upload" | "system";
-  /** "Downloads", "Joined records", "Transformed", "Built files", "Restate"… */
+  /** "Downloads", "Transformed records", "Hashed files", "Restate"… */
   what: string;
   county: string | null;
   /** The source, transform or data group. */
@@ -298,6 +302,8 @@ export type Problems = {
   at: Millis;
   items: Problem[];
   reasons: Reason[];
+  /** Counties whose reasons are not counted yet. */
+  missing: string[];
 };
 
 /** Something that slows or stops work now. */
@@ -318,6 +324,8 @@ export type Problem = {
   since: Millis | null;
   retryAt: Millis | null;
   count: number | null;
+  /** The same for each county alone, when it holds back several. */
+  each: Omit<Problem, "each">[];
 };
 
 /** Why records did not come out of the transform. */
@@ -334,11 +342,29 @@ export type Reason = {
 
 export type Session = {
   canChange: boolean;
-  /** "This computer" or the Tailscale login. */
+  /** "This computer", "Local network" or the Tailscale login. */
   who: string;
+  via: "here" | "network" | "tailscale";
   /** Why changes are off, or null. */
   reason: string | null;
+  addresses: Addresses;
 };
+
+/** Where this dashboard is. What is missing is not there, or not for you. */
+export type Addresses = {
+  /** On the mining computer itself. */
+  here: string;
+  /** In the same network, by name and by number. */
+  network?: string;
+  secure?: string;
+  localIp?: string;
+  /** Only for who may make changes. */
+  tailnet?: string;
+  tailnetIp?: string;
+  publicIp?: string;
+};
+/** Another dashboard in the same network, by its own words. */
+export type Neighbour = { name: string; url: string };
 
 /** One record behind a reason. */
 export type Sample = {
@@ -393,6 +419,27 @@ export type RawFile = {
   text: string;
   /** Send it back when saving, so nobody's edit is lost. */
   etag: string;
+};
+
+/** Something about a settings file, at its place in the text. */
+export type Remark = {
+  from: number;
+  to: number;
+  /** An error cannot be saved. A hint is for the node to decide. */
+  kind: "error" | "hint";
+  message: string;
+};
+/** null is a setting that is not there. */
+export type Change = {
+  path: string;
+  before: string | null;
+  after: string | null;
+};
+/** An unsaved settings file, looked at. */
+export type Checked = {
+  remarks: Remark[];
+  /** What the node would run on differently; null when that is not known. */
+  changes: Change[] | null;
 };
 
 /** The settings that are safe to change with a form. */

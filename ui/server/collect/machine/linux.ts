@@ -78,7 +78,6 @@ export function readLinux(): Reading {
     memory: {
       total: kb("MemTotal"),
       used: kb("MemTotal") - available,
-      cached: available - kb("MemFree"),
       swap: kb("SwapTotal") - kb("SwapFree"),
       // Share of the last ten seconds in which work waited for memory.
       pressure:

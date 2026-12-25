@@ -48,7 +48,7 @@ const reading = (at: number, rows: Row[]): Reading => ({
   })),
   clusters: [{ name: "Cores", size: 10 }],
   processes: processes(rows),
-  memory: { total: 9e3, used: 2e3, cached: 0, swap: 0, pressure: "normal" },
+  memory: { total: 9e3, used: 2e3, swap: 0, pressure: "normal" },
   net: { rx: 0, tx: 0 },
   disk: { read: at * 1000, write: 0 },
 });
@@ -268,7 +268,6 @@ test("reads a Mac with two kinds of cores", () => {
   const { total: _, ...memory } = mac.memory;
   assert.deepEqual(memory, {
     used: 33 * 16384,
-    cached: 32 * 16384,
     swap: 2186.5 * 1048576,
     pressure: "warning",
   });

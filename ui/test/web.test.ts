@@ -12,11 +12,14 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { X509Certificate } from "node:crypto";
 import { createServer, request, type IncomingHttpHeaders } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect } from "node:http2";
+import { request as secureRequest } from "node:https";
+import { isIPv4, type AddressInfo } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Effect, Fiber, Layer, ManagedRuntime, Stream } from "effect";
@@ -24,6 +27,7 @@ import { Zip } from "effect/encoding";
 import { TestClock } from "effect/testing";
 import type { Knobs, RawFile, Session } from "../shared/contract.ts";
 import type { ImportFile, Refusal } from "../shared/requests.ts";
+import { lanOf } from "../server/access.ts";
 import type { Refused } from "../server/api.ts";
 import { Control } from "../server/control.ts";
 import { Env } from "../server/env.ts";
@@ -63,7 +67,10 @@ const freePort = async () => {
 };
 
 /** A dashboard on a real port, beside a node that answers as it is told. */
-async function start(t: TestContext, { readOnly = false } = {}) {
+async function start(
+  t: TestContext,
+  { readOnly = false, publicPort = 0, tlsPort = 0 } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "dashboard-"));
   t.after(() => rmSync(root, { recursive: true }));
   mkdirSync(join(root, "counties"));
@@ -128,7 +135,8 @@ async function start(t: TestContext, { readOnly = false } = {}) {
     ingress: `http://127.0.0.1:${nodePort}`,
     workerPort: nodePort,
     port: await freePort(),
-    publicPort: 0,
+    publicPort,
+    tlsPort,
     readOnly,
     version: "test",
   };
@@ -271,11 +279,17 @@ test("serves the page to this computer and nothing to a foreign site", async (t)
   assert.equal(foreign.status, 403);
   const session = async (headers: Record<string, string>) =>
     (await ask("GET", "/api/session", undefined, headers)).json;
-  assert.deepEqual(await session({}), {
+  const { addresses, ...me } = await session({});
+  assert.deepEqual(me, {
     who: "This computer",
+    via: "here",
     canChange: true,
     reason: null,
   });
+  assert.match(addresses.here, /^http:\/\/[a-z\d-]+\.localhost:\d+$/);
+  // Nothing but this computer's own port is open.
+  assert.equal(addresses.network, undefined);
+  assert.equal((await ask("GET", "/api/miner.crt")).status, 404);
 });
 
 test("a visitor through Tailscale Serve looks until the list names them", async (t) => {
@@ -288,6 +302,9 @@ test("a visitor through Tailscale Serve looks until the list names them", async 
   const session = await ask("GET", "/api/session", undefined, bob);
   assert.equal(session.json.canChange, false);
   assert.match(session.json.reason!, /access\.json/);
+  assert.equal(session.json.reason!.includes("/"), false, "a folder");
+  for (const secret of ["publicIp", "tailnet", "tailnetIp"])
+    assert.equal(secret in session.json.addresses, false, secret);
   for (const [method, url, body] of [
     ["POST", "/api/counties/command", command],
     ["GET", "/api/config/raw?name=pinellas"],
@@ -303,6 +320,107 @@ test("a visitor through Tailscale Serve looks until the list names them", async 
   assert.deepEqual(done.json, { counties: { pinellas: "stopped" } });
   assert.equal(node.calls[0]!.path, "/NodeSettings/n1/stop");
   assert.equal(node.calls[0]!.body, '["pinellas"]');
+});
+
+test("the local network looks, over HTTPS too, until it is shut out", async (t) => {
+  const near = lanOf(networkInterfaces()).hosts.find((host) => isIPv4(host));
+  if (!near) return t.skip("This computer is in no private network");
+  const publicPort = await freePort();
+  const tlsPort = await freePort();
+  const { ask, root } = await start(t, { publicPort, tlsPort });
+  const here = await ask("GET", "/api/session");
+  const { secure, network, localIp } = here.json.addresses;
+  assert.equal(network, `http://${new URL(secure!).hostname}:${publicPort}`);
+  const name = new URL(secure!).hostname;
+  assert.ok(localIp);
+
+  const file = await ask("GET", "/api/miner.crt");
+  assert.equal(file.headers["content-type"], "application/x-x509-ca-cert");
+  const ca = new X509Certificate(file.bytes).toString();
+
+  const over =
+    (scheme: "http" | "https") =>
+    (path: string, headers: Record<string, string> = {}, method = "GET") =>
+      new Promise<{
+        status: number;
+        headers: IncomingHttpHeaders;
+        text: string;
+      }>((resolve, reject) => {
+        const ask = scheme === "http" ? request : secureRequest;
+        ask(
+          {
+            host: near,
+            port: scheme === "http" ? publicPort : tlsPort,
+            servername: name,
+            ca,
+            path,
+            method,
+            agent: false,
+            headers: { host: name, ...headers },
+          },
+          async (res) => {
+            let text = "";
+            for await (const chunk of res) text += chunk;
+            resolve({ status: res.statusCode!, headers: res.headers, text });
+          },
+        )
+          .once("error", reject)
+          .end();
+      });
+  for (const scheme of ["http", "https"] as const) {
+    const visit = over(scheme);
+    const session = JSON.parse((await visit("/api/session")).text) as Session;
+    assert.equal(session.who, "Local network");
+    assert.equal(session.canChange, false);
+    assert.equal("publicIp" in session.addresses, false);
+    for (const host of [near, near + ":80"])
+      assert.equal((await visit("/", { host })).status, 200, host);
+    for (const host of ["evil.example", "other.local"])
+      assert.equal((await visit("/", { host })).status, 403, host);
+    for (const path of ["/api/miner.crt", "/api/config", "/api/config/export"])
+      assert.equal((await visit(path)).status, 403, path);
+    const forged = {
+      origin: `${scheme}://${name}`,
+      "content-type": "application/json",
+      "tailscale-user-login": "ann@example.com",
+    };
+    assert.equal(
+      (await visit("/api/counties/command", forged, "POST")).status,
+      403,
+    );
+    const policy = async (path: string) =>
+      (await visit(path)).headers["cross-origin-resource-policy"];
+    assert.equal(await policy("/theme.js"), "cross-origin");
+    assert.equal(await policy("/"), "same-origin");
+  }
+  // Somebody in the network can point that name at this computer's own port.
+  assert.equal((await ask("GET", "/", undefined, { host: name })).status, 403);
+
+  const client = connect(`https://${near}:${tlsPort}`, {
+    ca,
+    servername: name,
+  });
+  t.after(() => client.destroy());
+  // Over HTTP/2 the name in the address bar is not in Host.
+  for (const [status, names] of [
+    [200, { ":authority": name }],
+    [403, { ":authority": "evil.example" }],
+    [403, { ":authority": "evil.example", host: name }],
+  ] as const) {
+    const stream = client.request({ ":path": "/", ...names });
+    const [headers] = await once(stream, "response");
+    assert.equal(headers[":status"], status);
+  }
+
+  mkdirSync(join(root, "own"), { recursive: true });
+  for (const text of ['{"lan":false}', "{broken"]) {
+    writeFileSync(join(root, "own/access.json"), text);
+    t.mock.method(console, "warn", () => {});
+    await assert.rejects(over("http")("/"), /ECONNRESET|hang up/);
+    await assert.rejects(over("https")("/"), /ECONNRESET|hang up|disconnected/);
+  }
+  const { network: gone } = (await ask("GET", "/api/session")).json.addresses;
+  assert.equal(gone, undefined);
 });
 
 test("bad input is refused before it reaches a file or the node", async (t) => {
@@ -569,6 +687,9 @@ test("only people who may make changes get the texts of errors", async () => {
     const problem = { severity: "slow", title: "2 fail", detail: "parcel 7" };
     yield* live.set("problems", {
       items: [problem],
+      reasons: ["INVALID_SITUS", "parcel 7", "No such parcel 7"].map(
+        (code) => ({ county: "lake", code, count: 2 }),
+      ),
       error: "parcel 7",
     } as never);
     return yield* Effect.all(
@@ -576,6 +697,10 @@ test("only people who may make changes get the texts of errors", async () => {
     );
   }).pipe(Effect.provide(Live.layer), Effect.runPromise);
   assert.match(JSON.stringify(others), /2 fail/);
+  assert.match(
+    JSON.stringify(others),
+    /INVALID_SITUS\\",\\"count\\":2\}.*OTHER\\",\\"count\\":4\}/,
+  );
   assert.doesNotMatch(JSON.stringify(others), /parcel 7/);
   assert.match(JSON.stringify(trusted), /parcel 7.*parcel 7/);
 });

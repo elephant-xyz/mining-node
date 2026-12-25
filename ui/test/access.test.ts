@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   identify,
+  lanOf,
   mayConnect,
   parsePeer,
   parseSelf,
   refuse,
 } from "../server/access.ts";
 
-const status = (over: object) =>
+const status = (over: object, more: object = {}) =>
   JSON.stringify({
     TUN: true,
     BackendState: "Running",
@@ -16,9 +17,11 @@ const status = (over: object) =>
       DNSName: "studio.tail1.ts.net.",
       UserID: 7,
       TailscaleIPs: ["100.127.42.52", "fd7a:115c:a1e0::552b:2a35"],
+      Addrs: ["192.168.68.117:41641", "8.8.4.4:1090", "[2001:db8::1]:41641"],
       ...over,
     },
     User: { 7: { LoginName: "ann@example.com" } },
+    ...more,
   });
 const self = parseSelf(status({}))!;
 
@@ -52,9 +55,16 @@ test("a tagged machine belongs to nobody", () => {
       "100.127.42.52",
       "[fd7a:115c:a1e0::552b:2a35]",
     ],
+    name: "studio",
+    ip: "100.127.42.52",
     owner: "ann@example.com",
     tun: true,
+    publicIp: "8.8.4.4",
   });
+  // Websites see the exit node instead.
+  const away = status({}, { ExitNodeStatus: { ID: "n1", Online: true } });
+  assert.equal(parseSelf(away)?.publicIp, null);
+  assert.equal(parseSelf(status({ Addrs: null }))?.publicIp, null);
   assert.equal(parseSelf(status({ Tags: ["tag:shared"] }))?.owner, null);
   // Off.
   assert.equal(parseSelf('{"BackendState": "Stopped"}'), null);
@@ -74,7 +84,7 @@ test("a tagged machine belongs to nobody", () => {
 
 test("a foreign site cannot reach the dashboard through a browser", () => {
   const get = (host: string) =>
-    refuse({ method: "GET", headers: { host } }, self);
+    refuse({ method: "GET", headers: { host } }, self.hosts);
   for (const host of [
     "localhost:18888",
     "miner.localhost",
@@ -107,7 +117,7 @@ test("a foreign site cannot reach the dashboard through a browser", () => {
           ...headers,
         },
       },
-      self,
+      self.hosts,
     );
   assert.equal(post({}), null);
   assert.match(post({ origin: "http://evil.com" })!, /own page/);
@@ -126,7 +136,7 @@ test("only this computer, its owner and listed logins are trusted", () => {
   ) =>
     identify(
       { address, headers: { host: "localhost", ...headers } },
-      { self, peer: null, allow: [], file: "/own/access.json", ...known },
+      { self, peer: null, allow: [], ...known },
     );
   const bob = { name: "phone", login: "bob@example.com" };
   const tagged = { ...self, owner: null };
@@ -140,9 +150,10 @@ test("only this computer, its owner and listed logins are trusted", () => {
   });
   assert.deepEqual(served, {
     who: "bob@example.com",
+    via: "tailscale",
     trusted: false,
     reason:
-      'To make changes, add "bob@example.com" to the "allow" list in /own/access.json on the mining computer.',
+      'To make changes, add "bob@example.com" to the "allow" list in access.json on the mining computer.',
   });
   // Funnel visitors and tagged devices have no login.
   assert.equal(who("127.0.0.1", { "x-forwarded-for": "8.8.8.8" }), null);
@@ -182,4 +193,49 @@ test("only this computer, its owner and listed logins are trusted", () => {
   const ci = who("100.64.0.9", {}, { peer: { name: "ci", login: null } });
   assert.equal(ci?.trusted, false);
   assert.match(ci!.reason!, /tag instead of a user/);
+});
+
+test("only neighbours on a private network are near", () => {
+  const at = (address: string, cidr: string, mac = "a:b", internal = false) =>
+    ({
+      address,
+      cidr: `${address}/${cidr}`,
+      mac,
+      internal,
+      family: address.includes(":") ? "IPv6" : "IPv4",
+    }) as never;
+  const none = "00:00:00:00:00:00";
+  const lan = lanOf({
+    lo0: [at("127.0.0.1", "8", none, true)],
+    en0: [
+      at("192.168.68.110", "24"),
+      at("fe80::1", "64"),
+      at("2001:db8:1::5", "64"),
+    ],
+    en7: [at("203.0.113.9", "24"), at("2001:db8:9::5", "64")], // Hosted.
+    awdl0: [at("fe80::2", "64")], // AirDrop.
+    utun4: [at("100.113.1.2", "32", none), at("10.8.0.2", "24", none)],
+  });
+  for (const address of [
+    "192.168.68.7",
+    "::ffff:192.168.68.7",
+    "fe80::9%en0",
+    "2001:db8:1::77",
+  ])
+    assert.equal(lan.has(address), true, address);
+  for (const address of [
+    "192.168.69.7",
+    "10.8.0.9",
+    "203.0.113.7",
+    "8.8.8.8",
+    "fe80::9%awdl0",
+    "fe80::9",
+    "2001:db8:9::7",
+    "2001:db8:2::7",
+    "127.0.0.1",
+    "100.113.1.2",
+    undefined,
+  ])
+    assert.equal(lan.has(address), false, address);
+  assert.deepEqual(lan.hosts, ["192.168.68.110", "[2001:db8:1::5]"]);
 });

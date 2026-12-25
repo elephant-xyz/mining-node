@@ -1,7 +1,7 @@
 // The one HTTP server: the page, the event stream and everything a viewer may
 // ask or change.
 import { NodeHttpServer, NodeStream } from "@effect/platform-node";
-import { ByteSize, Effect, Layer, Stream } from "effect";
+import { ByteSize, Context, Effect, Layer, Stream } from "effect";
 import { Zip } from "effect/encoding";
 import {
   HttpIncomingMessage,
@@ -13,9 +13,15 @@ import {
   HttpStaticServer,
 } from "effect/http";
 import { HttpApiBuilder, HttpApiError } from "effect/http-api";
+import { ChildProcessSpawner } from "effect/process";
+import type { Addresses } from "../shared/contract.ts";
+import type { X509Certificate } from "node:crypto";
 import { createServer } from "node:http";
+import { createSecureServer } from "node:http2";
+import { isIPv4, type Socket } from "node:net";
+import { join } from "node:path";
 import { constants, createBrotliCompress, createGzip } from "node:zlib";
-import { Access, mayConnect } from "./access.ts";
+import { Access } from "./access.ts";
 import { api, Gate, Refused, Viewer } from "./api.ts";
 import { samples } from "./collect/problems/samples.ts";
 import { ConfigFiles, unzip } from "./config-files.ts";
@@ -24,6 +30,8 @@ import { Env } from "./env.ts";
 import { Fleet } from "./fleet.ts";
 import { History } from "./history.ts";
 import { Live } from "./live.ts";
+import { announce, findNodes } from "./names.ts";
+import { openCertificates } from "./tls.ts";
 
 const answer = ({ status, message, pending }: Refused) =>
   HttpServerResponse.jsonUnsafe({ message, pending }, { status });
@@ -62,17 +70,76 @@ const gate = Layer.effect(
   }),
 );
 
+/** What other computers can open. */
+class Doors extends Context.Service<
+  Doors,
+  {
+    readonly http: boolean;
+    /** What a device must trust, and for which name. */
+    readonly tls: { name: string; root: X509Certificate } | null;
+  }
+>()("dashboard/Doors") {}
+
+const at = (host: string, port: number, scheme = "http") =>
+  `${scheme}://${host}${port === (scheme === "http" ? 80 : 443) ? "" : `:${port}`}`;
+
 const view = HttpApiBuilder.group(
   api,
   "view",
   Effect.fnUntraced(function* (handlers) {
     const env = yield* Env;
     const history = yield* History;
+    const access = yield* Access;
+    const fleet = yield* Fleet;
+    const doors = yield* Doors;
+    const addresses = Effect.fnUntraced(function* (trusted: boolean) {
+      const { publicPort, tlsPort } = env;
+      const name = yield* access.name;
+      const found: Addresses = {
+        here: at(
+          `${name ?? "miner"}.localhost`,
+          doors.http ? publicPort : env.port,
+        ),
+      };
+      const near = yield* access.near;
+      if (near?.length) {
+        found.localIp = near.find(isIPv4);
+        if (name && doors.http) found.network = at(name + ".local", publicPort);
+        if (name && doors.tls?.name === name + ".local")
+          found.secure = at(name + ".local", tlsPort, "https");
+      }
+      if (!trusted) return found;
+      const self = yield* access.self;
+      const heartbeat = yield* fleet.settings.pipe(
+        Effect.map(({ shared }) => shared.heartbeat || undefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const publicIp = heartbeat?.ipAddress ?? self?.publicIp;
+      if (publicIp) found.publicIp = publicIp;
+      if (self?.ip) found.tailnetIp = self.ip;
+      if (self?.name && doors.http) found.tailnet = at(self.name, publicPort);
+      return found;
+    });
+    const nodes = yield* Effect.cachedWithTTL(
+      Effect.provideService(
+        Effect.flatMap(access.name, findNodes),
+        ChildProcessSpawner.ChildProcessSpawner,
+        yield* ChildProcessSpawner.ChildProcessSpawner,
+      ),
+      "1 minute",
+    );
     return handlers.handleAll({
+      // Their names lead nowhere from another network.
+      nodes: () =>
+        Effect.flatMap(Viewer, ({ via }) =>
+          via === "tailscale" ? Effect.succeed([]) : nodes,
+        ),
       session: Effect.fnUntraced(function* () {
-        const { who, trusted, reason } = yield* Viewer;
+        const { who, via, trusted, reason } = yield* Viewer;
         return {
           who,
+          via,
+          addresses: yield* addresses(trusted),
           canChange: trusted && !env.readOnly,
           reason: env.readOnly ? READ_ONLY : reason,
         };
@@ -124,6 +191,9 @@ const operate = HttpApiBuilder.group(
       )
       .handle("files", () => files.list)
       .handle("raw", ({ query }) => files.raw(query.name))
+      .handle("check", ({ query, payload }) =>
+        files.check(query.name, payload.text),
+      )
       .handle("knobs", ({ query }) => files.knobs(query.name))
       .handle(
         "command",
@@ -265,6 +335,31 @@ const events = HttpRouter.add(
       : HttpServerResponse.stream(plain, { contentType: "text/event-stream" });
   }).pipe(Effect.catchTag("Refused", (e) => Effect.succeed(answer(e)))),
 );
+/** Whoever trusts this file trusts what it says, so it needs a safe way there. */
+const certificate = HttpRouter.add(
+  "GET",
+  "/api/miner.crt",
+  Effect.gen(function* () {
+    const { via } = yield* (yield* Access).admit(
+      yield* HttpServerRequest.HttpServerRequest,
+    );
+    const { tls } = yield* Doors;
+    if (via === "network")
+      return yield* new Refused({
+        status: 403,
+        message:
+          "Somebody in this network could swap the certificate on its way. Save it on the mining computer or over Tailscale.",
+      });
+    if (!tls)
+      return yield* new Refused({
+        status: 404,
+        message: "HTTPS is off, so there is no certificate.",
+      });
+    return HttpServerResponse.uint8Array(tls.root.raw, {
+      contentType: "application/x-x509-ca-cert",
+    });
+  }).pipe(Effect.catchTag("Refused", (e) => Effect.succeed(answer(e)))),
+);
 const unknown = HttpRouter.add(
   "*",
   "/api/*",
@@ -302,6 +397,11 @@ const guard = HttpRouter.middleware(
         );
         return HttpServerResponse.setHeaders(response, {
           ...SECURITY,
+          // The page at http:// asks for it at https://, to see whether this
+          // device trusts the certificate. See theme.js.
+          ...(request.url === "/theme.js" && {
+            "cross-origin-resource-policy": "cross-origin",
+          }),
           "cache-control":
             request.url.startsWith("/assets/") && response.status < 300
               ? "public, max-age=31536000, immutable"
@@ -317,28 +417,28 @@ const guard = HttpRouter.middleware(
   { global: true },
 );
 
-/** One set of routes behind both listeners, and the addresses to open. */
-const listeners = Layer.effect(
-  HttpServer.HttpServer,
+/** One set of routes behind every listener, and the addresses to open. */
+const listeners = Layer.effectContext(
   Effect.gen(function* () {
     const env = yield* Env;
-    const { self } = yield* Access;
+    const { self, name, near, mayConnect } = yield* Access;
     // An open event stream must not hold up the end of the process.
-    const gracefulShutdownTimeout = "1 second";
+    const gracefulShutdownTimeout = "1 second" as const;
     const local = yield* NodeHttpServer.make(createServer, {
       port: env.port,
       host: "127.0.0.1",
       gracefulShutdownTimeout,
     });
+    const refuseStrangers = (socket: Socket) => {
+      if (!mayConnect(socket.remoteAddress)) socket.destroy();
+    };
+    // macOS gives a port below 1024 without root only on this address.
+    const everywhere = { host: "::", gracefulShutdownTimeout };
     const open = !env.publicPort
       ? null
       : yield* NodeHttpServer.make(
-          () =>
-            createServer().prependListener("connection", (socket) => {
-              if (!mayConnect(socket.remoteAddress)) socket.destroy();
-            }),
-          // Only this address gets a port below 1024 without root on macOS.
-          { port: env.publicPort, host: "::", gracefulShutdownTimeout },
+          () => createServer().prependListener("connection", refuseStrangers),
+          { port: env.publicPort, ...everywhere },
         ).pipe(
           Effect.catch((e) =>
             Effect.as(
@@ -349,23 +449,83 @@ const listeners = Layer.effect(
             ),
           ),
         );
-    const at = (host: string, port: number) =>
-      `http://${host}${port === 80 ? "" : `:${port}`}`;
-    const name = open && (yield* self)?.hosts[0];
-    yield* Effect.log(
-      `Open ${at("miner.localhost", open ? env.publicPort : env.port)}` +
-        (name ? ` or ${at(name, env.publicPort)}` : ""),
-    );
-    return HttpServer.make({
-      address: local.address,
-      serve: (app, middleware) =>
-        Effect.forEach(
-          open ? [local, open] : [local],
-          (server) =>
-            middleware ? server.serve(app, middleware) : server.serve(app),
-          { discard: true },
+    const own = yield* name;
+    // ponytail: the name is read once; after a rename HTTPS waits for a restart.
+    const secure =
+      !env.tlsPort || !own
+        ? null
+        : yield* Effect.gen(function* () {
+            const name = own + ".local";
+            const { root, cert, key } = yield* Effect.try(() =>
+              openCertificates(join(env.own, "tls", name + ".pem"), name),
+            );
+            const server = yield* NodeHttpServer.make(
+              () =>
+                createSecureServer({
+                  key,
+                  cert,
+                  allowHTTP1: true,
+                }).prependListener("connection", refuseStrangers),
+              { port: env.tlsPort, ...everywhere },
+            );
+            return { server, name, root };
+          }).pipe(
+            Effect.catch((e) =>
+              Effect.as(
+                Effect.logWarning(
+                  `There is no HTTPS on port ${env.tlsPort} (${(e.cause as Error).message})`,
+                ),
+                null,
+              ),
+            ),
+          );
+    if (open) {
+      // The name and the access list can change while we run.
+      const known = Effect.flatMap(near, (hosts) =>
+        hosts?.length ? name : Effect.succeed(null),
+      );
+      yield* Effect.flatMap(known, (now) =>
+        Effect.raceFirst(
+          (now ? announce(now, env.publicPort) : Effect.void).pipe(
+            Effect.ignore,
+            Effect.andThen(Effect.never),
+          ),
+          known.pipe(
+            Effect.delay("5 minutes"),
+            Effect.repeat({ until: (next) => next !== now }),
+          ),
         ),
-    });
+      ).pipe(Effect.forever, Effect.forkScoped);
+    }
+
+    const port = open ? env.publicPort : env.port;
+    const others = open
+      ? [(yield* near)?.length && own && own + ".local", (yield* self)?.name]
+      : [];
+    yield* Effect.log(
+      `Open ${[`${own ?? "miner"}.localhost`, ...others]
+        .flatMap((host) => (host ? [at(host, port)] : []))
+        .join(" or ")}`,
+    );
+    const servers = [local, open, secure?.server].filter((s) => !!s);
+    return Context.make(
+      HttpServer.HttpServer,
+      HttpServer.make({
+        address: local.address,
+        serve: (app, middleware) =>
+          Effect.forEach(
+            servers,
+            (server) =>
+              middleware ? server.serve(app, middleware) : server.serve(app),
+            { discard: true },
+          ),
+      }),
+    ).pipe(
+      Context.add(Doors, {
+        http: open !== null,
+        tls: secure && { name: secure.name, root: secure.root },
+      }),
+    );
   }),
 );
 
@@ -378,6 +538,7 @@ export const web = (dist: string) =>
         Layer.provide(gate),
       ),
       events,
+      certificate,
       unknown,
       HttpStaticServer.layer({ root: dist, spa: true }),
     ),

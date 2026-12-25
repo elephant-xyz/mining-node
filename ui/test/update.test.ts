@@ -30,7 +30,7 @@ async function supervised(t: TestContext, body: string) {
     Effect.runPromise(
       Effect.scoped(
         Layer.build(update.pipe(Layer.provide(env))).pipe(
-          Effect.andThen(Effect.sleep(100)),
+          Effect.andThen(Effect.sleep(500)),
         ),
       ),
     );
