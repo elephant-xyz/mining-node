@@ -1,6 +1,6 @@
 // The database work of single records: which come next, and storing what they
 // gave. There are hundreds a second and each looks up random ids on the disk,
-// so one thread does it for all counties while the main thread goes on.
+// so threads do it while the main thread goes on, one for each county.
 import {
   isMainThread,
   parentPort,
@@ -28,7 +28,7 @@ export type CountyJob = <K extends keyof Jobs>(
   ...args: Args<Jobs[K]>
 ) => Promise<ReturnType<Jobs[K]>>;
 
-type Request = { id: number; name: keyof Jobs; fips: string; args: unknown[] };
+type Request = { id: number; name: keyof Jobs; args: unknown[] };
 type Reply = { id: number; result?: unknown; error?: unknown };
 
 const run = (db: CountyDb, name: keyof Jobs, args: unknown[]) =>
@@ -38,30 +38,39 @@ const run = (db: CountyDb, name: keyof Jobs, args: unknown[]) =>
 export const jobHere = (db: (fips: string) => CountyDb) =>
   (async (name, fips, ...args) => run(db(fips), name, args)) as CountyJob;
 
-/** Does the work in a thread that starts with the first job. */
+/**
+ * Does the work in one thread per county, so that a county only ever waits for
+ * its own database. The thread starts with the county's first job.
+ */
 export function countyJobs(root: string, db: (fips: string) => CountyDb) {
-  const waiting = new Map<number, PromiseWithResolvers<unknown>>();
-  let worker: Worker | undefined;
+  type Thread = {
+    worker: Worker;
+    waiting: Map<number, PromiseWithResolvers<unknown>>;
+  };
+  // ponytail: a thread stays after its county has stopped, like the database
+  // connection it holds. About 50 MB each.
+  const threads = new Map<string, Thread>();
   let last = 0;
   let closed = false;
 
-  const start = () => {
-    const started = new Worker(new URL(import.meta.url), {
-      workerData: { countyJobs: root },
+  const start = (fips: string) => {
+    const worker = new Worker(new URL(import.meta.url), {
+      workerData: { countyJobs: root, fips },
     });
-    started.on("message", ({ id, result, error }: Reply) => {
+    const waiting: Thread["waiting"] = new Map();
+    worker.on("message", ({ id, result, error }: Reply) => {
       const job = waiting.get(id)!;
       waiting.delete(id);
-      if (!waiting.size) started.unref();
+      if (!waiting.size) worker.unref();
       if (error) job.reject(error);
       else job.resolve(result);
     });
     let cause: unknown;
-    started.on("error", (e) => (cause = e));
+    worker.on("error", (e) => (cause = e));
     // Whoever asked does the work again, which changes nothing if it was done.
     // The kind keeps it from counting as a failure of the record's transform.
-    started.on("exit", () => {
-      worker = undefined;
+    worker.on("exit", () => {
+      threads.delete(fips);
       const error = Object.assign(
         Error("The county database thread stopped", { cause }),
         { errorKind: "dependency_unavailable" },
@@ -69,7 +78,9 @@ export function countyJobs(root: string, db: (fips: string) => CountyDb) {
       for (const job of waiting.values()) job.reject(error);
       waiting.clear();
     });
-    return started;
+    const thread = { worker, waiting };
+    threads.set(fips, thread);
+    return thread;
   };
 
   const inThread = async (
@@ -78,10 +89,10 @@ export function countyJobs(root: string, db: (fips: string) => CountyDb) {
     ...args: unknown[]
   ) => {
     if (closed) throw Error("county databases are closed");
-    worker ??= start();
+    const { worker, waiting } = threads.get(fips) ?? start(fips);
     const id = ++last;
     const job = Promise.withResolvers<unknown>();
-    worker.postMessage({ id, name, fips, args } satisfies Request);
+    worker.postMessage({ id, name, args } satisfies Request);
     waiting.set(id, job);
     worker.ref();
     return job.promise;
@@ -91,19 +102,24 @@ export function countyJobs(root: string, db: (fips: string) => CountyDb) {
     job: threadsMayWrite() ? (inThread as CountyJob) : jobHere(db),
     async close() {
       closed = true;
-      await Promise.allSettled([...waiting.values()].map((j) => j.promise));
-      await worker?.terminate();
+      const all = [...threads.values()];
+      await Promise.allSettled(
+        all.flatMap(({ waiting }) =>
+          [...waiting.values()].map((j) => j.promise),
+        ),
+      );
+      await Promise.all(all.map(({ worker }) => worker.terminate()));
     },
   };
 }
 
 if (!isMainThread && workerData?.countyJobs) {
-  const open = new Map<string, CountyDb>();
-  parentPort!.on("message", ({ id, name, fips, args }: Request) => {
+  const { countyJobs: root, fips } = workerData;
+  let db: CountyDb | undefined;
+  parentPort!.on("message", ({ id, name, args }: Request) => {
     let reply: Reply;
     try {
-      let db = open.get(fips);
-      if (!db) open.set(fips, (db = openCountyDb(workerData.countyJobs, fips)));
+      db ??= openCountyDb(root, fips);
       reply = { id, result: run(db, name, args) };
     } catch (error) {
       reply = { id, error };
