@@ -875,7 +875,11 @@ export class SharedPublisherCatalog {
     return this.count("SELECT COUNT(*) AS c FROM legacy_records");
   }
 
-  /** The adopted ZIPs that the next CAR leaves out: Atlas has a newer version. */
+  /**
+   * The adopted ZIPs that the next CAR leaves out: Atlas has a newer version.
+   * They still count as published. Otherwise a later merge into a CAR would
+   * take them as new and put the old version back.
+   */
   private replacedLegacy() {
     const isPublished = this.db.prepare(
       "SELECT 1 FROM slots WHERE slot_id = ? AND published_work_id IS NOT NULL",
@@ -1375,18 +1379,13 @@ export class SharedPublisherCatalog {
               "INSERT INTO attempt_legacy (cid, name) SELECT ?, name FROM legacy_records",
             )
             .run(op.meta.cid);
-          const leaveOut = this.db.prepare(
-            "DELETE FROM attempt_legacy WHERE cid = ? AND name = ?",
-          );
-          for (const name of this.replacedLegacy())
-            leaveOut.run(op.meta.cid, name);
           this.db
             .prepare(
               `INSERT OR REPLACE INTO attempts
                  (cid, snapshot_hash, config_commit, slot_count, changed_count, created_at)
-               SELECT ?1, ?2, ?3,
+               SELECT ?1, ?2, ?3, COALESCE(?6,
                  (SELECT COUNT(*) FROM attempt_slots WHERE cid = ?1) +
-                 (SELECT COUNT(*) FROM attempt_legacy WHERE cid = ?1), ?4, ?5`,
+                 (SELECT COUNT(*) FROM attempt_legacy WHERE cid = ?1)), ?4, ?5`,
             )
             .run(
               op.meta.cid,
@@ -1394,6 +1393,9 @@ export class SharedPublisherCatalog {
               op.meta.configCommit ?? null,
               op.meta.changedCount,
               op.createdAt,
+              // Without the replaced adopted ZIPs, but also without what the
+              // new CAR inherits.
+              op.inherit ? null : op.meta.slotCount,
             );
           this.setOp(null);
         });

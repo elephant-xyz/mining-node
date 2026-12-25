@@ -1395,8 +1395,7 @@ export function sharedPublisher(deps: {
       key: string,
       call: Call,
       work: string,
-      verificationSubset?: string,
-      identity?: readonly string[],
+      { plan, publicationGroup, verificationSubset }: FencedAssignment,
     ) =>
     async <T>(
       expected: ExpectedCatalogProgress | undefined,
@@ -1412,7 +1411,7 @@ export function sharedPublisher(deps: {
           createIfMissing: true,
           expected,
           // With an identity, `elephant-cli hash` finds newer versions itself.
-          newer: identity
+          newer: plan.publicationIdentities?.[publicationGroup]
             ? undefined
             : await readJson(join(work, "replaced-legacy.json"), {}),
         }))!;
@@ -1518,21 +1517,13 @@ export function sharedPublisher(deps: {
     const fenced = await fence(ctx, fips, gKey, "compact", input);
     if (!fenced.ok) return;
     const assignment = fenced.assignment;
-    const { plan, county, publicationGroup, publish, verificationSubset } =
-      assignment;
+    const { plan, county, publicationGroup, publish } = assignment;
     if (publish.dryRun || publish.verificationId) return;
-    const identity = plan.publicationIdentities?.[publicationGroup];
-    if (!identity) return;
+    if (!plan.publicationIdentities?.[publicationGroup]) return;
 
     const atlasPath = `counties/${county.state}/${county.county}.json`;
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = catalogOpener(
-      ctx.key,
-      call,
-      work,
-      verificationSubset,
-      identity,
-    );
+    const openCatalog = catalogOpener(ctx.key, call, work, assignment);
 
     if (s.pending) {
       const prCheck = await checkPendingPr(
@@ -1648,13 +1639,7 @@ export function sharedPublisher(deps: {
     // the Atlas page and local workspace use the normalized group key.
     const identity = plan.publicationIdentities?.[publicationGroup];
     const work = workDirFor(deps.root, fips, gKey);
-    const openCatalog = catalogOpener(
-      ctx.key,
-      call,
-      work,
-      verificationSubset,
-      identity,
-    );
+    const openCatalog = catalogOpener(ctx.key, call, work, assignment);
 
     s.county = county;
     s.publicationGroup = publicationGroup;
