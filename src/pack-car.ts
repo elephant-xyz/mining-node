@@ -116,6 +116,7 @@ async function pack(car: string, path: string) {
     for await (const piece of pieces) {
       original.update(piece);
       yield await compress(piece, {
+        pledgedSrcSize: piece.length,
         params: { [constants.ZSTD_c_checksumFlag]: 1 },
       });
     }

@@ -834,6 +834,9 @@ test("a large CAR is packed in frames that can be read one by one", async (t) =>
   for (let at = 0; (at = packed.indexOf("28b52ffd", at, "hex")) >= 0; at += 4)
     starts.push(at);
   assert.equal(starts.length, 3);
+  // The header of each tells how large its piece is.
+  assert.equal(packed[starts[1] + 4] >> 5, 0b101);
+  assert.equal(packed.readUInt32LE(starts[1] + 5), 2 ** 20);
   const second = zstdDecompressSync(packed.subarray(starts[1], starts[2]));
   assert.equal(second.toString(), body.slice(2 ** 20, 2 * 2 ** 20));
   assert.equal(zstdDecompressSync(packed).toString(), body);
@@ -855,7 +858,12 @@ test("cachedCarIntact proves a raw or packed CAR and reads a damaged one just on
 
   const car = join(cars, `${cid}.car`);
   await writeFile(car, "torn");
-  // An error of the CLI says nothing about the CAR.
+  // An error of the CLI says nothing about the CAR, nor does a full disk.
+  const full = { error_kind: "insufficient_disk_space", available_bytes: 1 };
+  await assert.rejects(
+    cachedCarIntact(work, cid, async () => ({ ok: false, report: full })),
+    NoSpace,
+  );
   await assert.rejects(
     cachedCarIntact(work, cid, () => Promise.reject(Error("timeout"))),
     /timeout/,

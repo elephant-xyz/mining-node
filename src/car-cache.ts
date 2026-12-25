@@ -30,6 +30,7 @@ import {
 } from "./pack-car.ts";
 import {
   NoSpace,
+  throwIfNoSpace,
   readJson,
   short,
   writeJson,
@@ -106,6 +107,7 @@ async function validateCar(
       "--output-csv",
       csv,
     ]);
+    throwIfNoSpace(res.report);
     const report = res.report as {
       error?: string;
       valid?: boolean;
