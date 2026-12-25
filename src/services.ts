@@ -199,15 +199,12 @@ export function services(
   // gives the place among the builds to the next publisher.
   const limitStepUpload: LimitUpload = (...args) =>
     publishLimiter.outside(() => uploadLanes.run(...args));
-  let deleting = 0;
-  const outsidePublish = async <T>(fn: () => Promise<T>) => {
-    deleting++;
-    try {
-      return await publishLimiter.outside(fn);
-    } finally {
-      deleting--;
-    }
-  };
+  // Each one reads many ZIPs at once, so as few run together as builds do.
+  const deletions = createTransformLimiter(
+    resolvePublishConcurrency(initial.publishConcurrency),
+  );
+  const outsidePublish = <T>(fn: () => Promise<T>) =>
+    publishLimiter.outside(() => deletions.run(fn));
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(
@@ -217,6 +214,7 @@ export function services(
       resolveOcrTransformConcurrency(cfg.ocrTransformConcurrency),
     );
     publishLimiter.setLimit(resolvePublishConcurrency(cfg.publishConcurrency));
+    deletions.setLimit(resolvePublishConcurrency(cfg.publishConcurrency));
     uploadLanes.setLimit(cfg.publishConcurrency === false ? null : 1);
     return cfg;
   };
@@ -1315,7 +1313,7 @@ export function services(
               _publishLimit:
                 builds === null
                   ? null
-                  : builds + deleting + uploadLanes.pending(),
+                  : builds + deletions.size() + uploadLanes.pending(),
               _compact: true,
               _publishers: await livePublishers(),
             };

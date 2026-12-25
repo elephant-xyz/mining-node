@@ -3248,16 +3248,20 @@ test("a packed base that elephant-cli refuses is unpacked and used", async (t) =
   );
   assert.ok(packed);
 
+  let refused = 0;
   p.network.validate = async (args) => {
     const car = await readFile(args[1], "utf8");
     const root = "bagu" + sha256(car).slice(0, 16);
+    const ok = root === cliFlag(args, "--expected-root");
+    if (!ok) refused++;
     return {
-      ok: root === cliFlag(args, "--expected-root"),
+      ok,
       report: { valid: true, root, data_groups: car.split(",").length },
     };
   };
   await p.seed("200", big("200"));
   const second = await p.run();
+  assert.equal(refused, 1);
   assert.equal(second.stage, "published", second.error);
   assert.equal(await p.car(), big("100") + "," + big("200"));
   assert.ok((await carNames(p.dir)).includes(first.cid));

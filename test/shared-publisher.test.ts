@@ -3057,13 +3057,22 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
 test("the next group builds while the ZIPs of a finished build are deleted, which still comes before the upload", async (t) => {
   const { root, listPath } = await tmpRoot(t, "pub-delete-outside");
   const groups = ["County", "Tax", "Sales History"];
-  const { cli, uploads } = fakePublishCli({
+  const { cli: fake, uploads } = fakePublishCli({
     ...groupsPlanReport(groups),
     publication_identities: Object.fromEntries(
       groups.map((g) => [g, ["parcel_identifier"]]),
     ),
   });
-  const deleting: (() => void)[] = [];
+  let built = 0;
+  const cli: Cli = async (args, timeout, env) => {
+    const result = await fake(args, timeout, env);
+    if (args[0] === "hash") built++;
+    return result;
+  };
+  let deleting = 0;
+  let mostDeleting = 0;
+  let go!: () => void;
+  const released = new Promise<void>((resolve) => (go = resolve));
   const retire = SharedPublisherCatalog.prototype.retireTakenZips;
   t.mock.method(
     SharedPublisherCatalog.prototype,
@@ -3072,8 +3081,9 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
       this: SharedPublisherCatalog,
       ...args: Parameters<typeof retire>
     ) {
-      await new Promise<void>((resolve) => deleting.push(resolve));
-      return retire.apply(this, args);
+      mostDeleting = Math.max(mostDeleting, ++deleting);
+      await released;
+      return retire.apply(this, args).finally(() => deleting--);
     },
   );
   const { h, runtime } = await setupSharedNode(
@@ -3127,17 +3137,18 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
     });
     zips.push(join(root, archive.location));
   }
-  for (let n = 0; n < 300 && deleting.length < groups.length; n++) {
+  for (let n = 0; n < 300 && (built < groups.length || !deleting); n++) {
     h.advanceClock(60_000);
     await pass();
     await wait(10);
   }
-  assert.equal(deleting.length, groups.length);
+  assert.equal(built, groups.length);
   assert.deepEqual(uploads, []);
   for (const zip of zips) assert.ok((await stat(zip)).isFile());
 
-  for (const go of deleting) go();
+  go();
   await Promise.all(runs);
+  assert.equal(mostDeleting, 1);
   for (const zip of zips) await assert.rejects(stat(zip), { code: "ENOENT" });
   assert.equal(uploads.length, 2 * groups.length);
 });

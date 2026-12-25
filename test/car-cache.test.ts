@@ -66,6 +66,7 @@ function makeValidateCli(expectedByContent: Map<string, string>) {
     const rootIdx = args.indexOf("--expected-root");
     assert.ok(rootIdx > 1, "expected --expected-root flag");
     const carPath = args[1];
+    assert.ok(carPath.endsWith(".car"), "the CLI refuses a root for others");
     const expectedRoot = args[rootIdx + 1];
     const actualRoot = expectedByContent.get(
       await carText(carPath).catch(() => "damaged"),
