@@ -30,12 +30,12 @@ test("a county whose database is busy does not hold up the others", async (t) =>
   await Promise.all([store(0), store(1)]);
 
   dbs[0].$client.exec("BEGIN IMMEDIATE");
-  let first = "waits";
-  const busy = store(0).then(() => (first = "done"));
-  await store(1);
-  assert.equal(first, "waits");
-  dbs[0].$client.exec("COMMIT");
-  await busy;
+  const both = [0, 1].map((i) => store(i).then(() => i));
+  const first = await Promise.race(both).finally(() =>
+    dbs[0].$client.exec("COMMIT"),
+  );
+  assert.equal(first, 1);
+  await Promise.all(both);
   await close();
   await assert.rejects(store(0), /closed/);
 });
