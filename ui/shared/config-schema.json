@@ -726,6 +726,12 @@
         },
         "additionalProperties": false
       },
+      "recordConcurrency": {
+        "description": "Downloads of this county transformed at once, 16 if not set",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 256
+      },
       "publish": {
         "description": "When and how the county is published",
         "type": "object",
