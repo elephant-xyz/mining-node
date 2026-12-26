@@ -1,7 +1,7 @@
 import * as r from "@restatedev/restate-sdk";
 import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
-import type { CountyDb } from "./county-db.ts";
+import { syncCountyDb, type CountyDb } from "./county-db.ts";
 import { records, redos, steps } from "./county-schema.ts";
 import { backoff, errText } from "./dataset-dispatch.ts";
 import {
@@ -109,35 +109,69 @@ export function releaseInput(tx: Tx, archiveId: string, now: number) {
   return true;
 }
 
-/**
- * When each input was released. Read it before the database sync that allows
- * the deletion: a ZIP fetched again since then waits for a sync of its own.
- */
-export const releaseTimes = (db: CountyDb, archiveIds: string[]) =>
-  new Map(
-    db
-      .select({ id: records.archiveId, at: records.cleanupUpdatedAt })
-      .from(records)
-      .where(inArray(records.archiveId, archiveIds))
-      .all()
-      .map(({ id, at }) => [id, at]),
-  );
-
 class OwnerChanged extends Error {}
-class ReleasedAgain extends Error {}
 
-/** Deletes one input ZIP that nobody needs any more, or says why it stays. */
+type CleanupDeps = {
+  db: CountyDb;
+  fips: string;
+  artifacts: ArtifactStore;
+  /** Throws when this node no longer owns the county. */
+  verify: () => Promise<void>;
+};
+
+const DELETE_CONCURRENCY = 16;
+const lastCleanup = new WeakMap<object, Promise<void>>();
+
+/**
+ * Syncs the county database, then deletes those of the inputs that were
+ * released before the sync. One call at a time for a county: a ZIP that another
+ * one deletes can be fetched and released again, which this sync would miss.
+ */
+export function deleteInputs(
+  deps: CleanupDeps,
+  archiveIds: string[],
+  retryMs: number,
+  now: () => number,
+) {
+  const { db } = deps;
+  const run = async () => {
+    const released = db
+      .select({ id: records.archiveId })
+      .from(records)
+      .where(
+        and(
+          inArray(records.archiveId, archiveIds),
+          eq(records.cleanupPhase, "deleting"),
+        ),
+      )
+      .all()
+      .values();
+    await syncCountyDb(db);
+    // Not Promise.all: a retry must not start while deletions still run.
+    const done = await Promise.allSettled(
+      Array.from({ length: DELETE_CONCURRENCY }, async () => {
+        for (const { id } of released)
+          await deleteInput(deps, id, retryMs, now());
+      }),
+    );
+    const failed = done.find((d) => d.status === "rejected");
+    if (failed) throw failed.reason;
+  };
+  const cleanup = (lastCleanup.get(db.$client) ?? Promise.resolve()).then(
+    run,
+    run,
+  );
+  lastCleanup.set(db.$client, cleanup);
+  return cleanup;
+}
+
+/**
+ * Deletes one input ZIP that nobody needs any more, or says why it stays. Only
+ * for `deleteInputs`, which makes that safe.
+ */
 export async function deleteInput(
-  deps: {
-    db: CountyDb;
-    fips: string;
-    artifacts: ArtifactStore;
-    /** Throws when this node no longer owns the county. */
-    verify: () => Promise<void>;
-  },
+  deps: CleanupDeps,
   archiveId: string,
-  /** From `releaseTimes`, before the last sync. */
-  releasedAt: number | null | undefined,
   retryMs: number,
   now: number,
 ): Promise<InputCleanupOutcome> {
@@ -146,19 +180,15 @@ export async function deleteInput(
   const record = db.select().from(records).where(byId).get();
   if (!record) return { outcome: "missing" };
   if (record.cleanupPhase === "deleted") return { outcome: "already_deleted" };
-  if (record.cleanupUpdatedAt !== releasedAt) return { outcome: "retained" };
   const { retainedBy, done } = readersOf(db, archiveId);
   if (!done) return { outcome: "retained", retainedBy };
   if (record.cleanupRetryAt !== null && record.cleanupRetryAt > now)
     return { outcome: "backoff", nextRetryAt: record.cleanupRetryAt };
 
-  const checkOwner = async () => {
-    await deps.verify().catch(() => {
+  const checkOwner = () =>
+    deps.verify().catch(() => {
       throw new OwnerChanged("Assignment changed");
     });
-    if (releaseTimes(db, [archiveId]).get(archiveId) !== releasedAt)
-      throw new ReleasedAgain("Another cleanup was faster");
-  };
   const attempt = (record.cleanupAttempt ?? 0) + 1;
   const save = (values: Partial<typeof records.$inferInsert>) =>
     db
@@ -196,7 +226,6 @@ export async function deleteInput(
     return { outcome: alreadyMissing ? "already_missing" : "deleted", attempt };
   } catch (e) {
     if (e instanceof OwnerChanged) return { outcome: "owner_changed" };
-    if (e instanceof ReleasedAgain) return { outcome: "retained" };
     const error = errText(e);
     const nextRetryAt = now + backoff(retryMs, attempt);
     save({ cleanupError: error, cleanupRetryAt: nextRetryAt });
