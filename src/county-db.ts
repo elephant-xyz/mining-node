@@ -250,8 +250,9 @@ export async function syncCountyDb({ $client }: Pick<CountyDb, "$client">) {
 const READER = `
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-const { path, sql, params, arrays } = workerData;
+const { path, sql, params, arrays, other } = workerData;
 const client = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+if (other) client.prepare("ATTACH ? AS other").run(other);
 const query = client.prepare(sql);
 query.setReturnArrays(arrays);
 const rows = query.all(...params);
@@ -294,7 +295,8 @@ export function readAside<Row extends unknown[]>(
 
 /**
  * `readAside` for plain SQL. Its rows are objects unless `arrays` is set. A
- * query may search a whole catalog for a few rows, so it gets an hour.
+ * query may search a whole catalog for a few rows, so it gets an hour. It can
+ * use the tables of a second database as `other`.
  */
 export function rowsAside<Row>(
   client: DatabaseSync,
@@ -302,11 +304,18 @@ export function rowsAside<Row>(
   params: unknown[],
   arrays = false,
   limitMs = 3_600_000,
+  other?: DatabaseSync,
 ): Promise<Row[]> {
   return answerOf<Row[]>(
     new Worker(READER, {
       eval: true,
-      workerData: { path: client.location(), sql, params, arrays },
+      workerData: {
+        path: client.location(),
+        sql,
+        params,
+        arrays,
+        other: other?.location(),
+      },
     }),
     limitMs,
   );

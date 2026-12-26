@@ -20,7 +20,6 @@ import {
   countyDbClient,
   countyMigrated,
   isCurrentVersion,
-  syncCountyDb,
   type CountyDb,
 } from "./county-db.ts";
 import type { CountyJob } from "./county-jobs.ts";
@@ -43,7 +42,7 @@ import {
 } from "./dataset-dispatch.ts";
 import {
   archiveRef,
-  deleteInput,
+  deleteInputs,
   releaseInput,
   type Tx,
 } from "./input-cleanup.ts";
@@ -1066,15 +1065,14 @@ export function recordWorkflow(deps: Deps) {
           };
         });
         if (owned && released)
-          await ctx.run("delete-input", async () => {
-            await syncCountyDb(db);
-            return deleteInput(
+          await ctx.run("delete-input", () =>
+            deleteInputs(
               { db, fips: plan.fips, artifacts: deps.artifacts, verify },
-              archiveId,
+              [archiveId],
               c.retryMs,
-              now,
-            );
-          });
+              () => now,
+            ),
+          );
         return { owned };
       },
     },
@@ -1086,7 +1084,7 @@ export function recordWorkflow(deps: Deps) {
  * work at once, in-process using a bounded
  * concurrency pool, avoiding per-record Restate workflow overhead.
  * Crash recovery relies on SQLite (`records.runs`, `steps`, `publications`)
- * and idempotent `putTransformOutput` / `deleteInput`. Input ZIPs go in batches
+ * and idempotent `putTransformOutput` / `deleteInputs`. Input ZIPs go in batches
  * and at the end of the wave, so that one database sync covers many of them.
  */
 async function drainWave(
@@ -1157,24 +1155,12 @@ async function drainWave(
     deletingIds = batch;
     deleting = (async () => {
       try {
-        await syncCountyDb(db);
-        const cleanup = {
-          db,
-          fips: plan.fips,
-          artifacts: deps.artifacts,
-          verify,
-        };
-        const queue = batch.values();
-        const deleteQueued = async () => {
-          for (const archiveId of queue)
-            await deleteInput(cleanup, archiveId, c.retryMs, stamp());
-        };
-        // Not Promise.all: a retry must not start while deletions still run.
-        const done = await Promise.allSettled(
-          Array.from({ length: DRAIN_CONCURRENCY }, deleteQueued),
+        await deleteInputs(
+          { db, fips: plan.fips, artifacts: deps.artifacts, verify },
+          batch,
+          c.retryMs,
+          stamp,
         );
-        const failed = done.find((d) => d.status === "rejected");
-        if (failed) throw failed.reason;
       } catch (err) {
         deleteErr = err;
         hasDeleteErr = true;

@@ -28,7 +28,7 @@ import {
 } from "./county-db.ts";
 import { pinnedCli, scriptsOf, type CountyPlan } from "./county-plan.ts";
 import { datasets, records, steps } from "./county-schema.ts";
-import { deleteInput, releaseInput } from "./input-cleanup.ts";
+import { deleteInputs, releaseInput } from "./input-cleanup.ts";
 import {
   asRecord,
   AssignmentAborted,
@@ -1508,19 +1508,18 @@ export function datasetAssembler(deps: {
                     },
                     { behavior: "immediate" },
                   );
-                  await syncCountyDb(db);
-                  for (const archiveId of unread)
-                    await deleteInput(
-                      {
-                        db,
-                        fips: plan.fips,
-                        artifacts: deps.artifacts,
-                        verify: checkOwner,
-                      },
-                      archiveId,
-                      c.retryMs,
-                      ackedAt,
-                    );
+                  // Also syncs a page without anything to delete.
+                  await deleteInputs(
+                    {
+                      db,
+                      fips: plan.fips,
+                      artifacts: deps.artifacts,
+                      verify: checkOwner,
+                    },
+                    unread,
+                    c.retryMs,
+                    () => ackedAt,
+                  );
                 },
               );
               if (ackRes.outcome === "aborted") return;

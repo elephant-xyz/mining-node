@@ -1,7 +1,7 @@
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, isNull, notInArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
-import type { CountyDb } from "./county-db.ts";
+import { syncCountyDb, type CountyDb } from "./county-db.ts";
 import { records, redos, steps } from "./county-schema.ts";
 import { backoff, errText } from "./dataset-dispatch.ts";
 import {
@@ -111,15 +111,66 @@ export function releaseInput(tx: Tx, archiveId: string, now: number) {
 
 class OwnerChanged extends Error {}
 
-/** Deletes one input ZIP that nobody needs any more, or says why it stays. */
+type CleanupDeps = {
+  db: CountyDb;
+  fips: string;
+  artifacts: ArtifactStore;
+  /** Throws when this node no longer owns the county. */
+  verify: () => Promise<void>;
+};
+
+const DELETE_CONCURRENCY = 16;
+const lastCleanup = new WeakMap<object, Promise<void>>();
+
+/**
+ * Syncs the county database, then deletes those of the inputs that were
+ * released before the sync. One call at a time for a county: a ZIP that another
+ * one deletes can be fetched and released again, which this sync would miss.
+ */
+export function deleteInputs(
+  deps: CleanupDeps,
+  archiveIds: string[],
+  retryMs: number,
+  now: () => number,
+) {
+  const { db } = deps;
+  const run = async () => {
+    const released = db
+      .select({ id: records.archiveId })
+      .from(records)
+      .where(
+        and(
+          inArray(records.archiveId, archiveIds),
+          eq(records.cleanupPhase, "deleting"),
+        ),
+      )
+      .all()
+      .values();
+    await syncCountyDb(db);
+    // Not Promise.all: a retry must not start while deletions still run.
+    const done = await Promise.allSettled(
+      Array.from({ length: DELETE_CONCURRENCY }, async () => {
+        for (const { id } of released)
+          await deleteInput(deps, id, retryMs, now());
+      }),
+    );
+    const failed = done.find((d) => d.status === "rejected");
+    if (failed) throw failed.reason;
+  };
+  const cleanup = (lastCleanup.get(db.$client) ?? Promise.resolve()).then(
+    run,
+    run,
+  );
+  lastCleanup.set(db.$client, cleanup);
+  return cleanup;
+}
+
+/**
+ * Deletes one input ZIP that nobody needs any more, or says why it stays. Only
+ * for `deleteInputs`, which makes that safe.
+ */
 export async function deleteInput(
-  deps: {
-    db: CountyDb;
-    fips: string;
-    artifacts: ArtifactStore;
-    /** Throws when this node no longer owns the county. */
-    verify: () => Promise<void>;
-  },
+  deps: CleanupDeps,
   archiveId: string,
   retryMs: number,
   now: number,

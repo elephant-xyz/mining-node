@@ -1131,11 +1131,41 @@ export class SharedPublisherCatalog {
     );
   }
 
-  /** The output taken last for a slot under the active pin. */
-  stagedWorkId(slotId: string) {
-    return this.db
-      .prepare("SELECT staged_work_id AS id FROM slots WHERE slot_id = ?")
-      .get(slotId)?.id;
+  /**
+   * Compares the first `cursor` outputs of a list with what was taken from it.
+   * Each one of `producers` must be the output taken last for its slot, or have
+   * a later one. Returns how many there are, and the first that was not taken.
+   */
+  async checkTaken(
+    county: DatabaseSync,
+    group: string,
+    listedUnder: string,
+    cursor: number,
+    producers: [datasetId: string, transformId: string][],
+  ) {
+    // Without the hint SQLite reads the rest of the list for every output.
+    const [row] = await rowsAside<{ kept: number; lost: number | null }>(
+      this.db,
+      `SELECT COUNT(*) AS kept, MIN(CASE
+         WHEN s.staged_work_id IS NOT p.work_id
+           AND (p.dataset_id, p.transform_id) IN
+             (SELECT value ->> 0, value ->> 1 FROM json_each(?))
+           AND NOT EXISTS (
+             SELECT 1 FROM other.publications l INDEXED BY publications_slot
+             WHERE l.slot_id = p.slot_id
+               AND l.publication_group = p.publication_group
+               AND l.listed_under = p.listed_under
+               AND l.position > p.position AND l.position < ?)
+         THEN p.position END) AS lost
+       FROM other.publications p INDEXED BY publications_order
+       LEFT JOIN slots s ON s.slot_id = p.slot_id
+       WHERE p.publication_group = ? AND p.listed_under = ? AND p.position < ?`,
+      [JSON.stringify(producers), cursor, group, listedUnder, cursor],
+      false,
+      undefined,
+      county,
+    );
+    return row;
   }
 
   legacyRecordsCount(): number {
