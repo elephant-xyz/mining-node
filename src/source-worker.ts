@@ -72,8 +72,8 @@ type Retry = {
   attempt: number;
   /** When its last turn ended. */
   triedAt?: number;
-  /** When it last closed the gate of the site: the other days go first. */
-  heldAt?: number;
+  /** Its last turn closed the gate of the site. */
+  held?: boolean;
 };
 
 export type SourceWorkerStatus = {
@@ -119,14 +119,18 @@ export type SourceProgress = SourceWorkerStatus & {
 };
 
 /**
- * Puts the day that closed the gate longest ago first, then the newest, and
- * days before `through` aside.
+ * Puts the newest day first, and days before `through` aside. While a day
+ * closes the gate of the site, all take turns: the one tried longest ago first.
  */
 function sortRetries(p: SourceProgress, through = ""): SourceProgress {
   const old = (r: Retry) => r.date < through && r.run.includes("-backfill-");
   // An older release that replays a turn saves the two apart.
-  const all = [...(p.retries ?? []), ...(p.parked ?? [])].sort(
-    (a, b) => (a.heldAt ?? 0) - (b.heldAt ?? 0) || b.date.localeCompare(a.date),
+  const all = [...(p.retries ?? []), ...(p.parked ?? [])];
+  const turns = all.some((r) => r.held && !old(r));
+  all.sort(
+    (a, b) =>
+      (turns ? (a.triedAt ?? 0) - (b.triedAt ?? 0) : 0) ||
+      b.date.localeCompare(a.date),
   );
   const parked = all.filter(old);
   const retries = all.filter((r) => !old(r));
@@ -822,8 +826,11 @@ export function sourceWorker(
               (a, b) => (tried(b) > tried(a) ? b : a),
               undefined,
             );
-            if (last) last.heldAt = last.triedAt;
-          } else if (retry) retry.triedAt = retry.heldAt = end;
+            if (last) last.held = true;
+          } else if (retry) {
+            retry.triedAt = end;
+            retry.held = true;
+          }
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);

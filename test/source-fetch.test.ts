@@ -1089,6 +1089,43 @@ test("a failed day that closes the gate halfway through each turn takes no secon
   assert.doesNotMatch(probes.join(""), /rrr|sss/);
 });
 
+test("while a day closes the gate, days that failed just now do not keep an older one from its retry", async (t) => {
+  // Three requests a day. Each record fails twice.
+  let asked = 0;
+  const tries = new Map<string, number>();
+  const days = Object.fromEntries(
+    Array.from({ length: 29 }, (_, i) => {
+      const date = `2026-12-${String(30 - i).padStart(2, "0")}`;
+      return [date, [date]];
+    }),
+  );
+  const n = await dated(
+    t,
+    days,
+    {
+      backfill: { startFrom: "2026-12-30", through: "2026-12-02" },
+      batchSize: 1,
+    },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      const id = idOf(row);
+      tries.set(id, (tries.get(id) ?? 0) + 1);
+      return tries.get(id)! > 2 ? { ok: true, report: {} } : broken;
+    },
+  );
+  for (let i = 0; i < 8; i++) {
+    asked = 3;
+    n.h.advanceClock(86_400_000);
+    do await n.advance();
+    while (!(await n.status()).blockedUntil);
+  }
+  assert.equal(tries.get("2026-12-30"), 3);
+});
+
 const hopeless = {
   "holds the site": () => limited(1),
   "breaks the listing": () => ({ ok: true, report: { count: 1 } }),
