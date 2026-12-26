@@ -444,6 +444,20 @@ test("a bad record is retried without holding up later days or repeating good re
   assert.equal(recovered.cursor, "2026-01-31");
 });
 
+test("a failed day whose retry is held lets the next day go first", async (t) => {
+  const s = await setup(t);
+  s.portal.bad = "2026-02-02-1";
+  while ((await s.advance("prepare")).cursor === "2026-02-02");
+  s.portal.bad = "";
+  s.tick(s.c.retryMs);
+  s.portal.limited = { retry_after_seconds: 1 };
+  assert.ok((await s.advance("prepare")).blockedUntil);
+  s.portal.limited = null;
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-02-2", "2026-02-01-1"]);
+});
+
 test("a thrown CLI error on one ZIP leaves later records eligible", async (t) => {
   const s = await setup(t);
   await s.advance("prepare");

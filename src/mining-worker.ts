@@ -245,12 +245,14 @@ export function miningWorker(deps: {
     s.prepared = (s.prepared ?? 0) + run.fetched;
     result.fetched = run.fetched > 0;
     const end = await ctx.date.now();
+    // Alternate retries with new batches so one bad record cannot stall a backfill.
+    s.retried = !!retry;
     if (run.stopped) {
+      // Nor can one day that is held each time keep the other retries waiting.
+      if (retry) retries.push(...retries.splice(retries.indexOf(retry), 1));
       s.blockedUntil =
         end + Math.max(c.retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
     } else {
-      // Alternate retries with new batches so one bad record cannot stall a backfill.
-      s.retried = !!retry;
       if (retry) retries.splice(retries.indexOf(retry), 1);
       const attempt = retry?.attempt ?? 0;
       if (run.retryOnly || (retry && run.more))

@@ -986,6 +986,24 @@ test("records that the site always refuses do not keep the next day waiting", as
   );
 });
 
+test("a failed day that always holds the site does not keep an older one from its retry", async (t) => {
+  let asked = 9;
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2"], "2026-12-02": ["once"] },
+    { backfill },
+    async () => (asked-- > 0 ? broken : limited(1)),
+  );
+  for (let i = 0; i < 3; i++) await n.advance();
+  assert.deepEqual(n.fetched, ["r1", "r2", "once"]);
+  for (let i = 0; i < 2; i++) {
+    asked = 1;
+    n.h.advanceClock(100_000);
+    await n.advance();
+  }
+  assert.equal(n.fetched.at(-1), "once");
+});
+
 const hopeless = {
   "holds the site": () => limited(1),
   "breaks the listing": () => ({ ok: true, report: { count: 1 } }),

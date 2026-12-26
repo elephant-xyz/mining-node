@@ -65,7 +65,14 @@ import { localCliFailure, short } from "./mortgage-publish.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
 export type { SharedCounty } from "./fetch-record.ts";
-type Retry = { date: string; run: string; due: number; attempt: number };
+type Retry = {
+  date: string;
+  run: string;
+  due: number;
+  attempt: number;
+  /** The site stopped its last turn, so the other days go first. */
+  held?: boolean;
+};
 
 export type SourceWorkerStatus = {
   sourceId?: string;
@@ -793,6 +800,7 @@ export function sourceWorker(
         delete s.proxyFailures;
         delete s.proxyRoute;
         if (run.stopped) {
+          if (retry) retry.held = true;
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
@@ -984,8 +992,10 @@ export function sourceWorker(
       );
       s.retries = retries;
       const fresh = recent?.to ?? history();
-      const retry =
-        !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
+      const failed =
+        !fresh || !s.retried ? retries.filter((r) => r.due <= now) : [];
+      if (failed.every((r) => r.held)) for (const r of failed) delete r.held;
+      const retry = failed.find((r) => !r.held);
       const date = retry?.date ?? fresh;
       if (!date) return await endTurn(!retries.length);
       isRetry = !!retry;
