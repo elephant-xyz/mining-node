@@ -8,9 +8,23 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
+import {
+  ArtifactIntegrityError,
+  MissingArtifact,
+  retireAdoptedZip,
+} from "./artifact-store.ts";
 import { answerOf, DURABLE, rowsAside } from "./county-db.ts";
-import { Blocked } from "./mortgage-publish.ts";
+import { Blocked, NoSpace } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
+import {
+  gatherZips,
+  keepDamaged,
+  MATERIALIZE_CONCURRENCY,
+  retireZip,
+  zipStore,
+  type GatherInput,
+  type PublicationZips,
+} from "./publication-zips.ts";
 
 export type CatalogWork = Omit<ValidatedOutputRecord, "owner" | "generation">;
 
@@ -356,32 +370,37 @@ function parseWork(row: WorkRow): CatalogWork {
 }
 
 /**
- * All that writes. On the main thread these methods hand their work to a
- * thread that the open catalog has for itself: each commit waits for the disk,
- * and moving the log into the file takes seconds. Arguments and results are
- * copied.
+ * All that writes, or handles every ZIP of a build. On the main thread these
+ * methods hand their work to a thread that the open catalog has for itself:
+ * each commit waits for the disk, and moving the log into the file takes
+ * seconds. Arguments and results are copied.
  */
 const WRITES = [
   "clearAttempts",
   "clearReplaced",
   "commitNewestCar",
   "finishBuild",
+  "gatherZips",
   "ingestPage",
   "insertCid",
   "recordBuild",
   "recoverPendingOp",
-  "retiredZips",
+  "retireTakenPage",
   "saveLegacyAdoption",
   "startOp",
   "startUpload",
 ] as const;
 
+// What a caller tells apart. The first match counts, and NoSpace is a Blocked.
+const ERRORS = [NoSpace, Blocked, MissingArtifact, ArtifactIntegrityError];
+
 type WriteCall = {
   work: string;
+  newer?: Record<string, string>;
   method: (typeof WRITES)[number] | "close";
   args: unknown[];
 };
-type WriteReply = { result?: unknown; error?: Error; blocked?: boolean };
+type WriteReply = { result?: unknown; error?: Error; kind?: number };
 
 // A publish pass opens the catalog about ten times, and a new thread takes up
 // to a second on a busy machine. So two of them stay, with about 90 MiB each.
@@ -432,6 +451,8 @@ export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
   private readonly newer: Record<string, string>;
   private thread?: ReturnType<typeof startWriter>;
+  /** The thread has the catalog open, and with it `newer`, which can be long. */
+  private threadHasIt = false;
   private writing?: Promise<WriteReply>;
 
   private constructor(
@@ -455,10 +476,16 @@ export class SharedPublisherCatalog {
     // Its thread may work for another catalog by now.
     if (!this.db.isOpen) throw Error("The catalog is closed");
     this.thread ??= idleWriters.pop() ?? startWriter();
-    this.writing = this.thread.ask({ work: this.work, method, args });
+    const { work } = this;
+    const newer = this.threadHasIt ? undefined : this.newer;
+    this.writing = this.thread.ask({ work, newer, method, args });
     try {
-      const { result, error, blocked } = await this.writing;
-      if (error) throw blocked ? new Blocked(error.message) : error;
+      const { result, error, kind = -1 } = await this.writing;
+      // The copy of an error has lost its class.
+      if (error && ERRORS[kind])
+        Object.setPrototypeOf(error, ERRORS[kind].prototype);
+      if (error) throw error;
+      this.threadHasIt = true;
       return result;
     } finally {
       this.writing = undefined;
@@ -931,34 +958,37 @@ export class SharedPublisherCatalog {
   }
 
   async retireTakenZips(
-    retireWork: (work: CatalogWork) => Promise<void>,
-    retireLegacy: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
-    concurrency = 1,
+    zips: PublicationZips,
+    beforePage: () => Promise<void>,
   ) {
-    const page = `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
-       LEFT JOIN works w ON w.work_id = c.id
-       LEFT JOIN legacy_records l
-         ON l.name = CASE WHEN c.id LIKE 'legacy/%' THEN substr(c.id, 8) END
-       WHERE c.has_zip = 1 LIMIT ?`;
-    while (true) {
-      const rows = await rowsAside<
-        WorkRow & {
-          id: string;
-          name: string | null;
-          sha256: string;
-          bytes: number;
-        }
-      >(this.db, page, [RETIRE_CHUNK_SIZE]);
-      if (!rows.length) return;
-      await runBounded(rows, concurrency, async (row) => {
-        if (row.name) await retireLegacy(row.name, row);
-        else if (row.work_id) await retireWork(parseWork(row));
-      });
-      await this.retiredZips(rows.map((row) => row.id));
-    }
+    do await beforePage();
+    while (await this.retireTakenPage(zips));
   }
 
-  private async retiredZips(ids: readonly string[]) {
+  /** Whether there may be more. */
+  private async retireTakenPage(zips: PublicationZips) {
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
+         LEFT JOIN works w ON w.work_id = c.id
+         LEFT JOIN legacy_records l
+           ON l.name = CASE WHEN c.id LIKE 'legacy/%' THEN substr(c.id, 8) END
+         WHERE c.has_zip = 1 LIMIT ?`,
+      )
+      .all(RETIRE_CHUNK_SIZE) as (WorkRow & {
+      id: string;
+      name: string | null;
+      sha256: string;
+      bytes: number;
+    })[];
+    const artifacts = zipStore(zips);
+    await runBounded(rows, MATERIALIZE_CONCURRENCY, async (row) => {
+      if (row.name)
+        await retireAdoptedZip(this.work, row.name, row).catch(keepDamaged);
+      else if (row.work_id)
+        await retireZip(artifacts, zips, parseWork(row)).catch(keepDamaged);
+    });
+    const ids = rows.map((row) => row.id);
     const done = this.db.prepare(
       "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
     );
@@ -966,6 +996,7 @@ export class SharedPublisherCatalog {
       for (const id of ids) done.run(id);
       this.pruneWorkIds(ids);
     });
+    return rows.length === RETIRE_CHUNK_SIZE;
   }
 
   private tx<T>(fn: () => T): T {
@@ -2023,6 +2054,10 @@ export class SharedPublisherCatalog {
     };
   }
 
+  async gatherZips(input: GatherInput) {
+    return gatherZips(this, this.work, input);
+  }
+
   async forEachSlot(
     fn: (slotId: string, entry: CatalogWork) => Promise<void>,
     mode: InputMode = "effective",
@@ -2290,11 +2325,14 @@ if (!isMainThread && workerData?.catalogWriter) {
         catalog = undefined;
         return parentPort!.postMessage({});
       }
-      catalog ??= (await SharedPublisherCatalog.open(call.work))!;
+      catalog ??= (await SharedPublisherCatalog.open(call.work, {
+        newer: call.newer,
+      }))!;
       const write = catalog[call.method] as (...args: unknown[]) => unknown;
       reply = { result: await Reflect.apply(write, catalog, call.args) };
     } catch (e) {
-      reply = { error: e as Error, blocked: e instanceof Blocked };
+      const kind = ERRORS.findIndex((known) => e instanceof known);
+      reply = { error: e as Error, kind };
     }
     parentPort!.postMessage(reply);
   });
