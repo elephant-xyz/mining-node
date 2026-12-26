@@ -253,7 +253,8 @@ test(
     const gone = () =>
       ids.filter((id) => !existsSync(join(n.data, n.record(id).location)));
     n.start();
-    await until("the first deletions", () => deleted() > 0, 90);
+    // The database hears of them only once the whole batch is gone.
+    await until("the first deletions", () => gone().length > 0, 90);
     await n.kill();
     assert.ok(n.outputs("Tax").length < total, "killed mid-wave");
     for (const id of gone())
