@@ -2034,6 +2034,47 @@ for (const first of [true, false])
     assert.equal(zips.filter((zip) => existsSync(zip)).length, 2);
   });
 
+test("the record list of a part names what is in it, also after a crash and with later versions", async (t) => {
+  const { cfg, seed, run, repin, report, dir, atlas, inputs, faults } =
+    await makePublisher(t);
+  await seed("100", "100=one");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  await run();
+  inParts(cfg, 1);
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  await seed("100", "100=two");
+  await seed("200", "200=x");
+  db.exec(`CREATE TRIGGER crash BEFORE INSERT ON attempts
+           BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await run()).error!, /crash/);
+  db.exec("DROP TRIGGER crash");
+  // The next part leaves the newest version out.
+  await seed("100", "100=three");
+  inputs.length = 0;
+  faults.before = async (command) => {
+    if (command === "hash" && inputs.length) throw Error("crash");
+  };
+  assert.match((await allParts(run)).error!, /crash/);
+  faults.before = undefined;
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  const { cid, slotCount } = (await run()).pending!;
+  const records = ["100=two", "200=x"];
+  assert.equal(await readCar(dir, cid), records.join());
+  assert.equal(slotCount, 2);
+  const listed = db
+    .prepare(
+      "SELECT archive_sha256 AS sha FROM attempt_slots JOIN works USING (work_id) WHERE cid = ?",
+    )
+    .all(cid);
+  assert.deepEqual(
+    listed.map(({ sha }) => sha).sort(),
+    records.map(sha256).sort(),
+  );
+});
+
 test("adopted records go into the first part together", async (t) => {
   const { root, cfg, seed, run, inputs } = await makePublisher(t);
   const legacy = join(root, "publish-runs", "pinal", "county", "validated");

@@ -2921,6 +2921,12 @@ export function sharedPublisher(deps: {
                   await removeTree(dir).catch(() => {});
               throw error;
             });
+          // New versions of an output are normal. But if two outputs share a
+          // record with different facts, the later one replaces it here too.
+          if (delta?.updated && base && base.cid !== publishedCid)
+            console.log(
+              `[publish] ${ctx.key}: ${delta.updated} records of an unpublished CAR were replaced`,
+            );
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.
           if (base?.rebuilt && base.cid === baseCid)

@@ -165,8 +165,6 @@ type CatalogOp =
       createdAt: number;
       /** The attempt whose records are in this CAR too. */
       inherit?: string;
-      /** It is the newest CAR, so `car_inputs` tells what is in it. */
-      newest?: true;
       afterSlot?: string;
     }
   | {
@@ -815,12 +813,11 @@ export class SharedPublisherCatalog {
     missing: ReadonlySet<string> = new Set(),
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
-    const attempt: CatalogOp = {
+    const attempt: CatalogOp & { kind: "snapshot-attempt" } = {
       kind: "snapshot-attempt",
       meta: { cid: car.cid, ...snapshot },
       createdAt,
       inherit,
-      newest: true,
     };
     if (inherit !== car.cid) await this.clearAttempts({ cid: car.cid });
     // No other connection writes, and all of it must appear at once. Pages,
@@ -841,6 +838,9 @@ export class SharedPublisherCatalog {
       const take = this.db.prepare(
         "INSERT OR IGNORE INTO car_inputs (id) VALUES (?)",
       );
+      const list = this.db.prepare(
+        "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
+      );
       await this.forEachKeysetChunk<{
         slot_id: string;
         work_id: string | null;
@@ -855,9 +855,19 @@ export class SharedPublisherCatalog {
         (rows) => {
           // The first newest CAR has the published records from its base. Later
           // ones cannot tell that of an output that was missing then.
-          for (const row of rows)
+          for (const row of rows) {
             for (const id of [row.work_id, !inherit && row.published_work_id])
               if (id && !missing.has(id)) take.run(id);
+            if (!missing.size) continue;
+            // Listed here, because after a crash only this knows what is
+            // missing. The rest of the list comes from the CAR before.
+            const listed =
+              row.work_id && missing.has(row.work_id)
+                ? !inherit && row.published_work_id
+                : row.work_id;
+            if (listed) list.run(car.cid, row.slot_id, listed);
+            attempt.afterSlot = row.slot_id;
+          }
         },
       );
       this.db.exec(
@@ -1543,10 +1553,6 @@ export class SharedPublisherCatalog {
       }
 
       case "snapshot-attempt": {
-        const inCar = ["staged", "pending", "published"].map(
-          (state) =>
-            `(SELECT c.id FROM car_inputs c WHERE c.id = s.${state}_work_id)`,
-        );
         const insAttemptSlot = this.db.prepare(
           "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
         );
@@ -1554,8 +1560,9 @@ export class SharedPublisherCatalog {
           slot_id: string;
           work_id: string | null;
         }>(
-          `SELECT slot_id, ${op.newest ? `COALESCE(${inCar.join()})` : CURRENT} AS work_id
-           FROM slots s
+          `SELECT slot_id,
+                  COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
+           FROM slots
            WHERE slot_id > ?
            ORDER BY slot_id ASC
            LIMIT ?`,
