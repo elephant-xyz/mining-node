@@ -737,8 +737,9 @@ export class SharedPublisherCatalog {
     return this.newestCar()
       ? {
           slot: `(${lacks(CURRENT)} AND NOT (${CURRENT} = s.published_work_id
-            AND EXISTS (SELECT 1 FROM newest_car n JOIN attempt_slots a USING (cid)
-              WHERE a.slot_id = s.slot_id AND a.work_id <> s.published_work_id)))`,
+            AND EXISTS (SELECT 1 FROM attempt_slots a
+              WHERE a.cid = (SELECT cid FROM newest_car) AND a.slot_id = s.slot_id
+                AND a.work_id <> s.published_work_id)))`,
           legacy: lacks("'legacy/' || name"),
         }
       : {
