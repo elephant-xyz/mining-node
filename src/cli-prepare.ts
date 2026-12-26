@@ -69,6 +69,8 @@ export type SiteStop = {
   reason: "rate_limited" | "proxy_error";
   retryAfterSeconds?: number;
   error?: string;
+  /** The gate was closed: the site was not asked, so this was no turn. */
+  unasked?: boolean;
 };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -95,11 +97,13 @@ function rateLimit(report: unknown): SiteStop | undefined {
   const failure = report as {
     error_kind?: string;
     retry_after_seconds?: number;
+    unasked?: boolean;
   };
   if (failure?.error_kind === "rate_limited")
     return {
       reason: "rate_limited",
       retryAfterSeconds: failure.retry_after_seconds,
+      ...(failure.unasked && { unasked: true }),
     };
 }
 
@@ -391,8 +395,9 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     await deliver(saved.ready);
     await save();
   }
-  // New rows first, then at most one attempt per outstanding failure.
-  const total = lines.length - next + run.failed.length;
+  // New rows alone, as the site can hold the run at each failure. Otherwise at
+  // most one attempt per outstanding failure.
+  const total = lines.length - next || run.failed.length;
   let attempts = 0;
   for (let i = 0; i < total; i++) {
     const fresh = next < lines.length;
@@ -418,6 +423,7 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     );
     if (!result.ok) run.stopped = await stopReason(result.report);
     if (run.stopped) {
+      if (attempts > 1) delete run.stopped.unasked;
       log(
         `${o.county}: ${run.stopped.error ?? "rate limited"} at record ${n}; stopping this run`,
       );

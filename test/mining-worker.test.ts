@@ -50,11 +50,11 @@ async function setup(t: TestContext, continuous = false) {
   };
   const fetched: string[] = [];
   const listed: string[][] = [];
-  const releases: [number, string?][] = [];
+  const releases: [number | string, string?][] = [];
   const portal = {
     foreign: false,
     merged: false,
-    limited: null as Record<string, string | number> | null,
+    limited: null as Record<string, string | number | boolean> | null,
     badList: "",
     held: false,
     bad: "",
@@ -442,6 +442,24 @@ test("a bad record is retried without holding up later days or repeating good re
   assert.equal(s.fetched.at(-1), "2026-02-02-1");
   assert.equal(recovered.prepared, 4);
   assert.equal(recovered.cursor, "2026-01-31");
+});
+
+test("a failed day whose retry is held lets the next day go first", async (t) => {
+  const s = await setup(t);
+  s.portal.bad = "2026-02-02-1";
+  while ((await s.advance("prepare")).cursor === "2026-02-02");
+  s.portal.bad = "";
+  s.tick(s.c.retryMs);
+  s.portal.limited = { retry_after_seconds: 1 };
+  assert.ok((await s.advance("prepare")).blockedUntil);
+  // The next day meets the closed gate and did not have its turn yet.
+  s.portal.limited = { unasked: true };
+  s.tick(s.c.retryMs);
+  assert.ok((await s.advance("prepare")).blockedUntil);
+  s.portal.limited = null;
+  s.tick(s.c.retryMs);
+  await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-02-02-2", "2026-02-01-1"]);
 });
 
 test("a thrown CLI error on one ZIP leaves later records eligible", async (t) => {
