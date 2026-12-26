@@ -1202,8 +1202,8 @@ export function sharedPublisher(deps: {
     if (cleanup) {
       if (
         s.pending &&
-        meta.pending?.cid !== s.pending.cid &&
-        (meta.pending || meta.last?.pr !== s.pending.pr) &&
+        meta.pending &&
+        meta.pending.cid !== s.pending.cid &&
         !isPendingAhead(meta.pending, s.pending, s.lastUpload?.cid)
       )
         throw new Blocked(
@@ -3288,14 +3288,12 @@ export function sharedPublisher(deps: {
         return { ok: true as const, action, ...result };
       }
 
-      if (identity) {
-        // The proposal replaces what is there now, so no cached copy will do.
-        const current = await atlas.page(publish.atlasRepo, atlasPath, true);
-        if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
-          throw new Blocked(
-            "Atlas baseline changed during upload; rebuild before proposing",
-          );
-      }
+      // The proposal replaces what is there now, so no cached copy will do.
+      const current = await atlas.page(publish.atlasRepo, atlasPath, true);
+      if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
+        throw new Blocked(
+          "Atlas baseline changed during upload; rebuild before proposing",
+        );
       await verifyBeforeSideEffect(assignment, true, ready.foreign);
       const pr = await atlas.propose({
         repo: publish.atlasRepo,
