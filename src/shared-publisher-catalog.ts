@@ -356,9 +356,10 @@ function parseWork(row: WorkRow): CatalogWork {
 }
 
 /**
- * All that writes. On the main thread these methods hand their work to the one
- * thread of the open catalog: each commit waits for the disk, and moving the
- * log into the file takes seconds. Arguments and results are copied.
+ * All that writes. On the main thread these methods hand their work to a
+ * thread that the open catalog has for itself: each commit waits for the disk,
+ * and moving the log into the file takes seconds. Arguments and results are
+ * copied.
  */
 const WRITES = [
   "clearAttempts",
@@ -375,12 +376,21 @@ const WRITES = [
   "startUpload",
 ] as const;
 
-type WriteCall = { method: (typeof WRITES)[number]; args: unknown[] };
+type WriteCall = {
+  work: string;
+  method: (typeof WRITES)[number] | "close";
+  args: unknown[];
+};
 type WriteReply = { result?: unknown; error?: Error; blocked?: boolean };
 
-function startWriter(work: string) {
+// A publish pass opens the catalog about ten times, and a new thread takes up
+// to a second on a busy machine. Two builds run at once.
+const IDLE_WRITERS = 2;
+const idleWriters: ReturnType<typeof startWriter>[] = [];
+
+function startWriter() {
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { catalogWriter: work },
+    workerData: { catalogWriter: true },
   });
   const { promise: ended, reject } = Promise.withResolvers<never>();
   ended.catch(() => {});
@@ -414,18 +424,19 @@ export class SharedPublisherCatalog {
     if (isMainThread)
       for (const method of WRITES)
         Object.assign(this, {
-          [method]: (...args: unknown[]) => this.inThread({ method, args }),
+          [method]: (...args: unknown[]) => this.inThread(method, args),
         });
   }
 
-  private async inThread(call: WriteCall) {
+  private async inThread(method: WriteCall["method"], args: unknown[]) {
     // The thread's next message would answer both.
     if (this.writing) throw Error("The catalog is still writing");
     this.writing = true;
     try {
-      const { worker, ended } = (this.thread ??= startWriter(this.work));
+      const { worker, ended } = (this.thread ??=
+        idleWriters.pop() ?? startWriter());
       worker.ref();
-      worker.postMessage(call);
+      worker.postMessage({ work: this.work, method, args } satisfies WriteCall);
       const [reply] = await Promise.race([once(worker, "message"), ended]);
       const { result, error, blocked } = reply as WriteReply;
       if (error) throw blocked ? new Blocked(error.message) : error;
@@ -554,11 +565,16 @@ export class SharedPublisherCatalog {
   /** The thread closes last, as that moves the log into the file. */
   async close() {
     this.db.close();
-    if (!this.thread) return;
-    const { worker, ended } = this.thread;
-    worker.ref();
-    worker.postMessage(null);
-    await ended.catch(() => {});
+    const { thread } = this;
+    if (!thread) return;
+    try {
+      await this.inThread("close", []);
+      if (idleWriters.length < IDLE_WRITERS)
+        return void idleWriters.push(thread);
+    } catch {}
+    thread.worker.ref();
+    thread.worker.postMessage(null);
+    await thread.ended.catch(() => {});
   }
 
   // A successful identity-aware build is the proof needed to compact its
@@ -2166,9 +2182,12 @@ if (!isMainThread && workerData?.catalogWriter) {
     }
     let reply: WriteReply;
     try {
-      catalog ??= (await SharedPublisherCatalog.open(
-        workerData.catalogWriter,
-      ))!;
+      if (call.method === "close") {
+        await catalog?.close();
+        catalog = undefined;
+        return parentPort!.postMessage({});
+      }
+      catalog ??= (await SharedPublisherCatalog.open(call.work))!;
       const write = catalog[call.method] as (...args: unknown[]) => unknown;
       reply = { result: await Reflect.apply(write, catalog, call.args) };
     } catch (e) {

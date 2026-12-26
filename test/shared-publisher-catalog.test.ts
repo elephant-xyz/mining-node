@@ -892,3 +892,38 @@ test("the main thread learns why its catalog thread refused a write, and a stopp
   await last.clearPending();
   await last.close();
 });
+
+test("the next catalog takes over the thread of a closed one, and a stopped one is not handed on", async (t) => {
+  const dirs: string[] = [];
+  const write = async () => {
+    const dir = await mkdtemp(join(tmpdir(), "catalog-reuse-"));
+    dirs.push(dir);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const catalog = (await SharedPublisherCatalog.open(dir))!;
+    await catalog.insertCid(dir);
+    return catalog;
+  };
+  const threadOf = (catalog: SharedPublisherCatalog) =>
+    catalog["thread"]!.worker.threadId;
+  // Each open catalog has a thread for itself, and two stay for later.
+  const open = [await write(), await write(), await write()];
+  const threads = open.map(threadOf);
+  assert.equal(new Set(threads).size, 3);
+  for (const catalog of open) await catalog.close();
+  const next = [await write(), await write()];
+  assert.deepEqual(
+    next.map(threadOf).toSorted(),
+    threads.slice(0, 2).toSorted(),
+  );
+
+  await next[0]["thread"]!.worker.terminate();
+  for (const catalog of next) await catalog.close();
+  const last = [await write(), await write()];
+  assert.equal(last.filter((c) => threads.includes(threadOf(c))).length, 1);
+  for (const catalog of last) await catalog.close();
+  for (const dir of dirs) {
+    const catalog = (await SharedPublisherCatalog.open(dir))!;
+    assert.equal(catalog.hasCid(dir), true);
+    await catalog.close();
+  }
+});
