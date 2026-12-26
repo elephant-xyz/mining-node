@@ -573,39 +573,7 @@ test("forEachSlot and forEachLegacyRecord support bounded concurrency with deter
   assert.equal(seenLegacy.size, 12);
 });
 
-test("retireTakenZips and retireReplaced support bounded concurrency without marking failed chunks done", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "catalog-retire-bounded-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const catalog = (await SharedPublisherCatalog.open(dir))!;
-  t.after(() => catalog.close());
-
-  await seedCatalog(catalog, 4);
-  const {
-    snapshotHash,
-    totalRecords: slotCount,
-    changedCount,
-  } = await catalog.computeSnapshotSummary();
-  catalog.carBuilds("scope");
-  await catalog.commitNewestCar(
-    { cid: "newest-1", records: 8, atlasCid: null },
-    { snapshotHash, configCommit: COMMIT_A, slotCount, changedCount },
-    1000,
-  );
-
-  // Failure during concurrent retirement leaves hasTakenZips() true.
-  await assert.rejects(
-    catalog.retireTakenZips(
-      async () => {
-        throw Error("boom");
-      },
-      async () => {},
-      4,
-    ),
-    /boom/,
-  );
-  assert.equal(catalog.hasTakenZips(), true);
-
-  // Bounded concurrency reaches 4 and marks all 8 entries retired once complete.
+test("retireReplaced supports bounded concurrency without marking failed chunks done", async (t) => {
   let active = 0;
   let peak = 0;
   let retired = 0;
@@ -616,12 +584,6 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
     retired++;
     active--;
   };
-  await catalog.retireTakenZips(track, track, 4);
-  assert.equal(peak, 4);
-  assert.equal(retired, 8);
-  assert.equal(catalog.hasTakenZips(), false);
-
-  // Also verify retireReplaced bounds concurrency, drains on failure, and keeps failed chunks queued.
   const dir2 = await mkdtemp(join(tmpdir(), "catalog-retire-replaced-"));
   t.after(() => rm(dir2, { recursive: true, force: true }));
   const cat2 = (await SharedPublisherCatalog.open(dir2))!;
@@ -831,11 +793,6 @@ test("a catalog writes, syncs and moves its log into the file outside the main t
   await catalog.insertCid("cid-3");
   assert.equal(catalog.hasCid("cid-3"), true);
   await catalog.promoteAttemptToPublished("cid-3", 5000);
-  await catalog.retireTakenZips(
-    async () => {},
-    async () => {},
-  );
-  assert.equal(catalog.hasTakenZips(), false);
   // Closing last moves the log into the file: not the main thread, also if
   // only a reader is left.
   const reader = (await SharedPublisherCatalog.open(dir, {

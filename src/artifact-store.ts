@@ -508,7 +508,7 @@ export async function retireAdoptedZip(
   work: string,
   name: string,
   expected: ArtifactIntegrity,
-  beforeDelete: () => Promise<void>,
+  beforeDelete?: () => Promise<void>,
 ) {
   if (!/^[a-zA-Z0-9_-]+-[0-9]+\.zip$/.test(name))
     throw Error("Invalid legacy record name");
@@ -666,7 +666,7 @@ export function createArtifactStore(
     async retireTransform(
       ref: StorageArchiveRef,
       params: TransformArtifactParams,
-      beforeDelete: () => Promise<void>,
+      beforeDelete?: () => Promise<void>,
     ) {
       const key = transformArtifactKey(params);
       if (ref.kind !== "storage")
