@@ -165,11 +165,15 @@ test("a ZIP goes only under a sync that began after its release, and no two clea
     return go.promise;
   });
   await checking.promise;
-  const second = cleanup(async () => assert.fail("nothing is left to delete"));
+  let deletedTwice = false;
+  const second = cleanup(async () => {
+    deletedTwice = true;
+  });
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(syncs, 2, "the second one waits");
   go.resolve();
   await Promise.all([first, second]);
+  assert.equal(deletedTwice, false);
   assert.equal(syncs, 3);
   assert.equal(phase(), "deleted");
   await assert.rejects(store.verifyArchive(archive));
