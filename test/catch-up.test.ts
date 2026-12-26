@@ -13,7 +13,9 @@ import {
 } from "../src/catch-up.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { records, requests, steps } from "../src/county-schema.ts";
+import { deleteInputs, releaseInput } from "../src/input-cleanup.ts";
 import { sourceArchiveKey, sourceRecordKey } from "../src/input-state.ts";
+import { watchSyncs } from "./shared-input-harness.ts";
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
@@ -117,6 +119,78 @@ test("a record whose ZIP is gone is fetched again into the same record, for the 
   assert.equal(saved[0].cleanupAttempt, null);
   assert.deepEqual(statuses(), { county: "completed", sales: "ready" });
   assert.equal(db.$count(requests).sync(), 0);
+});
+
+test("a ZIP goes only under a sync that began after its release, and no two cleanups run at once", async (t) => {
+  const { db, store, zip, archiveId, step, update } = await fetchedParcel(t);
+  step("sales", "pending");
+  update();
+  const target = catchUpTarget(db, FIPS, archiveId);
+  const { archive } = await store.putSourceArchive(target, await zip("second"));
+  db.transaction((tx) => storeCatchUp(tx, archiveId, archive, 9));
+  const phase = () => db.select().from(records).get()!.cleanupPhase;
+  const cleanup = (verify = async () => {}) =>
+    deleteInputs(
+      { db, fips: FIPS, artifacts: store, verify },
+      [archiveId],
+      1000,
+      () => 20,
+    );
+  let syncs = 0;
+  let duringSync = () => {};
+  watchSyncs(
+    t,
+    () => {},
+    () => {
+      syncs++;
+      duringSync();
+    },
+  );
+
+  // Its last reader finishes while an earlier cleanup of the ZIP syncs.
+  duringSync = () =>
+    db.transaction((tx) => {
+      tx.update(steps).set({ status: "completed" }).run();
+      assert.ok(releaseInput(tx, archiveId, 10));
+    });
+  await cleanup();
+  duringSync = () => {};
+  assert.equal(phase(), "deleting");
+  await store.verifyArchive(archive);
+
+  const checking = Promise.withResolvers<void>();
+  const go = Promise.withResolvers<void>();
+  const first = cleanup(() => {
+    checking.resolve();
+    return go.promise;
+  });
+  await checking.promise;
+  let deletedTwice = false;
+  const second = cleanup(async () => {
+    deletedTwice = true;
+  });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(syncs, 2, "the second one waits");
+  go.resolve();
+  await Promise.all([first, second]);
+  assert.equal(deletedTwice, false);
+  assert.equal(syncs, 3);
+  assert.equal(phase(), "deleted");
+  await assert.rejects(store.verifyArchive(archive));
+
+  // One that fails does not stop the next.
+  t.mock.method(
+    db.$client,
+    "location",
+    () => {
+      throw Error("disk I/O error");
+    },
+    { times: 1 },
+  );
+  const failing = cleanup();
+  const next = cleanup();
+  await assert.rejects(failing, /disk I\/O error/);
+  await next;
 });
 
 test("a record gets its own place next to the requests that are already open", async (t) => {
