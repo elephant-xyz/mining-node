@@ -1187,6 +1187,7 @@ test("a proposal in conflict is put on the current page, unless its own group ch
       status: answers[at] ? 200 : 404,
     });
   }) as typeof fetch;
+  let verify = async (_listed?: string) => {};
   const refresh = async (now: unknown, cid = "ours") => {
     pages.now = now;
     written = [];
@@ -1196,6 +1197,7 @@ test("a proposal in conflict is put on the current page, unless its own group ch
       path,
       group: "tax",
       cid,
+      verify: (listed) => verify(listed),
     });
     // oxlint-disable-next-line typescript/no-explicit-any -- bodies of many shapes
     return written as [string, string, any][];
@@ -1222,6 +1224,20 @@ test("a proposal in conflict is put on the current page, unless its own group ch
   // The group is new to the page, so any version there is somebody else's.
   assert.deepEqual(await refresh(page({ tax: "somebody else's" })), []);
   assert.deepEqual(await refresh(page({ county: "sibling" }), "other"), []);
+  // The page was removed: its other groups must not come back.
+  pages.parent = page({ county: "sibling" });
+  pages.head = page({ county: "sibling", tax: "ours" });
+  assert.deepEqual(await refresh(undefined), []);
+  // This node may no longer replace the group.
+  pages.parent = page({ tax: "foreign" });
+  pages.head = page({ tax: "ours" });
+  verify = async (listed) => {
+    throw Error("must not replace " + listed);
+  };
+  await assert.rejects(refresh(page({ tax: "foreign" })), /replace foreign/);
+  assert.deepEqual(written, []);
+  verify = async () => {};
+  pages.parent = page({});
   // Somebody pushed meanwhile.
   branch = "newer";
   assert.ok(

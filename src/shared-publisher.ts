@@ -1459,13 +1459,25 @@ export function sharedPublisher(deps: {
         // in conflict, also a group that has nothing new to publish.
         if (atlas.refresh && !assignment.publish.verificationId)
           try {
-            await verifyBeforeSideEffect(assignment, true);
             await atlas.refresh({
               repo: assignment.publish.atlasRepo,
               url: s.pending!.pr,
               path: atlasPath,
               group: groupKey(assignment.publicationGroup),
               cid: s.pending!.cid,
+              verify: async (listed) => {
+                const own =
+                  !listed ||
+                  (await openCatalog(
+                    expectedProgress(s, { allowClearedPending: true }),
+                    async (catalog) => catalog.hasCid(listed),
+                  ));
+                await verifyBeforeSideEffect(
+                  assignment,
+                  true,
+                  own ? null : listed,
+                );
+              },
             });
           } catch (e) {
             console.warn(`Could not refresh ${s.pending!.pr}: ${e}`);

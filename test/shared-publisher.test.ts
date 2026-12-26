@@ -254,16 +254,18 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   assert.equal(atlasObj.statusCalls, statusCallsBeforeIdle + 1);
   assert.equal(atlasObj.proposals.length, 1);
   // The page can have changed meanwhile, and nothing new would propose again.
-  assert.deepEqual(atlasObj.refreshed, [
-    {
-      repo: "elephant-xyz/atlas",
-      url: "https://github.com/elephant-xyz/atlas/pull/1",
-      path: "counties/AZ/pinal.json",
-      group: "sales_history",
-      cid: atlasObj.refreshed[0]?.cid,
-    },
-  ]);
-  assert.ok(atlasObj.proposals[0].content.includes(atlasObj.refreshed[0].cid));
+  const [{ cid, mayReplaceForeign, ...refreshed }, ...rest] =
+    atlasObj.refreshed;
+  assert.deepEqual(refreshed, {
+    repo: "elephant-xyz/atlas",
+    url: "https://github.com/elephant-xyz/atlas/pull/1",
+    path: "counties/AZ/pinal.json",
+    group: "sales_history",
+    mayAdd: "yes",
+  });
+  assert.ok(atlasObj.proposals[0].content.includes(String(cid)));
+  assert.match(String(mayReplaceForeign), /did not publish/);
+  assert.equal(rest.length, 0);
 
   // Close PR #1 -> next due run re-proposes PR #2.
   atlasObj.setPrStatus(

@@ -779,9 +779,16 @@ export function fakeAtlas() {
   const prState = new Map<string, "open" | "closed" | "merged">();
   const prBranch = new Map<string, string>();
   let statusCalls = 0;
-  const refreshed: Parameters<NonNullable<AtlasClient["refresh"]>>[0][] = [];
+  const refreshed: Record<string, unknown>[] = [];
   const atlas: AtlasClient = {
-    refresh: async (p) => void refreshed.push(p),
+    refresh: async ({ verify, ...p }) => {
+      const verified = (cid?: string) => verify(cid).then(() => "yes", String);
+      refreshed.push({
+        ...p,
+        mayAdd: await verified(),
+        mayReplaceForeign: await verified("baguforeign"),
+      });
+    },
     page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
     propose: async (p) => {
       proposals.push(structuredClone(p));

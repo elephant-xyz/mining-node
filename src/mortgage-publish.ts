@@ -232,13 +232,15 @@ export type AtlasClient = {
   // closed without merging.
   status?(repo: string, url: string): Promise<"merged" | "open" | "closed">;
   // Puts an open proposal of `cid` that conflicts with the page on the current
-  // page. Never opens a pull request or a branch.
+  // page. Never opens a pull request or a branch. `verify` throws unless this
+  // node may still replace the listed CID of the group.
   refresh?(o: {
     repo: string;
     url: string;
     path: string;
     group: string;
     cid: string;
+    verify: (listed?: string) => Promise<void>;
   }): Promise<void>;
 };
 
@@ -314,22 +316,20 @@ export function githubAtlas(
       }
     }
     const home: string = fork.full_name;
-    await syncFork(home, base, parent);
-    return { home, owner: home.split("/")[0] };
-  }
-  async function syncFork(home: string, base: string, parent: string) {
     const synced = await api(`/repos/${home}/git/ref/heads/${base}`);
-    if (synced?.object?.sha === parent) return;
-    // A fork whose main went its own way is reset to Atlas main.
-    const merged = await api(`/repos/${home}/merge-upstream`, {
-      method: "POST",
-      body: JSON.stringify({ branch: base }),
-    }).catch(() => null);
-    if (!merged)
-      await api(`/repos/${home}/git/refs/heads/${base}`, {
-        method: "PATCH",
-        body: JSON.stringify({ sha: parent, force: true }),
-      });
+    if (synced?.object?.sha !== parent) {
+      // A fork whose main went its own way is reset to Atlas main.
+      const merged = await api(`/repos/${home}/merge-upstream`, {
+        method: "POST",
+        body: JSON.stringify({ branch: base }),
+      }).catch(() => null);
+      if (!merged)
+        await api(`/repos/${home}/git/refs/heads/${base}`, {
+          method: "PATCH",
+          body: JSON.stringify({ sha: parent, force: true }),
+        });
+    }
+    return { home, owner: home.split("/")[0] };
   }
   // The group of `page` on top of the `current` page of commit `parent`.
   async function commitPage(o: {
@@ -396,15 +396,14 @@ export function githubAtlas(
   }
   return {
     page: (repo, path) => publicPage(repo, path, send),
-    async refresh({ repo, url, path, group, cid }) {
+    async refresh({ repo, url, path, group, cid, verify }) {
       const pr = await pull(repo, url);
       const home: string | undefined = pr.head.repo?.full_name;
       // GitHub needs a moment to find out; null means not yet.
       if (!home || pr.state !== "open" || pr.mergeable !== false || pr.draft)
         return;
-      const base: string = pr.base.ref;
-      const parent: string = (await api(`/repos/${repo}/git/ref/heads/${base}`))
-        .object.sha;
+      const main = await api(`/repos/${repo}/git/ref/heads/${pr.base.ref}`);
+      const parent: string = main.object.sha;
       const { parents } = await api(
         `/repos/${home}/git/commits/${pr.head.sha}`,
       );
@@ -413,13 +412,16 @@ export function githubAtlas(
         pageAt(home, path, parents[0].sha),
         pageAt(repo, path, parent),
       ]);
-      // Another version of the group is for the next publish to decide on.
+      const listed = current?.groups?.[group]?.cid;
+      // A removed page, or another version of the group on it, is for the next
+      // publish to decide on.
       if (
+        !current ||
         page?.groups?.[group]?.cid !== cid ||
-        current?.groups?.[group]?.cid !== before?.groups?.[group]?.cid
+        listed !== before?.groups?.[group]?.cid
       )
         return;
-      if (home !== repo) await syncFork(home, base, parent);
+      await verify(listed);
       const sha = await commitPage({
         home,
         parent,
