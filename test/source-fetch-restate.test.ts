@@ -414,7 +414,9 @@ test(
                 ) => Promise<void>;
               }>({ name: "HarvestFleet" }, "studio")
               .done({ name: "other", again: true });
-            await ctx.sleep(20);
+            // Slower than the fleet takes it in. Otherwise the passes wait
+            // longer and longer behind it.
+            await ctx.sleep(100);
           }
         },
       },
