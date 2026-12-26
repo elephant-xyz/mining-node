@@ -1462,6 +1462,35 @@ export function sharedPublisher(deps: {
         s.pending!.pr,
       );
       if (prStatus === "open") {
+        // All groups of a county share a file, so each merge puts the others
+        // in conflict, also a group that has nothing new to publish.
+        if (atlas.refresh && !assignment.publish.verificationId)
+          try {
+            await atlas.refresh({
+              repo: assignment.publish.atlasRepo,
+              url: s.pending!.pr,
+              path: atlasPath,
+              group: groupKey(assignment.publicationGroup),
+              cid: s.pending!.cid,
+              verify: async (listed) => {
+                const own =
+                  !listed ||
+                  (await openCatalog(
+                    expectedProgress(s, { allowClearedPending: true }),
+                    async (catalog) => catalog.hasCid(listed),
+                  ));
+                // `allowReplace` also needs its records in the CAR: the next
+                // publish checks that.
+                if (!own && namedForReplacement(assignment) !== listed)
+                  throw new Blocked(
+                    `publish.replaceGroups does not name ${listed}`,
+                  );
+                await verifyBeforeSideEffect(assignment, true);
+              },
+            });
+          } catch (e) {
+            console.warn(`Could not refresh ${s.pending!.pr}: ${e}`);
+          }
         if (s.lastUpload && s.lastUpload.cid !== s.pending!.cid) {
           const synced = await openCatalog(
             expectedProgress(s, { allowClearedPending: true }),
