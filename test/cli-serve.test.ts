@@ -2223,6 +2223,8 @@ if (n === 1) {
   ]);
   assert.equal((r2.report as { mode: string }).mode, "oneshot");
   await sleep(150);
+  // This start has to succeed, and takes over 100 ms on a slow machine.
+  configureCliServeForTest(null);
   const r3 = await cli([
     "validate",
     join(dir, "3.zip"),
