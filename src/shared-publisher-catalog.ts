@@ -164,6 +164,8 @@ type CatalogOp =
       createdAt: number;
       /** The attempt whose records are in this CAR too. */
       inherit?: string;
+      /** It is the newest CAR, so `car_inputs` tells what is in it. */
+      newest?: true;
       afterSlot?: string;
     }
   | {
@@ -763,14 +765,14 @@ export class SharedPublisherCatalog {
 
   /**
    * Makes a checked CAR on disk the original of all current records, except
-   * the `unproven` ones. From then on their ZIPs may go, and only this lists
+   * the `missing` ones. From then on their ZIPs may go, and only this lists
    * what the CAR contains. Returns the number of records in its attempt.
    */
   async commitNewestCar(
     car: Omit<NewestCar, "uploadStarted">,
     snapshot: Omit<AttemptMeta, "cid">,
     createdAt: number,
-    unproven: ReadonlySet<string> = new Set(),
+    missing: ReadonlySet<string> = new Set(),
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
     const attempt: CatalogOp = {
@@ -778,6 +780,7 @@ export class SharedPublisherCatalog {
       meta: { cid: car.cid, ...snapshot },
       createdAt,
       inherit,
+      newest: true,
     };
     if (inherit !== car.cid) await this.clearAttempts({ cid: car.cid });
     // No other connection writes, and all of it must appear at once. Pages,
@@ -812,12 +815,16 @@ export class SharedPublisherCatalog {
         (rows) => {
           for (const row of rows)
             for (const id of [row.work_id, row.published_work_id])
-              if (id && !unproven.has(id)) take.run(id);
+              if (id && !missing.has(id)) take.run(id);
         },
       );
-      this.db.exec(
-        "INSERT OR IGNORE INTO car_inputs (id) SELECT 'legacy/' || name FROM legacy_records",
-      );
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO car_inputs (id)
+           SELECT 'legacy/' || name FROM legacy_records
+           WHERE 'legacy/' || name NOT IN (SELECT value FROM json_each(?))`,
+        )
+        .run(JSON.stringify([...missing]));
       this.db
         .prepare(
           `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
@@ -1229,10 +1236,16 @@ export class SharedPublisherCatalog {
     });
   }
 
+  // Atlas can name an uploaded CAR at any time. So the others, such as the
+  // parts of a large build, must not push it out.
   private async pruneExcessAttempts() {
     const old = this.db
       .prepare(
-        "SELECT cid FROM attempts ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+        `SELECT cid FROM (
+           SELECT cid, ROW_NUMBER() OVER (
+             PARTITION BY cid IN (SELECT cid FROM cids)
+             ORDER BY created_at DESC, rowid DESC) AS age FROM attempts
+         ) WHERE age > ?`,
       )
       .all(MAX_RETAINED_ATTEMPTS) as { cid: string }[];
     for (const { cid } of old) await this.clearAttempts({ cid });
@@ -1492,6 +1505,11 @@ export class SharedPublisherCatalog {
       }
 
       case "snapshot-attempt": {
+        const taken = (id: string) =>
+          `(SELECT c.id FROM car_inputs c WHERE c.id = ${id})`;
+        const inCar = ["staged", "pending", "published"].map((state) =>
+          taken(`${state}_work_id`),
+        );
         const insAttemptSlot = this.db.prepare(
           "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
         );
@@ -1499,9 +1517,8 @@ export class SharedPublisherCatalog {
           slot_id: string;
           work_id: string | null;
         }>(
-          `SELECT slot_id,
-                  COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
-           FROM slots
+          `SELECT slot_id, ${op.newest ? `COALESCE(${inCar.join()})` : CURRENT} AS work_id
+           FROM slots s
            WHERE slot_id > ?
            ORDER BY slot_id ASC
            LIMIT ?`,
@@ -1541,7 +1558,8 @@ export class SharedPublisherCatalog {
             .run(op.meta.cid);
           this.db
             .prepare(
-              "INSERT INTO attempt_legacy (cid, name) SELECT ?, name FROM legacy_records",
+              `INSERT INTO attempt_legacy (cid, name) SELECT ?, name FROM legacy_records
+               ${op.newest ? `WHERE ${taken("'legacy/' || name")} IS NOT NULL` : ""}`,
             )
             .run(op.meta.cid);
           this.db

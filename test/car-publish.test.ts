@@ -1915,6 +1915,139 @@ test("a checked CAR replaces its ZIPs before the upload, and a failed upload sen
   assert.deepEqual(await carNames(dir), [next.pending!.cid]);
 });
 
+/** New ZIPs of up to `bytes` per build. */
+const inParts = (cfg: object, bytes: number) =>
+  Object.assign(cfg, { buildInputGB: bytes / 1e9 });
+
+test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded", async (t) => {
+  const { cfg, seed, run, mined, dir, inputs, uploads, atlas, faults, car } =
+    await makePublisher(t);
+  inParts(cfg, 15);
+  const names = ["100=one", "200=two", "300=thr", "400=fou", "500=fiv"];
+  const zips = await Promise.all(names.map((n) => seed(n.slice(0, 3), n)));
+  // What is on the disk when a part starts.
+  const seen: [number, number][] = [];
+  faults.before = async (command) => {
+    if (command === "hash")
+      seen.push([
+        zips.filter((zip) => existsSync(zip)).length,
+        existsSync(join(dir, "cars")) ? (await carNames(dir)).length : 0,
+      ]);
+  };
+  const done = await run();
+  assert.equal(done.stage, "published", done.error);
+  assert.deepEqual(
+    inputs.map((part) => part.length),
+    [2, 2, 1],
+  );
+  assert.deepEqual(inputs.flat().sort(), names);
+  assert.deepEqual(seen, [
+    [5, 0],
+    [3, 1],
+    [1, 1],
+  ]);
+  assert.equal(await car(), names.join(","));
+  // The CAR and its tables.
+  assert.equal(uploads.length, 2);
+  assert.equal(atlas.proposals.length, 1);
+  assert.match(atlas.proposals[0].title, /5 records/);
+  assert.equal(done.pending!.slotCount, 5);
+  assert.ok(zips.every((zip) => !existsSync(zip)));
+  assert.deepEqual(await carNames(dir), [done.pending!.cid]);
+  assert.deepEqual(await mined(), { records: 5, published: 5, pinCursor: 5 });
+  assert.equal((await run()).stage, "unchanged");
+});
+
+test("a build that stops between two parts goes on with the rest", async (t) => {
+  const { cfg, seed, run, mined, dir, inputs, atlas, faults } =
+    await makePublisher(t);
+  await seed("100", "100=old");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  inParts(cfg, 15);
+  const names = ["100=one", "200=two", "300=thr", "400=fou"];
+  const zips = new Map<string, string>();
+  for (const n of names) zips.set(n, await seed(n.slice(0, 3), n));
+  const left = () => names.filter((n) => existsSync(zips.get(n)!));
+  inputs.length = 0;
+  faults.before = async (command) => {
+    if (command === "hash" && inputs.length) throw Error("crash");
+  };
+  assert.match((await run()).error!, /crash/);
+  const first = inputs[0];
+  assert.equal(first.length, 2);
+  assert.deepEqual(
+    left(),
+    names.filter((n) => !first.includes(n)),
+  );
+  assert.equal(atlas.proposals.length, 1);
+  assert.equal((await mined())!.records, 4);
+  faults.before = undefined;
+  const done = await run();
+  assert.equal(done.stage, "published", done.error);
+  assert.deepEqual(inputs.flat().sort(), names);
+  assert.deepEqual(left(), []);
+  assert.equal(await readCar(dir, done.pending!.cid), names.join(","));
+  atlas.setPrStatus(done.pending!.pr, "merged");
+  assert.equal((await run()).last!.slotCount, 4);
+});
+
+test("a part goes out only with what it has if a new version makes no more records", async (t) => {
+  const { cfg, seed, run, repin, report, dir, atlas, inputs, faults } =
+    await makePublisher(t);
+  const old = await Promise.all(
+    ["100", "200", "300"].map((key) => seed(key, key + "=old")),
+  );
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  await run();
+  assert.ok(old.every((zip) => !existsSync(zip)));
+  inParts(cfg, 15);
+  const names = ["100=new", "200=new", "300=new", "400=new"];
+  const zips = await Promise.all(names.map((n) => seed(n.slice(0, 3), n)));
+  inputs.length = 0;
+  faults.before = async (command) => {
+    if (command === "hash" && inputs.length) throw Error("crash");
+  };
+  assert.match((await run()).error!, /crash/);
+  faults.before = undefined;
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  const sent = await run();
+  const inCar = (await readCar(dir, sent.pending!.cid)).split(",");
+  assert.equal(inCar.filter((s) => s.endsWith("=new")).length, 2);
+  assert.equal(sent.pending!.slotCount, inCar.length);
+  // What did not get into the CAR is still there.
+  assert.equal(zips.filter((zip) => existsSync(zip)).length, 2);
+});
+
+test("many parts do not push out the record list of a proposal that Atlas took", async (t) => {
+  const { cfg, seed, run, atlas, inputs, dir } = await makePublisher(t);
+  await seed("100", "100=one");
+  // The reply is lost, so only the list of the uploaded CAR names its records.
+  const propose = atlas.atlas.propose!;
+  atlas.atlas.propose = async (p) => {
+    await propose(p);
+    throw Error("lost reply");
+  };
+  assert.match((await run()).error!, /lost reply/);
+  atlas.atlas.propose = propose;
+  const { repo } = atlas.proposals[0];
+  atlas.setPrStatus(`https://github.com/${repo}/pull/1`, "merged");
+  inParts(cfg, 1);
+  const names = Array.from({ length: 8 }, (_, i) => `${200 + i}=x`);
+  for (const n of names) await seed(n.slice(0, 3), n);
+  inputs.length = 0;
+  const done = await run();
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(inputs.length, 8);
+  assert.equal(done.last!.slotCount, 1);
+  assert.equal(done.pending!.slotCount, 9);
+  assert.equal(
+    await readCar(dir, done.pending!.cid),
+    ["100=one", ...names].join(","),
+  );
+});
+
 test("a dry run set while the catalog notes the upload stops the upload", async (t) => {
   const { seed, run, uploads, cfg } = await makePublisher(t);
   await seed("100", "100=one");
