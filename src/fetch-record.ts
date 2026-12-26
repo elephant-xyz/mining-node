@@ -17,7 +17,7 @@ import {
 import { CliTransportError, failureReason } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
-import { isCurrentVersion, type CountyDb } from "./county-db.ts";
+import { isCurrentVersion, syncCountyDb, type CountyDb } from "./county-db.ts";
 import type { CountyJob } from "./county-jobs.ts";
 import {
   camoucatPython,
@@ -315,6 +315,8 @@ export function createRecordFetcher(deps: FetchDeps) {
     // A crash after storing the ZIP must not ask the site for it again.
     const stored = await deps.artifacts.storedSourceArchive(key);
     if (stored) return { outcome: "fetched", archive: stored, found: true };
+    // After a power cut, the cleanup of the old ZIP must not meet the new one.
+    if (request.archiveId) await syncCountyDb(db);
     return withSourceCli(
       deps,
       input,

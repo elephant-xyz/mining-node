@@ -31,7 +31,6 @@ import { and, eq, gte, lt, max, sql } from "drizzle-orm";
 import {
   ArtifactIntegrityError,
   inspectArtifactFile,
-  materializeAdoptedZip,
   MissingArtifact,
   retireAdoptedZip,
   type ArtifactStore,
@@ -67,7 +66,6 @@ import {
   type CountyDbs,
 } from "./county-db.ts";
 import { publications } from "./county-schema.ts";
-import { availableBytesAt } from "./disk-pressure.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
 import {
@@ -90,7 +88,6 @@ import {
 } from "./mortgage-publish.ts";
 import {
   publicationHandoffKey,
-  validateHandoffInput,
   type ValidatedOutputProducer,
 } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
@@ -112,6 +109,12 @@ import {
   type CatalogWork,
   type ExpectedCatalogProgress,
 } from "./shared-publisher-catalog.ts";
+import {
+  keepDamaged,
+  MATERIALIZE_CONCURRENCY,
+  retireZip,
+  verifySlotBinding,
+} from "./publication-zips.ts";
 import type { LimitUpload } from "./upload-lanes.ts";
 
 const INGEST_PAGE_SIZE = 1000;
@@ -120,8 +123,6 @@ const INGEST_PAGES_PER_STEP = 25;
 // break those that are under way during an update.
 const MAX_INGEST_STEPS_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
-// The busy main thread answers each file operation late, so many wait at once.
-const MATERIALIZE_CONCURRENCY = 128;
 // A CAR that waited this long for its upload takes the new records first.
 const UPDATE_WAITING_MS = 3600_000;
 
@@ -409,29 +410,6 @@ export const ownerMarker = (c: CountyConfig) =>
       verificationSubset: verificationSubsetDigest(c),
     }),
   );
-
-function verifySlotBinding(
-  key: string,
-  entry: CatalogWork,
-  county: CanonicalCounty,
-) {
-  if (
-    entry.county.state !== county.state ||
-    entry.county.county !== county.county
-  )
-    throw new Blocked(
-      `Canonical binding mismatch for slot ${entry.slotId}: expected ${county.state}/${county.county} (${county.fips})`,
-    );
-  try {
-    const { workId, slotId } = validateHandoffInput(key, entry);
-    if (entry.workId !== workId)
-      throw Error(`Work ID mismatch for slot ${entry.slotId}`);
-    if (entry.slotId !== slotId)
-      throw Error(`Slot ID mismatch for work ${entry.workId}`);
-  } catch (e) {
-    throw new Blocked(e instanceof Error ? e.message : String(e));
-  }
-}
 
 function isPlannedProducer(
   plan: CountyPlan,
@@ -943,33 +921,10 @@ export function sharedPublisher(deps: {
     await verifyBeforeSideEffect(assignment, true, undefined, cfg);
   }
 
-  async function retireZip(
-    assignment: FencedAssignment,
+  const zipsOf = (
+    { county, publicationGroup }: FencedAssignment,
     key: string,
-    entry: CatalogWork,
-  ) {
-    const { county, publicationGroup } = assignment;
-    verifySlotBinding(key, entry, county);
-    await deps.artifacts.retireTransform(
-      entry.archive,
-      {
-        fips: county.fips,
-        configCommit: entry.configCommit,
-        datasetId: entry.producer.datasetId,
-        transformId: entry.producer.transformId,
-        publicationGroup,
-        inputArchiveId: entry.lineage.inputArchiveId,
-        redoRun: entry.lineage.redoRun,
-      },
-      () => checkCleanup(assignment),
-    );
-  }
-
-  // A ZIP that changed since is not the one in the CAR, so it stays.
-  const keepDamaged = (e: unknown) => {
-    if (!(e instanceof ArtifactIntegrityError)) throw e;
-    console.error("Kept a damaged ZIP:", e.message);
-  };
+  ) => ({ key, county, publicationGroup, storageRoot: deps.storage.root });
 
   /** Deletes what the newest CAR replaced, if that one is `intact`. */
   async function reclaim(
@@ -988,14 +943,8 @@ export function sharedPublisher(deps: {
       await checkCleanup(assignment);
       // Its links would keep the space of the ZIPs in use.
       await removeTree(join(work, "group"));
-      await catalog.retireTakenZips(
-        (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
-        async (name, rec) => {
-          await retireAdoptedZip(work, name, rec, () =>
-            checkCleanup(assignment),
-          ).catch(keepDamaged);
-        },
-        MATERIALIZE_CONCURRENCY,
+      await catalog.retireTakenZips(zipsOf(assignment, key), () =>
+        checkCleanup(assignment),
       );
     }
     const keep = [
@@ -1025,14 +974,18 @@ export function sharedPublisher(deps: {
     key: string,
     cid: string,
   ) {
+    const retire = (entry: CatalogWork) =>
+      retireZip(deps.artifacts, zipsOf(assignment, key), entry, () =>
+        checkCleanup(assignment),
+      );
     await catalog.forEachSlot(
-      (_, entry) => retireZip(assignment, key, entry),
+      (_, entry) => retire(entry),
       "published",
       MATERIALIZE_CONCURRENCY,
     );
     await catalog.retireReplaced(
       cid,
-      (entry) => retireZip(assignment, key, entry).catch(keepDamaged),
+      (entry) => retire(entry).catch(keepDamaged),
       MATERIALIZE_CONCURRENCY,
     );
     await catalog.forEachLegacyRecord(
@@ -2596,76 +2549,18 @@ export function sharedPublisher(deps: {
               await removeTree(groupDir);
               await mkdir(groupDir, { recursive: true });
             }
-            // A link proves only the size of the ZIP. These are deleted once
-            // they are in a CAR.
-            const verify = async (
-              path: string,
-              ref: { sha256: string; bytes: number },
-            ) => {
-              if (!identity) return;
-              const { sha256, bytes } = await inspectArtifactFile(path);
-              if (sha256 !== ref.sha256 || bytes !== ref.bytes)
-                throw new ArtifactIntegrityError("Damaged ZIP " + path);
-            };
-            await catalog.forEachSlot(
-              async (slotId, entry) => {
-                verifySlotBinding(ctx.key, entry, county);
-                if (left.has(entry.workId)) return;
-                const zip = join(groupDir, `${slotId}.zip`);
-                try {
-                  if (!sameFs) {
-                    const free = await availableBytesAt(work);
-                    const needed = recovery.minFreeBytes + entry.archive.bytes;
-                    if (free < needed)
-                      throw new NoSpace(
-                        free,
-                        needed,
-                        "Cannot copy the ZIPs from the storage disk",
-                      );
-                  }
-                  await deps.artifacts.materialize(entry.archive, zip, {
-                    link: true,
-                    dirExists: true,
-                  });
-                  await verify(zip, entry.archive);
-                  if (isRecheck) rechecked++;
-                } catch (error) {
-                  if (isRecheck && error instanceof MissingArtifact)
-                    return void unproven.add(entry.workId);
-                  if (mode === "changes" && error instanceof MissingArtifact)
-                    throw new Blocked(
-                      `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
-                    );
-                  throw error;
-                }
-              },
+            const { added, missing } = await catalog.gatherZips({
+              ...zipsOf(assignment, ctx.key),
+              groupDir,
               mode,
-              // One by one, each copy sees the space that the others took.
-              sameFs ? MATERIALIZE_CONCURRENCY : 1,
-            );
-            await catalog.forEachLegacyRecord(
-              async (name, rec) => {
-                const zip = join(groupDir, `l-${name}`);
-                try {
-                  await materializeAdoptedZip(work, name, zip, rec, {
-                    dirExists: true,
-                  });
-                  await verify(zip, rec);
-                  if (isRecheck) rechecked++;
-                } catch (error) {
-                  if (isRecheck && error instanceof MissingArtifact)
-                    return void unproven.add("legacy/" + name);
-                  if (
-                    error instanceof MissingArtifact ||
-                    error instanceof ArtifactIntegrityError
-                  )
-                    throw new Blocked(error.message);
-                  throw error;
-                }
-              },
-              mode,
-              MATERIALIZE_CONCURRENCY,
-            );
+              leave: left,
+              // These are deleted once they are in a CAR.
+              verify: Boolean(identity),
+              sameFs,
+              minFreeBytes: recovery.minFreeBytes,
+            });
+            if (isRecheck) rechecked += added;
+            for (const id of missing) unproven.add(id);
           };
 
           // Older nodes published full builds and kept no CAR. Repeat that
