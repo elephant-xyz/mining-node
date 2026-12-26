@@ -204,8 +204,8 @@ export function services(
   const deletions = createTransformLimiter(
     resolvePublishConcurrency(initial.publishConcurrency),
   );
-  const outsidePublish = <T>(fn: () => Promise<T>) =>
-    publishLimiter.outside(() => deletions.run(fn));
+  const outsidePublish = <T>(fn: () => Promise<T>, heavyNext: boolean) =>
+    publishLimiter.outside(() => deletions.run(fn), heavyNext);
   const loadConfig = async () => {
     const cfg = await load();
     transformLimiter.setLimit(

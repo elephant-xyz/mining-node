@@ -2072,6 +2072,41 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
   assert.equal((await run()).stage, "unchanged");
 });
 
+test("a last part without its tables stops no later build if older CARs are kept", async (t) => {
+  const { cfg, seed, run, dir, atlas, inputs, faults } = await makePublisher(t);
+  await seed("100", "100=one");
+  const open = (await run()).pending!;
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 3 },
+      diskPressure: { enabled: true, criticalWatermarkGB: 10 },
+    },
+  });
+  inParts(cfg, 15);
+  const names = ["200=two", "300=thr", "400=fou"];
+  for (const n of names) await seed(n.slice(0, 3), n);
+  faults.crashAt = "export-tables";
+  const failed = await allParts(run);
+  assert.match(failed.error!, /crash/);
+  assert.deepEqual(
+    inputs.slice(1).map((part) => part.length),
+    [2, 1],
+  );
+  delete faults.crashAt;
+  // The status still names the part before, which was never uploaded.
+  assert.ok((await carNames(dir)).includes(failed.lastBuild!.cid));
+  atlas.setPrStatus(open.pr, "merged");
+  await seed("500", "500=fiv");
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(
+    await readCar(dir, done.pending!.cid),
+    ["100=one", ...names, "500=fiv"].join(),
+  );
+});
+
 test("a build that stops between two parts goes on with the rest", async (t) => {
   const { cfg, seed, run, mined, dir, inputs, atlas, faults } =
     await makePublisher(t);
