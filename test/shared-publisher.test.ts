@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { readConfig, type Config } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { county, publications } from "../src/county-schema.ts";
@@ -879,6 +880,35 @@ test("takes each output once when the node stops between reading a page and savi
   assert.ok(car.includes(sha256("parcel-200")));
 });
 
+/** Calls back before a catalog's thread is asked to read the list. */
+function beforeReads(t: TestContext, callback: () => void) {
+  const { postMessage } = Worker.prototype;
+  t.mock.method(
+    Worker.prototype,
+    "postMessage",
+    function (this: Worker, message: { method?: string } | null) {
+      if (message?.method === "ingestOutputs") callback();
+      return postMessage.call(this, message);
+    },
+  );
+}
+
+test("leaves the list to a new configuration that takes it just before the catalog's thread reads it", async (t) => {
+  const { root, run } = await pinalPublisher(t, "taken", ["100", "200"]);
+  let reads = 0;
+  beforeReads(t, () => {
+    reads++;
+    const db = openCountyDb(root, "04021");
+    db.update(county).set({ configCommit: COMMIT_B }).run();
+    db.update(publications).set({ listedUnder: COMMIT_B }).run();
+    db.$client.close();
+  });
+  const status = await run();
+  assert.equal(reads, 1);
+  assert.equal(status.stage, "idle", status.error);
+  assert.equal(status.pinCursor, 0);
+});
+
 test("stops instead of skipping outputs when the database lost some", async (t) => {
   const { root, proposals, run, add } = await pinalPublisher(t, "lost", [
     "100",
@@ -891,10 +921,14 @@ test("stops instead of skipping outputs when the database lost some", async (t) 
     db.$client.close();
   };
   drop("position = 1");
+  let reads = 0;
+  beforeReads(t, () => reads++);
   const gap = await run();
   assert.equal(gap.stage, "blocked");
   assert.match(gap.error ?? "", /found 2/);
   assert.equal(gap.pinCursor, 0);
+  // What fills the gap later would not be in the sync before the read.
+  assert.equal(reads, 0);
 
   // An older copy of the database: outputs taken before are not in it.
   await add("400");

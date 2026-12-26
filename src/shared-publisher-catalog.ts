@@ -8,19 +8,24 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
+import { drizzle } from "drizzle-orm/node-sqlite";
 import {
   ArtifactIntegrityError,
   MissingArtifact,
   retireAdoptedZip,
 } from "./artifact-store.ts";
 import { answerOf, DURABLE, rowsAside } from "./county-db.ts";
+import type { CountyPlan } from "./county-plan.ts";
+import type { CanonicalCounty } from "./input-state.ts";
 import { Blocked, NoSpace } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
+import { isPlannedProducer, readOutputs } from "./publication-list.ts";
 import {
   gatherZips,
   keepDamaged,
   MATERIALIZE_CONCURRENCY,
   retireZip,
+  verifySlotBinding,
   zipStore,
   type GatherInput,
   type PublicationZips,
@@ -219,6 +224,7 @@ export const NEWEST_CAR_VERSION = 2;
 const BULK = "PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 10000;";
 const READ_CHUNK_SIZE = 5000;
 const RETIRE_CHUNK_SIZE = 500;
+export const INGEST_PAGE_SIZE = 1000;
 const MUTATE_CHUNK_SIZE = 2000;
 const COUNT_CHUNK_SIZE = 20_000;
 const MAX_RETAINED_ATTEMPTS = 5;
@@ -381,6 +387,7 @@ const WRITES = [
   "commitNewestCar",
   "finishBuild",
   "gatherZips",
+  "ingestOutputs",
   "ingestPage",
   "insertCid",
   "recordBuild",
@@ -1920,6 +1927,59 @@ export class SharedPublisherCatalog {
     if (current.activePin === targetPin) return current;
     await this.startOp({ kind: "switch-pin", targetPin });
     return this.readMeta();
+  }
+
+  /** Takes these outputs of the county's list, page by page. */
+  async ingestOutputs({
+    countyDb,
+    key,
+    county,
+    publicationGroup,
+    plan,
+    from,
+    to,
+  }: {
+    countyDb: string;
+    /** Of the publisher. */
+    key: string;
+    county: CanonicalCounty;
+    publicationGroup: string;
+    plan: CountyPlan;
+    from: number;
+    to: number;
+  }) {
+    const client = new DatabaseSync(countyDb, {
+      readOnly: true,
+      timeout: 5000,
+    });
+    try {
+      const db = drizzle({ client });
+      for (let at = from; ;) {
+        const page = readOutputs(
+          () => db,
+          county,
+          publicationGroup,
+          plan.configCommit,
+          at,
+          Math.min(at + INGEST_PAGE_SIZE, to),
+        );
+        const items: { idx: number; slot: CatalogWork }[] = [];
+        for (const [i, slot] of page.entries()) {
+          verifySlotBinding(key, slot, county);
+          if (isPlannedProducer(plan, publicationGroup, slot.producer))
+            items.push({ idx: at + i, slot });
+        }
+        const taken = await this.ingestPage({
+          pageOffset: at,
+          pageLength: page.length,
+          items,
+        });
+        if (taken.nextCursor >= to) return taken;
+        at = taken.nextCursor;
+      }
+    } finally {
+      client.close();
+    }
   }
 
   async ingestPage(input: {
