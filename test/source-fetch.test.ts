@@ -1056,6 +1056,39 @@ test("a failed day whose every record closes the gate does not keep an older one
   assert.ok(served);
 });
 
+test("a failed day that closes the gate halfway through each turn takes no second probe in a row", async (t) => {
+  let asked = 99;
+  let probes: string[] = [];
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2", "r3"], "2026-12-02": ["s1", "s2", "s3"] },
+    { backfill, batchSize: 3 },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      probes.push(idOf(row)[0]);
+      return broken;
+    },
+  );
+  for (let i = 0; i < 6; i++) {
+    await n.advance();
+    n.h.advanceClock(10);
+  }
+  probes = [];
+  for (let i = 0; i < 8; i++) {
+    asked = 1;
+    n.h.advanceClock(86_400_000);
+    // The turn with the probe, and one that is turned away as a whole.
+    await n.advance();
+    n.h.advanceClock(100_000);
+    await n.advance();
+  }
+  assert.doesNotMatch(probes.join(""), /rrr|sss/);
+});
+
 const hopeless = {
   "holds the site": () => limited(1),
   "breaks the listing": () => ({ ok: true, report: { count: 1 } }),

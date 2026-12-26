@@ -823,7 +823,7 @@ export function sourceWorker(
               undefined,
             );
             if (last) last.heldAt = last.triedAt;
-          } else if (retry) retry.heldAt = end;
+          } else if (retry) retry.triedAt = retry.heldAt = end;
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
