@@ -570,10 +570,10 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
               const now = Date.now();
               const leaseId = ownPrefix + randomUUID();
               // After a hold one request finds out whether the site answers.
-              const pacing =
-                (entry.refusals ?? 0) < REFUSALS
-                  ? c.pacing
-                  : { ...c.pacing, concurrency: 1 };
+              const probing = (entry.refusals ?? 0) >= REFUSALS;
+              const pacing = probing
+                ? { ...c.pacing, concurrency: 1 }
+                : c.pacing;
               const decide = (state?: State) =>
                 permit(state, pacing, now, leaseId, c.leaseMs);
               // Save the count before granting, so a crash cannot forget it.
@@ -621,7 +621,12 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                 held.add(decision.id);
                 return decision.id;
               }
-              if (decision.blocked) throw Error("Site paused");
+              // Waiting for that request would hold up the provider's other sites.
+              if (
+                decision.blocked ||
+                (probing && Object.keys(state.leases).length)
+              )
+                throw Error("Site paused");
               delay = decision.wait ?? Infinity;
             }
           } finally {

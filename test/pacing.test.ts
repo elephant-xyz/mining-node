@@ -671,19 +671,12 @@ test("a site is held after five refusals in a row, then gets one request after e
   // An answer to a request from before the hold is no news after it either.
   await b.release(underWay[1], 200);
   const probe = await a.acquire();
-  let second = false;
-  const waiting = b.acquire().then((id) => {
-    second = true;
-    return id;
-  });
-  waiting.catch(() => {});
   // The hold taught the site a longer gap; that alone must not explain it.
   skipped += 60_000;
-  await new Promise((done) => setTimeout(done, 700));
-  assert.equal(second, false);
+  await assert.rejects(() => b.acquire(), /Site paused/);
+  await sibling.release(await sibling.acquire(), 200);
   await a.release(probe, "refused");
   assert.equal(held(), 30);
-  await assert.rejects(waiting, /Site paused/);
 
   skipped += next - Date.now();
   await ask(200);
