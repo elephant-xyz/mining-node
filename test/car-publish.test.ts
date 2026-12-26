@@ -2463,28 +2463,34 @@ test("a merge that only the catalog has noted does not stop the restarted upload
   );
 });
 
-test("an outdated copy of the Atlas page does not block the group, another publisher's CID does", async (t) => {
-  const { seed, run, atlas } = await makePublisher(t);
-  await seed("100", "100=one");
-  const first = (await run()).pending!;
-  atlas.setPrStatus(first.pr, "merged");
-  await run();
-  await seed("200", "200=two");
-  const second = (await run()).pending!;
-  const [path, old] = structuredClone([...atlas.pages][0]);
-  atlas.setPrStatus(second.pr, "merged");
-  await seed("300", "300=three");
-  const { page } = atlas.atlas;
-  atlas.atlas.page = async (repo, at, fresh) =>
+test("an outdated copy of the Atlas page does not block the group", async (t) => {
+  const p = await makePublisher(t);
+  const open = await openProposal(p);
+  const old = structuredClone([...p.atlas.pages][0][1]);
+  p.atlas.setPrStatus(open.pr, "merged");
+  await p.seed("300", "300=three");
+  const { page } = p.atlas.atlas;
+  p.atlas.atlas.page = async (repo, path, fresh) =>
+    fresh ? page(repo, path) : structuredClone(old);
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.last!.cid, open.cid);
+});
+
+test("another publisher's CID is not replaced, also if only GitHub itself lists it yet", async (t) => {
+  const p = await makePublisher(t);
+  const open = await openProposal(p);
+  const [path, old] = structuredClone([...p.atlas.pages][0]);
+  p.atlas.setPrStatus(open.pr, "merged");
+  p.atlas.pages.get(path)!.groups.county.cid = "other";
+  await p.seed("300", "300=three");
+  const { page } = p.atlas.atlas;
+  p.atlas.atlas.page = async (repo, at, fresh) =>
     fresh ? page(repo, at) : structuredClone(old);
-  const third = await run();
-  assert.equal(third.stage, "published", third.error);
-  assert.equal(third.last!.cid, second.cid);
-  atlas.pages.get(path)!.groups.county.cid = "other";
-  await seed("400", "400=four");
-  const blocked = await run();
-  assert.equal(blocked.stage, "blocked");
-  assert.equal(atlas.proposals.length, 3);
+  const s = await p.run();
+  assert.equal(s.stage, "blocked");
+  assert.match(s.error!, /baseline changed/);
+  assert.equal(p.atlas.proposals.length, 2);
 });
 
 test("a CAR whose upload failed goes out unchanged, however long it waits", async (t) => {

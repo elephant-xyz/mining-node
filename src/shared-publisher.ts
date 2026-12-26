@@ -1060,10 +1060,10 @@ export function sharedPublisher(deps: {
     atlas: AtlasClient,
     { publish, groupKey: gKey }: FencedAssignment,
     path: string,
-    cid?: string,
+    cid: string | undefined,
   ) {
     const page = await atlas.page(publish.atlasRepo, path);
-    return !cid || page?.groups?.[gKey]?.cid === cid
+    return page?.groups?.[gKey]?.cid === cid
       ? page
       : atlas.page(publish.atlasRepo, path, true);
   }
@@ -3289,12 +3289,8 @@ export function sharedPublisher(deps: {
       }
 
       if (identity) {
-        const current = await atlasPage(
-          atlas,
-          assignment,
-          atlasPath,
-          ready.expectedAtlasCid,
-        );
+        // The proposal replaces what is there now, so no cached copy will do.
+        const current = await atlas.page(publish.atlasRepo, atlasPath, true);
         if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
           throw new Blocked(
             "Atlas baseline changed during upload; rebuild before proposing",
