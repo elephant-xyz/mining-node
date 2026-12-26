@@ -315,8 +315,7 @@ export function createRecordFetcher(deps: FetchDeps) {
     // A crash after storing the ZIP must not ask the site for it again.
     const stored = await deps.artifacts.storedSourceArchive(key);
     if (stored) return { outcome: "fetched", archive: stored, found: true };
-    // A power cut must not bring back the order to delete the old ZIP: it
-    // would delete the new one, or fail on it for ever.
+    // After a power cut, the cleanup of the old ZIP must not meet the new one.
     if (request.archiveId) await syncCountyDb(db);
     return withSourceCli(
       deps,
