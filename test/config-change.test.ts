@@ -1121,6 +1121,34 @@ test("the same scripts again, as after other settings, try nothing again", async
   );
 });
 
+test("rows move if something new reads what is there, or has the name of something older", async (t) => {
+  const overOldSource = (commit: string): CountyPlan => ({
+    ...withPermits(commit),
+    datasets: {
+      ...sacramento.datasets,
+      permits_current: { sources: ["permits"] },
+    },
+  });
+  const next = withPermits(B);
+  const former = withPermits(C);
+  const cases: [CountyPlan, before?: (db: CountyDb) => unknown][] = [
+    [withSales(B)], // A transform of a dataset that is there.
+    [overOldSource(B)],
+    [next, (db) => addRecord(db, former, "permits_current", "8", {})],
+    [next, (db) => setProgress(db, former, "permits_current", { pass: "1" })],
+    // Another source had delivered for the same transform.
+    [next, (db) => addRecord(db, overOldSource(C), "permits", "8", {})],
+  ];
+  for (const [i, [plan, before]] of cases.entries()) {
+    const db = await openTestCounty(t);
+    halfway(db);
+    await adoptConfig(db, sacramento);
+    before?.(db);
+    const now = await switchPlan(db, plan, sacramento);
+    assert.equal(now.scriptsCommit, undefined, `case ${i}`);
+  }
+});
+
 test("a new plan with the rows' own scripts again tries what others had failed", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
@@ -1128,7 +1156,7 @@ test("a new plan with the rows' own scripts again tries what others had failed",
   const now = await switchPlan(db, under(B), sacramento);
   const tax = eq(steps.transformId, "tax");
   db.update(steps).set({ status: "blocked" }).where(tax).run();
-  await switchPlan(db, withPermits(A), now);
+  await switchPlan(db, withSales(A), now);
   assert.equal(db.$count(steps, eq(steps.status, "blocked")).sync(), 0);
 });
 
@@ -1420,6 +1448,21 @@ test("rows move after a change that was given up before it was pinned", async (t
   assert.deepEqual(versionsIn(await pass()), [C, undefined]);
 });
 
+test("the fleet starts a new source at once, and no row moves for it", async (t) => {
+  const { db, pass, plan } = await settledNode(t);
+  const { records: before } = workUnder(db, A);
+  plan(withPermits(B));
+
+  const { started } = await pass();
+
+  assert.deepEqual(
+    started.map((s) => [s.sourceId, ...versionsIn(s)]),
+    ["assessor", "permits", "permits_current"].map((id) => [id, A, B]),
+  );
+  assert.deepEqual(workUnder(db, A).records, before);
+  assert.deepEqual(statuses(db, A).tax[6], "ready", "was rejected");
+});
+
 test("rows move once the plan changes, and keep the version that made them", async (t) => {
   const { db, pass, plan, configure, tick } = await settledNode(t);
   plan(under(B));
@@ -1431,16 +1474,16 @@ test("rows move once the plan changes, and keep the version that made them", asy
 
   configure(3);
   tick(A_DAY); // Until then its sources are busy.
-  plan(withPermits(C));
+  plan(withPermitsAndRolls);
   const { pinned } = await pass();
 
   assert.equal(pinned, C);
-  assert.equal(isCurrentVersion(db, withPermits(C)), true);
+  assert.equal(isCurrentVersion(db, withPermitsAndRolls), true);
   assert.equal(workUnder(db, A).records.length, 0);
   const made = db.select().from(steps).where(eq(steps.configCommit, C)).all();
   assert.deepEqual(
     [A, B, null].map((by) => made.filter((s) => s.madeCommit === by).length),
-    [5, 3, 1],
+    [5, 3, 5],
   );
 });
 

@@ -342,7 +342,10 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       payload,
       runId: payload,
       redoRun,
-      ...(transformId ? { transformId } : {}),
+      ...(transformId && {
+        transformId,
+        datasetId: report.transforms[transformId].dataset,
+      }),
       publicationGroup: group,
       configCommit: report.config_commit,
       listedUnder,
@@ -602,6 +605,25 @@ test("new scripts go on with the same list of outputs, and make the next CAR", a
   assert.equal(await p.car(), "100=second,200=new");
   assert.match(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_B));
   assert.doesNotMatch(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_A));
+});
+
+test("outputs of a new source join the group while the list keeps its name", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=first");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+  await p.run();
+  const { report } = p;
+  Object.assign(report.sources, { more: { ...report.sources.assessor } });
+  Object.assign(report.datasets, { more: { sources: ["more"] } });
+  report.transforms.more = { dataset: "more" };
+  report.publications.County.push("more");
+  await p.newScripts(COMMIT_B, ["parcel_identifier"]);
+  await p.seed("200", "200=new", undefined, "more");
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.activePin, COMMIT_A);
+  assert.equal(await p.car(), "100=first,200=new");
 });
 
 test("a run that began before the new scripts leaves their outputs to the next", async (t) => {

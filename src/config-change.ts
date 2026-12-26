@@ -235,13 +235,39 @@ export async function switchPlan(
   return next;
 }
 
-/** Whether all rows are under the previous plan's version and fit the new one. */
+/**
+ * Whether all rows are under the previous plan's version and fit the new one.
+ * New sources, and what reads only them, start without any row.
+ */
 function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
   const { configCommit, scriptsCommit } = previous;
   // The first move after the migration is to the plan that is pinned already.
   if (plan.configCommit === configCommit && !scriptsCommit) return false;
   if (db.select().from(county).get()?.configCommit !== configCommit)
     return false;
+  const added = Object.keys(plan.sources).filter(
+    (id) => !Object.hasOwn(previous.sources, id),
+  );
+  const addedDatasets = Object.keys(plan.datasets).filter((id) =>
+    plan.datasets[id].sources.every((source) => added.includes(source)),
+  );
+  const addedTransforms = Object.keys(plan.transforms).filter((id) =>
+    addedDatasets.includes(plan.transforms[id].dataset),
+  );
+  const without = <T>(all: Record<string, T>, ids: string[]) =>
+    Object.fromEntries(Object.entries(all).filter(([id]) => !ids.includes(id)));
+  const kept = {
+    ...plan,
+    sources: without(plan.sources, added),
+    datasets: without(plan.datasets, addedDatasets),
+    transforms: without(plan.transforms, addedTransforms),
+    publications: Object.fromEntries(
+      Object.entries(plan.publications).map(([group, ids]) => [
+        group,
+        ids.filter((id) => !addedTransforms.includes(id)),
+      ]),
+    ),
+  };
   const workOf = (p: CountyPlan) => [
     Object.fromEntries(
       Object.entries(p.sources).map(([id, { mode, host }]) => [
@@ -255,7 +281,19 @@ function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
     p.publicationIdentities,
     p.rankedGroups?.toSorted(),
   ];
-  return isDeepStrictEqual(workOf(plan), workOf(previous));
+  if (!isDeepStrictEqual(workOf(kept), workOf(previous))) return false;
+  if (!added.length) return true;
+  // What an older plan had by one of these names has rows under its version.
+  const consumerIds = addedTransforms.map((id) =>
+    transformConsumerId(plan.transforms[id].dataset, id),
+  );
+  return !(
+    [records, requests, sources].some((t) =>
+      db.$count(t, inArray(t.sourceId, added)).sync(),
+    ) ||
+    db.$count(datasets, inArray(datasets.datasetId, addedDatasets)).sync() ||
+    db.$count(steps, inArray(steps.consumerId, consumerIds)).sync()
+  );
 }
 
 /** New scripts may be the fix for whatever failed. */
