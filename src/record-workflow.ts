@@ -1067,7 +1067,7 @@ export function recordWorkflow(deps: Deps) {
         if (owned && released)
           await ctx.run("delete-input", () =>
             deleteInputs(
-              { db, fips: plan.fips, artifacts: deps.artifacts, verify },
+              { ...deps, db, fips: plan.fips, verify },
               [archiveId],
               c.retryMs,
               () => now,
@@ -1156,7 +1156,7 @@ async function drainWave(
     deleting = (async () => {
       try {
         await deleteInputs(
-          { db, fips: plan.fips, artifacts: deps.artifacts, verify },
+          { ...deps, db, fips: plan.fips, verify },
           batch,
           c.retryMs,
           stamp,

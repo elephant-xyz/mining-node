@@ -7,6 +7,7 @@ import { join } from "node:path";
 import * as r from "@restatedev/restate-sdk";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { openCountyDb } from "../src/county-db.ts";
+import { jobHere } from "../src/county-jobs.ts";
 import {
   datasetAssembler,
   type AssemblyRunInput,
@@ -106,6 +107,7 @@ if (import.meta.main) {
       },
     },
     countyDb: () => db,
+    job: jobHere(() => db),
     verify: async () => {},
     resolve: async () => ({
       cli: async (args) => {

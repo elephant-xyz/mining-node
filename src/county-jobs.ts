@@ -9,13 +9,21 @@ import {
 } from "node:worker_threads";
 import { openCountyDb, threadsMayWrite, type CountyDb } from "./county-db.ts";
 import { saveDownload } from "./fetch-record.ts";
+import { releasedInputs, saveDeletions } from "./input-cleanup.ts";
 import {
   hasNewerOutput,
   pickRecords,
   storeResults,
 } from "./record-workflow.ts";
 
-const jobs = { hasNewerOutput, pickRecords, saveDownload, storeResults };
+const jobs = {
+  hasNewerOutput,
+  pickRecords,
+  releasedInputs,
+  saveDeletions,
+  saveDownload,
+  storeResults,
+};
 type Jobs = typeof jobs;
 type Args<J> = J extends (db: CountyDb, ...args: infer A) => unknown
   ? A

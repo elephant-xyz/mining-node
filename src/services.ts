@@ -1030,6 +1030,7 @@ export function services(
     root,
     artifacts,
     countyDb: databases.get,
+    job,
     verify,
     resolve: resolveSharedCli,
     feedRecords,

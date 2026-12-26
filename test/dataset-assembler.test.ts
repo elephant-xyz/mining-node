@@ -22,6 +22,7 @@ import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { switchPlan } from "../src/config-change.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import { openCountyDb } from "../src/county-db.ts";
+import { jobHere } from "../src/county-jobs.ts";
 import { county, datasets, records, steps } from "../src/county-schema.ts";
 import {
   datasetAssembler,
@@ -142,6 +143,7 @@ async function setup(
     root,
     artifacts,
     countyDb: () => db,
+    job: jobHere(() => db),
     verify: async () => {
       if (node.ownedChecks-- <= 0) throw Error("Assignment changed");
     },
