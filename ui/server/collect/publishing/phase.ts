@@ -111,7 +111,9 @@ export function doing(
     if (!command && fresh && tablesAt !== null && tablesAt >= since)
       return at("clearing", "Built, removing old files", tablesAt);
     const records =
-      gathered === null ? "the records" : `${number(gathered)} records`;
+      gathered === null || !fresh
+        ? "the records"
+        : `${number(gathered)} records`;
     return at(
       "building",
       command?.verb === "hash"

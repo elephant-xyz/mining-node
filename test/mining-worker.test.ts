@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakePackage } from "./fake-publish.ts";
@@ -15,7 +15,7 @@ import {
 } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { publishSnapshot } from "../src/publish-run.ts";
-import { NO_ROOM, noRoom } from "./shared-input-harness.ts";
+import { listedZips, NO_ROOM, noRoom } from "./shared-input-harness.ts";
 
 async function setup(t: TestContext, continuous = false) {
   const root = await mkdtemp(join(tmpdir(), "pipeline-"));
@@ -110,7 +110,7 @@ async function setup(t: TestContext, continuous = false) {
     if (args[0] === "hash") {
       if (portal.offline) throw Error("disk offline");
       if (portal.full) return noRoom;
-      hashes.push(await readdir(args[1]));
+      hashes.push((await listedZips(args)).map(([name]) => name));
     } else if (args[0] === "export-tables") {
       await writeFile(
         flag("--atlas-page"),

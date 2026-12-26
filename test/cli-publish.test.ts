@@ -34,6 +34,7 @@ import {
   noRoom,
   createRuntimeHarness,
   HOURLY_LIVE,
+  listedZips,
   type ServiceDef,
 } from "./shared-input-harness.ts";
 import {
@@ -81,7 +82,11 @@ function fakeCli(fail: Record<string, string> = {}, group = "permit") {
           return { ok: false, report: { error: "missing lender" } };
         return { ok: true, report: {} };
       case "hash": {
-        const names = (await readdir(args[1])).sort();
+        const names = [];
+        for (const [name, path] of await listedZips(args)) {
+          assert.ok(await exists(path));
+          names.push(name);
+        }
         await writeFile(at("--output-car"), names.join("\n"));
         return { ok: true, report: { files: names.length } };
       }
@@ -407,7 +412,10 @@ test("a record that fails transform or validation is left out, the rest publish"
       [zips[2], "validate"],
     ],
   );
-  assert.deepEqual(await readdir(join(s.work, "group")), ["r1-0002.zip"]);
+  assert.equal(
+    await readFile(join(s.work, "out", "duval-permit.car"), "utf8"),
+    "r1-0002.zip",
+  );
 });
 
 test("a dry run builds and checks but uploads nothing and opens no pull request", async () => {
@@ -480,11 +488,10 @@ test("ZIPs are deleted only once the pull request is merged, and their records s
   const next = await publishPrepared({ ...base, ...s, cli, atlas: a.atlas });
   assert.equal(calls.filter((c) => c[0] === "transform").length, 1);
   assert.equal(next.records, 3);
-  assert.deepEqual((await readdir(join(s.work, "group"))).sort(), [
-    "r1-0001.zip",
-    "r1-0002.zip",
-    "r2-0001.zip",
-  ]);
+  assert.equal(
+    await readFile(join(s.work, "out", "duval-permit.car"), "utf8"),
+    "r1-0001.zip\nr1-0002.zip\nr2-0001.zip",
+  );
   assert.match(a.proposals[1].title, /3 records/);
 });
 

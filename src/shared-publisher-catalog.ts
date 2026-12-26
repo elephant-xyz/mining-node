@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -2163,7 +2164,11 @@ export class SharedPublisherCatalog {
   }
 
   async gatherZips(input: GatherInput) {
-    return gatherZips(this, this.work, input);
+    return gatherZips(this, this.work, input).catch((e) => {
+      // On a full disk the next try needs its space.
+      rmSync(input.list, { force: true });
+      throw e;
+    });
   }
 
   async forEachSlot(

@@ -1,16 +1,15 @@
-import { join } from "node:path";
+import { appendFileSync } from "node:fs";
 import {
+  adoptedZipPath,
   ArtifactIntegrityError,
   createArtifactStore,
   inspectArtifactFile,
-  materializeAdoptedZip,
   MissingArtifact,
   type ArtifactIntegrity,
   type ArtifactStore,
 } from "./artifact-store.ts";
-import { availableBytesAt } from "./disk-pressure.ts";
 import type { CanonicalCounty } from "./input-state.ts";
-import { Blocked, NoSpace } from "./mortgage-publish.ts";
+import { Blocked } from "./mortgage-publish.ts";
 import { validateHandoffInput } from "./publication-handoff.ts";
 import type {
   CatalogWork,
@@ -87,61 +86,53 @@ export const keepDamaged = (e: unknown) => {
 };
 
 export type GatherInput = PublicationZips & {
-  /** The folder the ZIPs go to. */
-  groupDir: string;
+  /** The file that gets a line for each ZIP, for `elephant-cli hash`. */
+  list: string;
   /** With "unchanged" it adds those that are still there. */
   mode: InputMode;
   /** The outputs to leave out. */
   leave: ReadonlySet<string>;
-  /** Whether to compare the hashes: a link proves only the size of the ZIP. */
+  /** Whether to compare the hashes, not only the size of the ZIP. */
   verify: boolean;
-  /** On one filesystem the working copies are links. */
-  sameFs: boolean;
-  minFreeBytes: number;
 };
 
 /**
- * Puts the ZIPs of a build into its folder. Returns how many it added, and with
- * "unchanged" the ids of those that are missing.
+ * Lists the ZIPs of a build where they are stored. A link for each of them
+ * would slow down every other file operation of the node. Returns how many it
+ * added, and with "unchanged" the ids of those that are missing.
  */
 export async function gatherZips(
   catalog: SharedPublisherCatalog,
   work: string,
   input: GatherInput,
 ) {
-  const { key, county, groupDir, mode, sameFs, minFreeBytes } = input;
+  const { key, county, mode } = input;
   const isRecheck = mode === "unchanged";
   const artifacts = zipStore(input);
   let added = 0;
+  let lines = "";
+  const write = () => {
+    appendFileSync(input.list, lines);
+    lines = "";
+  };
   const missing: string[] = [];
-  const verify = async (path: string, ref: ArtifactIntegrity) => {
-    if (!input.verify) return;
-    const { sha256, bytes } = await inspectArtifactFile(path);
-    if (sha256 !== ref.sha256 || bytes !== ref.bytes)
-      throw new ArtifactIntegrityError("Damaged ZIP " + path);
+  const add = async (name: string, path: string, ref: ArtifactIntegrity) => {
+    if (input.verify) {
+      const { sha256, bytes } = await inspectArtifactFile(path);
+      if (sha256 !== ref.sha256 || bytes !== ref.bytes)
+        throw new ArtifactIntegrityError("Damaged ZIP " + path);
+    }
+    added++;
+    lines += `${name}\t${path}\n`;
+    if (lines.length > 1e6) write();
   };
   await catalog.forEachSlot(
     async (slotId, entry) => {
       verifySlotBinding(key, entry, county);
       if (input.leave.has(entry.workId)) return;
-      const zip = join(groupDir, `${slotId}.zip`);
       try {
-        if (!sameFs) {
-          const free = await availableBytesAt(work);
-          const needed = minFreeBytes + entry.archive.bytes;
-          if (free < needed)
-            throw new NoSpace(
-              free,
-              needed,
-              "Cannot copy the ZIPs from the storage disk",
-            );
-        }
-        await artifacts.materialize(entry.archive, zip, {
-          link: true,
-          dirExists: true,
-        });
-        await verify(zip, entry.archive);
-        added++;
+        const path = await artifacts.pathOf(entry.archive);
+        await add(`${slotId}.zip`, path, entry.archive);
       } catch (error) {
         if (isRecheck && error instanceof MissingArtifact)
           return void missing.push(entry.workId);
@@ -153,16 +144,12 @@ export async function gatherZips(
       }
     },
     mode,
-    // One by one, each copy sees the space that the others took.
-    sameFs ? MATERIALIZE_CONCURRENCY : 1,
+    MATERIALIZE_CONCURRENCY,
   );
   await catalog.forEachLegacyRecord(
     async (name, rec) => {
-      const zip = join(groupDir, `l-${name}`);
       try {
-        await materializeAdoptedZip(work, name, zip, rec, { dirExists: true });
-        await verify(zip, rec);
-        added++;
+        await add(`l-${name}`, await adoptedZipPath(work, name, rec), rec);
       } catch (error) {
         if (isRecheck && error instanceof MissingArtifact)
           return void missing.push("legacy/" + name);
@@ -177,5 +164,6 @@ export async function gatherZips(
     mode,
     MATERIALIZE_CONCURRENCY,
   );
+  write();
   return { added, missing };
 }

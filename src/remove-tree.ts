@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { lstat } from "node:fs/promises";
+import { glob, lstat } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 let last = Promise.resolve();
@@ -57,4 +58,15 @@ export async function removeTree(path: string): Promise<void> {
   });
   last = removed.catch(() => {});
   return removed;
+}
+
+/**
+ * Deletes the folders in which earlier releases linked the ZIPs of a build, up
+ * to half a million in each. Nobody waits for it, so it goes slowly, and the
+ * next start does what is left.
+ */
+export async function removeBuildLinks(root: string) {
+  const found = glob("publish-shared/*/*/group", { cwd: root });
+  for await (const path of found)
+    await removeTreeNow(join(root, path), () => true);
 }
