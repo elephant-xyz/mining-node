@@ -764,6 +764,46 @@ export class SharedPublisherCatalog {
   }
 
   /**
+   * The inputs that do not fit into `bytes`. Those that came first go in first,
+   * so a later record replaces an earlier one, as between two builds. One
+   * always fits.
+   */
+  async inputsBeyond(
+    bytes: number,
+    mode: "changes" | "effective",
+  ): Promise<ReadonlySet<string>> {
+    const beyond = new Set<string>();
+    if (bytes === Infinity) return beyond;
+    const { slot, legacy } = this.inputsOf(mode);
+    const inputs: { id: string; bytes: number; age: number }[] = [];
+    // Adopted records are older than all others.
+    for (const page of [
+      `SELECT name AS key, 'legacy/' || name AS id, bytes, 0 AS age
+       FROM legacy_records WHERE name > ? AND ${legacy} ORDER BY name LIMIT ?`,
+      `SELECT s.slot_id AS key, w.work_id AS id, w.archive_bytes AS bytes, w.rowid AS age
+       FROM slots s JOIN works w ON w.work_id = ${CURRENT}
+       WHERE s.slot_id > ? AND ${slot} ORDER BY s.slot_id LIMIT ?`,
+    ])
+      await this.forEachKeysetChunk<(typeof inputs)[number] & { key: string }>(
+        page,
+        "",
+        READ_CHUNK_SIZE,
+        (row) => row.key,
+        (rows) => {
+          for (const { id, bytes, age } of rows)
+            inputs.push({ id, bytes, age });
+        },
+      );
+    inputs.sort((a, b) => a.age - b.age);
+    let room = bytes;
+    for (const [i, input] of inputs.entries()) {
+      room -= input.bytes;
+      if (i && room < 0) beyond.add(input.id);
+    }
+    return beyond;
+  }
+
+  /**
    * Makes a checked CAR on disk the original of all current records, except
    * the `missing` ones. From then on their ZIPs may go, and only this lists
    * what the CAR contains. Returns the number of records in its attempt.
@@ -813,8 +853,10 @@ export class SharedPublisherCatalog {
         MUTATE_CHUNK_SIZE,
         (r) => r.slot_id,
         (rows) => {
+          // The first newest CAR has the published records from its base. Later
+          // ones cannot tell that of an output that was missing then.
           for (const row of rows)
-            for (const id of [row.work_id, row.published_work_id])
+            for (const id of [row.work_id, !inherit && row.published_work_id])
               if (id && !missing.has(id)) take.run(id);
         },
       );

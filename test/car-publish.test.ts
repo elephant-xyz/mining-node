@@ -1919,12 +1919,20 @@ test("a checked CAR replaces its ZIPs before the upload, and a failed upload sen
 const inParts = (cfg: object, bytes: number) =>
   Object.assign(cfg, { buildInputGB: bytes / 1e9 });
 
+/** Runs as the fleet does: again right after a part. */
+const allParts = async (run: () => Promise<SharedPublisherStatus>) => {
+  let s = await run();
+  for (let part = 1; part < 20 && s.stage === "idle"; part++) s = await run();
+  return s;
+};
+
 test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded", async (t) => {
   const { cfg, seed, run, mined, dir, inputs, uploads, atlas, faults, car } =
     await makePublisher(t);
   inParts(cfg, 15);
   const names = ["100=one", "200=two", "300=thr", "400=fou", "500=fiv"];
-  const zips = await Promise.all(names.map((n) => seed(n.slice(0, 3), n)));
+  const zips: string[] = [];
+  for (const n of names) zips.push(await seed(n.slice(0, 3), n));
   // What is on the disk when a part starts.
   const seen: [number, number][] = [];
   faults.before = async (command) => {
@@ -1934,13 +1942,14 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
         existsSync(join(dir, "cars")) ? (await carNames(dir)).length : 0,
       ]);
   };
-  const done = await run();
+  const done = await allParts(run);
   assert.equal(done.stage, "published", done.error);
   assert.deepEqual(
     inputs.map((part) => part.length),
     [2, 2, 1],
   );
-  assert.deepEqual(inputs.flat().sort(), names);
+  // Those that came first go in first.
+  assert.deepEqual(inputs.flat(), names);
   assert.deepEqual(seen, [
     [5, 0],
     [3, 1],
@@ -1951,6 +1960,7 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
   assert.equal(uploads.length, 2);
   assert.equal(atlas.proposals.length, 1);
   assert.match(atlas.proposals[0].title, /5 records/);
+  assert.match(atlas.proposals[0].body, /5 added or updated/);
   assert.equal(done.pending!.slotCount, 5);
   assert.ok(zips.every((zip) => !existsSync(zip)));
   assert.deepEqual(await carNames(dir), [done.pending!.cid]);
@@ -1972,7 +1982,7 @@ test("a build that stops between two parts goes on with the rest", async (t) => 
   faults.before = async (command) => {
     if (command === "hash" && inputs.length) throw Error("crash");
   };
-  assert.match((await run()).error!, /crash/);
+  assert.match((await allParts(run)).error!, /crash/);
   const first = inputs[0];
   assert.equal(first.length, 2);
   assert.deepEqual(
@@ -1982,7 +1992,7 @@ test("a build that stops between two parts goes on with the rest", async (t) => 
   assert.equal(atlas.proposals.length, 1);
   assert.equal((await mined())!.records, 4);
   faults.before = undefined;
-  const done = await run();
+  const done = await allParts(run);
   assert.equal(done.stage, "published", done.error);
   assert.deepEqual(inputs.flat().sort(), names);
   assert.deepEqual(left(), []);
@@ -2007,7 +2017,7 @@ test("a part goes out only with what it has if a new version makes no more recor
   faults.before = async (command) => {
     if (command === "hash" && inputs.length) throw Error("crash");
   };
-  assert.match((await run()).error!, /crash/);
+  assert.match((await allParts(run)).error!, /crash/);
   faults.before = undefined;
   report.transforms = { rewritten: { dataset: "parcels" } };
   report.publications = { County: ["rewritten"] };
@@ -2020,24 +2030,20 @@ test("a part goes out only with what it has if a new version makes no more recor
   assert.equal(zips.filter((zip) => existsSync(zip)).length, 2);
 });
 
-test("many parts do not push out the record list of a proposal that Atlas took", async (t) => {
-  const { cfg, seed, run, atlas, inputs, dir } = await makePublisher(t);
+test("many parts do not push out the record list of a closed proposal that Atlas takes after all", async (t) => {
+  const { cfg, seed, run, atlas, inputs, dir, faults } = await makePublisher(t);
   await seed("100", "100=one");
-  // The reply is lost, so only the list of the uploaded CAR names its records.
-  const propose = atlas.atlas.propose!;
-  atlas.atlas.propose = async (p) => {
-    await propose(p);
-    throw Error("lost reply");
-  };
-  assert.match((await run()).error!, /lost reply/);
-  atlas.atlas.propose = propose;
-  const { repo } = atlas.proposals[0];
-  atlas.setPrStatus(`https://github.com/${repo}/pull/1`, "merged");
+  atlas.setPrStatus((await run()).pending!.pr, "closed");
   inParts(cfg, 1);
   const names = Array.from({ length: 8 }, (_, i) => `${200 + i}=x`);
   for (const n of names) await seed(n.slice(0, 3), n);
   inputs.length = 0;
-  const done = await run();
+  faults.before = async (command) => {
+    if (command !== "hash" || inputs.length !== 6) return;
+    const { path, content } = atlas.proposals[0];
+    atlas.pages.set(path, JSON.parse(content));
+  };
+  const done = await allParts(run);
   assert.equal(done.stage, "published", done.error);
   assert.equal(inputs.length, 8);
   assert.equal(done.last!.slotCount, 1);
@@ -2045,6 +2051,20 @@ test("many parts do not push out the record list of a proposal that Atlas took",
   assert.equal(
     await readCar(dir, done.pending!.cid),
     ["100=one", ...names].join(","),
+  );
+});
+
+test("in parts, the output that came last wins a record that two of them have", async (t) => {
+  const { cfg, seed, run, dir } = await makePublisher(t);
+  inParts(cfg, 1);
+  const keys = ["100", "200", "300", "400"];
+  for (const key of keys) await seed("old-" + key, key + "=old");
+  for (const key of keys) await seed(key, key + "=new");
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(
+    await readCar(dir, done.pending!.cid),
+    keys.map((key) => key + "=new").join(),
   );
 });
 
@@ -2956,6 +2976,9 @@ for (const others of ["kept", "gone"] as const)
       "100=one,101=other,200=two,300=three",
     );
     assert.ok(!existsSync(other));
+    assert.equal(await readFile(p.left, "utf8"), "100=changed");
+    await p.seed("400", "400=four");
+    assert.equal((await p.run()).stage, "published");
     assert.equal(await readFile(p.left, "utf8"), "100=changed");
     p.atlas.setPrStatus(s.pending!.pr, "merged");
     assert.equal((await p.run()).stage, "unchanged");

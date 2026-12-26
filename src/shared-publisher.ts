@@ -2416,12 +2416,6 @@ export function sharedPublisher(deps: {
       const outside: Run =
         (limited && pre.cleanup && deps.outsidePublish) || here;
       return limit(() => {
-        // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
-        // promote its exact snapshot into published before building the next CAR.
-        let reconciledMerged:
-          | { last?: SharedPublishLast; publishedSlots: number }
-          | undefined;
-        /** Returns null after a CAR with only a part of the new ZIPs. */
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
@@ -2435,6 +2429,11 @@ export function sharedPublisher(deps: {
           // Other builds can take hours, and the settings can change meanwhile.
           await verifyBeforeSideEffect(assignment, !effectiveDryRun);
 
+          // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
+          // promote its exact snapshot into published before building the next CAR.
+          let reconciledMerged:
+            | { last?: SharedPublishLast; publishedSlots: number }
+            | undefined;
           if (
             !effectiveDryRun &&
             !meta.pending &&
@@ -2603,7 +2602,6 @@ export function sharedPublisher(deps: {
           // With "unchanged" it adds those that are still there.
           const fillGroupDir = async (mode: InputMode) => {
             const isRecheck = mode === "unchanged";
-            const isNew = mode === "changes" || mode === "effective";
             if (!isRecheck) {
               await removeTree(groupDir);
               await mkdir(groupDir, { recursive: true });
@@ -2622,7 +2620,7 @@ export function sharedPublisher(deps: {
             await catalog.forEachSlot(
               async (slotId, entry) => {
                 verifySlotBinding(ctx.key, entry, county);
-                if (isNew && !fits(entry.workId, entry.archive.bytes)) return;
+                if (left.has(entry.workId)) return;
                 const zip = join(groupDir, `${slotId}.zip`);
                 try {
                   if (!sameFs) {
@@ -2656,7 +2654,7 @@ export function sharedPublisher(deps: {
             );
             await catalog.forEachLegacyRecord(
               async (name, rec) => {
-                if (isNew && !fits("legacy/" + name, rec.bytes)) return;
+                if (left.has("legacy/" + name)) return;
                 const zip = join(groupDir, `l-${name}`);
                 try {
                   await materializeAdoptedZip(work, name, zip, rec, {
@@ -2767,19 +2765,7 @@ export function sharedPublisher(deps: {
           const recheck = unchecked && cleanup;
           let rechecked = 0;
           // The new ZIPs that are too much for this build. The next one takes them.
-          const left = new Set<string>();
-          let room = Infinity;
-          let taken = 0;
-          const fits = (id: string, bytes: number) => {
-            // At least one, however large it is.
-            if (taken && bytes > room) {
-              left.add(id);
-              return false;
-            }
-            taken++;
-            room -= bytes;
-            return true;
-          };
+          let left: ReadonlySet<string> = new Set();
           // Its upload has started, so that file goes out as it is. Records
           // that came later wait for the next version.
           const waiting =
@@ -2890,10 +2876,13 @@ export function sharedPublisher(deps: {
             }
             // Only if this CAR replaces its ZIPs does a part free their space.
             if (adopt && cleanup && !recheck && !base?.rebuilt)
-              room = await buildInputBytes(
-                work,
-                recovery.minFreeBytes,
-                (await deps.load()).buildInputGB,
+              left = await catalog.inputsBeyond(
+                await buildInputBytes(
+                  work,
+                  recovery.minFreeBytes,
+                  (await deps.load()).buildInputGB,
+                ),
+                mode,
               );
             await fillGroupDir(mode);
             if (recheck) await fillGroupDir("unchanged");
@@ -2974,7 +2963,8 @@ export function sharedPublisher(deps: {
                     atlasCid: replaced ? null : (publishedCid ?? null),
                   },
                   {
-                    snapshotHash: summary.snapshotHash,
+                    // A part is no snapshot of the catalog.
+                    snapshotHash: left.size ? entry.cid : summary.snapshotHash,
                     configCommit: plan.configCommit,
                     slotCount: summary.totalRecords - left.size,
                     changedCount: summary.changedCount - left.size,
@@ -2995,7 +2985,12 @@ export function sharedPublisher(deps: {
                 );
             }
           });
-          if (left.size) return null;
+          if (left.size)
+            return {
+              ok: true as const,
+              action: "part" as const,
+              cliVersion: version,
+            };
           // An older file does not have everything up to the cursor.
           const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           const producers = [...(plan.publications[publicationGroup] ?? [])]
@@ -3013,9 +3008,11 @@ export function sharedPublisher(deps: {
               : "shared-input outputs",
             entry,
             totalRecords: records ?? summary.totalRecords,
-            deltaNote: delta
-              ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
-              : `${summary.changedCount} added or updated`,
+            // Not for a CAR that started from an unpublished one.
+            deltaNote:
+              delta && (!base || base.cid === publishedCid)
+                ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
+                : `${summary.changedCount} added or updated`,
             previousCid: meta.last?.cid,
             foreignCid: foreign,
             metaRows: [
@@ -3072,20 +3069,11 @@ export function sharedPublisher(deps: {
             expectedAtlasCid: publishedCid,
           };
         };
-        return openCatalog(expectedProgress(s), async (catalog) => {
-          try {
-            // Each part is on the disk and in the catalog before the next one,
-            // which starts from it. Only the last one is uploaded.
-            for (;;) {
-              const built = await build(catalog);
-              if (built) return built;
-            }
-          } finally {
-            await rm(rebuiltDir, { recursive: true, force: true }).catch(
-              () => {},
-            );
-          }
-        });
+        return openCatalog(expectedProgress(s), (catalog) =>
+          build(catalog).finally(() =>
+            rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
+          ),
+        );
       });
     };
     const buildStep = await step("build-snapshot", () => buildSnapshot());
@@ -3120,7 +3108,21 @@ export function sharedPublisher(deps: {
 
     type Build = Awaited<ReturnType<typeof buildSnapshot>>;
     type ReadyBuild = Extract<Build, { action: "ready-to-upload" }>;
+    // The next pass goes on right away, without reading new outputs.
+    const goOn = (doneAt: number) => {
+      s.inFlightIngest = {
+        configCommit: plan.configCommit,
+        targetOffset: s.pinCursor,
+        reason,
+      };
+      s.stage = "idle";
+      s.updatedAt = doneAt;
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: true };
+    };
     const finishWithoutUpload = (build: Exclude<Build, ReadyBuild>) => {
+      // Only the last CAR, with all new records, is uploaded.
+      if (build.action === "part") return goOn(at);
       if (build.action !== "empty" && "cid" in build && build.cid)
         s.lastBuild = buildProof(build);
       if (build.action === "recovered-published") {
@@ -3430,15 +3432,7 @@ export function sharedPublisher(deps: {
         s.counts.publishedSlots =
           proposeStep.publishedSlots ?? s.counts.publishedSlots;
       }
-      s.inFlightIngest = {
-        configCommit: plan.configCommit,
-        targetOffset: s.pinCursor,
-        reason,
-      };
-      s.stage = "idle";
-      s.updatedAt = doneAt;
-      ctx.set("status", s);
-      return { status: publicStatus(s), again: true };
+      return goOn(doneAt);
     }
 
     if (proposeStep.last) {
