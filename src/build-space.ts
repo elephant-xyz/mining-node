@@ -1,5 +1,6 @@
 import { join } from "node:path";
-import { garbageCollectionConfig } from "./config.ts";
+import { garbageCollectionConfig, type Config } from "./config.ts";
+import { availableBytesAt } from "./disk-pressure.ts";
 import type { LimitUpload } from "./upload-lanes.ts";
 import { rm } from "node:fs/promises";
 
@@ -22,6 +23,22 @@ export function publicationStorage(gc = garbageCollectionConfig({})) {
     cleanBuildFiles: enabled && !dryRun,
     packCars,
   };
+}
+
+// Every build reads the whole CAR, so a full disk must not lead to many small
+// ones. The CLI refuses a build that does not fit.
+const MIN_BUILD_INPUT_BYTES = 5e9;
+
+/** The bytes of new ZIPs that one build takes. */
+export async function buildInputBytes(
+  work: string,
+  reserveBytes: number,
+  configured: Config["buildInputGB"],
+) {
+  if (configured === false) return Infinity;
+  if (configured) return configured * 1e9;
+  const free = await availableBytesAt(work);
+  return Math.max(MIN_BUILD_INPUT_BYTES, (free - reserveBytes) / 2);
 }
 
 // The proposal is durable. A late cleanup error must not repeat the upload.

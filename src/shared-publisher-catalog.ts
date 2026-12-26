@@ -160,7 +160,8 @@ type CatalogOp =
     }
   | {
       kind: "snapshot-attempt";
-      meta: AttemptMeta;
+      /** Without a count, that of the listed records is taken. */
+      meta: Omit<AttemptMeta, "slotCount"> & { slotCount: number | null };
       createdAt: number;
       /** The attempt whose records are in this CAR too. */
       inherit?: string;
@@ -727,12 +728,20 @@ export class SharedPublisherCatalog {
   }
 
   // The next CAR takes what the one it starts from lacks. That is the newest
-  // CAR, or before the first of those the published one.
+  // CAR, or before the first of those the published one. A published output is
+  // current again if a new configuration does not make its successor. But if
+  // the newest CAR has that successor, the old one must not replace it.
   private changed() {
     const lacks = (id: string) =>
       `NOT EXISTS (SELECT 1 FROM car_inputs c WHERE c.id = ${id})`;
     return this.newestCar()
-      ? { slot: lacks(CURRENT), legacy: lacks("'legacy/' || name") }
+      ? {
+          slot: `(${lacks(CURRENT)} AND NOT (${CURRENT} = s.published_work_id
+            AND EXISTS (SELECT 1 FROM attempt_slots a
+              WHERE a.cid = (SELECT cid FROM newest_car) AND a.slot_id = s.slot_id
+                AND a.work_id <> s.published_work_id)))`,
+          legacy: lacks("'legacy/' || name"),
+        }
       : {
           slot: `${CURRENT} IS NOT s.published_work_id`,
           legacy: "is_published = 0",
@@ -762,18 +771,61 @@ export class SharedPublisherCatalog {
   }
 
   /**
+   * The outputs that do not fit into `bytes`. Those that came first go in first,
+   * so a later one replaces an earlier one, as between two builds. The order of
+   * adopted records is not known, so all of them go in at once. One input
+   * always fits.
+   */
+  async worksBeyond(
+    bytes: number,
+    mode: "changes" | "effective",
+  ): Promise<ReadonlySet<string>> {
+    const beyond = new Set<string>();
+    if (bytes === Infinity) return beyond;
+    const { slot, legacy } = this.inputsOf(mode);
+    let taken = this.db
+      .prepare(
+        `SELECT TOTAL(bytes) AS bytes FROM legacy_records WHERE ${legacy}`,
+      )
+      .get()!.bytes as number;
+    const works: { id: string; bytes: number; age: number }[] = [];
+    await this.forEachKeysetChunk<(typeof works)[number] & { slot_id: string }>(
+      `SELECT s.slot_id, w.work_id AS id, w.archive_bytes AS bytes, w.rowid AS age
+       FROM slots s JOIN works w ON w.work_id = ${CURRENT}
+       WHERE s.slot_id > ? AND ${slot} ORDER BY s.slot_id LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (row) => row.slot_id,
+      (rows) => {
+        works.push(...rows);
+      },
+    );
+    for (const work of works.sort((a, b) => a.age - b.age)) {
+      if (taken && taken + work.bytes > bytes) beyond.add(work.id);
+      taken += work.bytes;
+    }
+    return beyond;
+  }
+
+  /**
    * Makes a checked CAR on disk the original of all current records, except
-   * the `unproven` ones. From then on their ZIPs may go, and only this lists
-   * what the CAR contains. Returns the number of records in its attempt.
+   * the `missing` ones. From then on their ZIPs may go, and only this lists
+   * what the CAR contains. The ZIPs of the `unproven` ones stay, as the CAR may
+   * lack them. Returns the number of records in its attempt.
    */
   async commitNewestCar(
     car: Omit<NewestCar, "uploadStarted">,
-    snapshot: Omit<AttemptMeta, "cid">,
+    snapshot: Omit<AttemptMeta, "cid" | "slotCount"> & {
+      slotCount: number | null;
+    },
     createdAt: number,
+    missing: ReadonlySet<string> = new Set(),
     unproven: ReadonlySet<string> = new Set(),
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
-    const attempt: CatalogOp = {
+    const before = inherit && this.readAttempt(inherit);
+    const lacked = inherit ? this.changed().slot : "1";
+    const attempt: CatalogOp & { kind: "snapshot-attempt" } = {
       kind: "snapshot-attempt",
       meta: { cid: car.cid, ...snapshot },
       createdAt,
@@ -798,26 +850,53 @@ export class SharedPublisherCatalog {
       const take = this.db.prepare(
         "INSERT OR IGNORE INTO car_inputs (id) VALUES (?)",
       );
+      const list = this.db.prepare(
+        "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
+      );
       await this.forEachKeysetChunk<{
         slot_id: string;
         work_id: string | null;
         published_work_id: string | null;
+        lacked: number;
       }>(
-        `SELECT slot_id, published_work_id,
-                COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
-         FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?`,
+        `SELECT s.slot_id, s.published_work_id, ${CURRENT} AS work_id,
+                ${lacked} AS lacked
+         FROM slots s WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
         "",
         MUTATE_CHUNK_SIZE,
         (r) => r.slot_id,
         (rows) => {
-          for (const row of rows)
-            for (const id of [row.work_id, row.published_work_id])
-              if (id && !unproven.has(id)) take.run(id);
+          for (const { slot_id, work_id, published_work_id, lacked } of rows) {
+            const deferred = work_id !== null && missing.has(work_id);
+            const isNew = work_id && lacked && !deferred;
+            if (isNew) take.run(work_id);
+            // The first newest CAR has the published records from its base.
+            // Later ones cannot tell that of an output that was missing then.
+            if (
+              !inherit &&
+              published_work_id &&
+              !missing.has(published_work_id)
+            )
+              take.run(published_work_id);
+            // The rest of the list is that of the CAR before.
+            const listed =
+              isNew || !before
+                ? deferred
+                  ? published_work_id
+                  : work_id
+                : null;
+            if (listed) list.run(car.cid, slot_id, listed);
+            attempt.afterSlot = slot_id;
+          }
         },
       );
       this.db.exec(
         "INSERT OR IGNORE INTO car_inputs (id) SELECT 'legacy/' || name FROM legacy_records",
       );
+      const keep = this.db.prepare(
+        "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
+      );
+      for (const id of unproven) keep.run(id);
       this.db
         .prepare(
           `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
@@ -1229,12 +1308,20 @@ export class SharedPublisherCatalog {
     });
   }
 
+  // Atlas can name an uploaded CAR at any time. So the others, such as the
+  // parts of a large build, must not push it out.
   private async pruneExcessAttempts() {
     const old = this.db
       .prepare(
-        "SELECT cid FROM attempts ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+        `SELECT cid FROM (
+           SELECT cid, ROW_NUMBER() OVER (
+             PARTITION BY cid IN (SELECT cid FROM cids)
+             ORDER BY created_at DESC, rowid DESC) AS age FROM attempts
+         ) WHERE age > ? AND cid IS NOT ?`,
       )
-      .all(MAX_RETAINED_ATTEMPTS) as { cid: string }[];
+      .all(MAX_RETAINED_ATTEMPTS, this.newestCar()?.cid ?? null) as {
+      cid: string;
+    }[];
     for (const { cid } of old) await this.clearAttempts({ cid });
   }
 

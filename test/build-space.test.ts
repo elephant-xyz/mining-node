@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { PublicationStorage } from "../src/build-space.ts";
+import {
+  buildInputBytes,
+  type PublicationStorage,
+} from "../src/build-space.ts";
+import { availableBytesAt } from "../src/disk-pressure.ts";
 import { Blocked, elephantCli, keepFree } from "../src/mortgage-publish.ts";
 import { NO_ROOM, noRoom, tmpRoot } from "./shared-input-harness.ts";
 
@@ -120,4 +124,16 @@ test("a cancelled attempt starts no build, also not without an option", async ()
   for (const _ of ["cancelled meanwhile", "cancelled before"])
     await assert.rejects(cli(["hash", "group"]), { name: "AbortError" });
   assert.equal(calls, 1);
+});
+
+test("a build takes new ZIPs for half of the free space above the reserve", async (t) => {
+  const root = await tmpRoot(t, "build-input-");
+  const free = await availableBytesAt(root);
+  // Other programs use the disk too.
+  const near = (bytes: number, expected: number) =>
+    assert.ok(Math.abs(bytes - expected) < 1e9, `${bytes} for ${expected}`);
+  near(await buildInputBytes(root, free - 40e9, undefined), 20e9);
+  assert.equal(await buildInputBytes(root, free, undefined), 5e9);
+  assert.equal(await buildInputBytes(root, free, 3), 3e9);
+  assert.equal(await buildInputBytes(root, free, false), Infinity);
 });

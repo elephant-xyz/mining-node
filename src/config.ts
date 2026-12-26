@@ -692,6 +692,12 @@ export const schema = z.strictObject({
     .describe(
       "Files built at once, for all counties. The default is 6, false means no limit",
     ),
+  buildInputGB: z
+    .union([z.literal(false), z.number().positive()])
+    .optional()
+    .describe(
+      "New records in GB that one build adds to a file. More of them go in with several builds, one after the other. The default is half of the free space above the reserve, false means all at once",
+    ),
   proxies: z
     .record(slug, proxy)
     .optional()
