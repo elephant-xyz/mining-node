@@ -1,4 +1,4 @@
-import { publicationStorage } from "./build-space.ts";
+import { buildInputBytes, publicationStorage } from "./build-space.ts";
 import {
   downloadBaseline,
   localBaseline,
@@ -55,6 +55,7 @@ import {
 import {
   pinnedCli,
   planFingerprint,
+  scriptsOf,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
@@ -936,6 +937,11 @@ export function sharedPublisher(deps: {
     await verifyBeforeSideEffect(assignment, true, undefined, cfg);
   }
 
+  const zipsOf = (
+    { county, publicationGroup }: FencedAssignment,
+    key: string,
+  ) => ({ key, county, publicationGroup, storageRoot: deps.storage.root });
+
   /** Deletes what the newest CAR replaced, if that one is `intact`. */
   async function reclaim(
     catalog: SharedPublisherCatalog,
@@ -953,13 +959,8 @@ export function sharedPublisher(deps: {
       await checkCleanup(assignment);
       // Its links would keep the space of the ZIPs in use.
       await removeTree(join(work, "group"));
-      await catalog.retireTakenZips(
-        {
-          key,
-          county: assignment.county,
-          storageRoot: deps.storage.root,
-        },
-        () => checkCleanup(assignment),
+      await catalog.retireTakenZips(zipsOf(assignment, key), () =>
+        checkCleanup(assignment),
       );
     }
     const keep = [
@@ -990,7 +991,7 @@ export function sharedPublisher(deps: {
     cid: string,
   ) {
     const retire = (entry: CatalogWork) =>
-      retireZip(deps.artifacts, { key, county: assignment.county }, entry, () =>
+      retireZip(deps.artifacts, zipsOf(assignment, key), entry, () =>
         checkCleanup(assignment),
       );
     await catalog.forEachSlot(
@@ -1236,10 +1237,7 @@ export function sharedPublisher(deps: {
         async () => {
           // Only a build unpacks a CAR, or the deletion of ZIPs that are in it.
           if (!base) {
-            const pinned = pinnedCli(
-              (await resolveCli()).cli,
-              plan.configCommit,
-            );
+            const pinned = pinnedCli((await resolveCli()).cli, scriptsOf(plan));
             if (
               !catalog.hasTakenZips() &&
               (await packedBaseline(work, newest.cid, pinned))
@@ -1283,7 +1281,7 @@ export function sharedPublisher(deps: {
       // very large CAR when something is actually going to be deleted.
       const confirm = async (download: boolean) => {
         if (last && !base) {
-          const pinned = pinnedCli((await resolveCli()).cli, plan.configCommit);
+          const pinned = pinnedCli((await resolveCli()).cli, scriptsOf(plan));
           const intact =
             !download && (await packedBaseline(work, last.cid, pinned));
           const path = intact
@@ -1580,7 +1578,7 @@ export function sharedPublisher(deps: {
               work,
               cid,
               recovery.previousOutput,
-              pinnedCli(cli, plan.configCommit),
+              pinnedCli(cli, scriptsOf(plan)),
               ctx.request?.()?.attemptCompletedSignal,
             );
           }
@@ -2123,7 +2121,7 @@ export function sharedPublisher(deps: {
     // A change of the configuration moves the list: read none of it meanwhile.
     const listDb = () => {
       const db = deps.countyDbs.get(fips);
-      if (!isCurrentVersion(db, plan.configCommit))
+      if (!isCurrentVersion(db, plan))
         throw new AssignmentAborted("Configuration changed");
       return db;
     };
@@ -2276,7 +2274,7 @@ export function sharedPublisher(deps: {
         last: recovered.last,
       };
     };
-    const buildSnapshot = async (limited = true) => {
+    const buildSnapshot = async (limited = true, inParts = true) => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(publish, effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
@@ -2443,7 +2441,7 @@ export function sharedPublisher(deps: {
             );
 
           const { cli, version } = await resolveCli();
-          const pinned = keepFree(pinnedCli(cli, plan.configCommit), storage);
+          const pinned = keepFree(pinnedCli(cli, scriptsOf(plan)), storage);
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           // On an authorized takeover the live Atlas root is the only baseline.
@@ -2559,19 +2557,18 @@ export function sharedPublisher(deps: {
               await removeTree(groupDir);
               await mkdir(groupDir, { recursive: true });
             }
-            const added = await catalog.gatherZips({
-              key: ctx.key,
-              county,
-              storageRoot: deps.storage.root,
-              work,
+            const { added, missing } = await catalog.gatherZips({
+              ...zipsOf(assignment, ctx.key),
               groupDir,
               mode,
+              leave: left,
               // These are deleted once they are in a CAR.
               verify: Boolean(identity),
               sameFs,
               minFreeBytes: recovery.minFreeBytes,
             });
             if (isRecheck) rechecked += added;
+            for (const id of missing) unproven.add(id);
           };
 
           // Older nodes published full builds and kept no CAR. Repeat that
@@ -2661,6 +2658,10 @@ export function sharedPublisher(deps: {
             !newest && meta.last && builds.isUnchecked(meta.last);
           const recheck = unchecked && cleanup;
           let rechecked = 0;
+          // Nothing proves that the CAR has these, so their ZIPs stay.
+          const unproven = new Set<string>();
+          // The new ZIPs that are too much for this build. The next one takes them.
+          let left: ReadonlySet<string> = new Set();
           // Its upload has started, so that file goes out as it is. Records
           // that came later wait for the next version.
           const waiting =
@@ -2769,6 +2770,16 @@ export function sharedPublisher(deps: {
                 delta: undefined,
               };
             }
+            // Only if this CAR replaces its ZIPs does a part free their space.
+            if (inParts && adopt && cleanup && !recheck && !base?.rebuilt)
+              left = await catalog.worksBeyond(
+                await buildInputBytes(
+                  work,
+                  recovery.minFreeBytes,
+                  (await deps.load()).buildInputGB,
+                ),
+                mode,
+              );
             await fillGroupDir(mode);
             if (recheck) await fillGroupDir("unchanged");
 
@@ -2784,7 +2795,7 @@ export function sharedPublisher(deps: {
                             published,
                           )
                         : 0,
-                      changes: changes + rechecked,
+                      changes: changes - left.size + rechecked,
                     },
                     manifest: plan.rankedGroups?.includes(publicationGroup)
                       ? {
@@ -2807,6 +2818,12 @@ export function sharedPublisher(deps: {
                   await removeTree(dir).catch(() => {});
               throw error;
             });
+          // New versions of an output are normal. But if two outputs share a
+          // record with different facts, the later one replaces it here too.
+          if (delta?.updated && base && base.cid !== publishedCid)
+            console.log(
+              `[publish] ${ctx.key}: ${delta.updated} records of an unpublished CAR were replaced`,
+            );
           // Only after the build has accounted for every record: the next pass
           // takes a cached CAR as it is.
           if (base?.rebuilt && base.cid === baseCid)
@@ -2816,7 +2833,8 @@ export function sharedPublisher(deps: {
             await builds.record(
               entry.cid,
               summary.snapshotHash,
-              !unchecked || !!recheck,
+              // After a recheck, only the newest CAR says which ZIPs may go.
+              !left.size && (!unchecked || (!!recheck && !adopt)),
               !unchecked,
             );
           }
@@ -2828,16 +2846,10 @@ export function sharedPublisher(deps: {
               // as the original, and only then its ZIPs and older CARs go.
               if (!resend) {
                 // The new version of a slot does not prove that the CAR has the
-                // old one, so a ZIP of that stays.
-                const unproven = new Set<string>();
+                // old one.
                 if (recheck)
-                  await catalog.forEachSlot(async (_, { workId, archive }) => {
-                    if (
-                      await lstatOrNull(
-                        join(deps.storage.root, archive.location),
-                      )
-                    )
-                      unproven.add(workId);
+                  await catalog.forEachSlot(async (_, { workId }) => {
+                    unproven.add(workId);
                   }, "replaced");
                 // Its attempt can have records of an earlier configuration too.
                 const totalRecords = await catalog.commitNewestCar(
@@ -2848,12 +2860,14 @@ export function sharedPublisher(deps: {
                     atlasCid: replaced ? null : (publishedCid ?? null),
                   },
                   {
-                    snapshotHash: summary.snapshotHash,
+                    // A part is no snapshot of the catalog.
+                    snapshotHash: left.size ? entry.cid : summary.snapshotHash,
                     configCommit: plan.configCommit,
-                    slotCount: summary.totalRecords,
-                    changedCount: summary.changedCount,
+                    slotCount: left.size ? null : summary.totalRecords,
+                    changedCount: summary.changedCount - left.size,
                   },
                   now,
+                  left,
                   unproven,
                 );
                 summary = { ...summary, totalRecords };
@@ -2869,6 +2883,16 @@ export function sharedPublisher(deps: {
                 );
             }
           });
+          if (left.size)
+            return {
+              ok: true as const,
+              action: "part" as const,
+              carRecords: records,
+              records: summary.totalRecords,
+              snapshotHash: entry.cid,
+              cid: entry.cid,
+              cliVersion: version,
+            };
           // An older file does not have everything up to the cursor.
           const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           const producers = [...(plan.publications[publicationGroup] ?? [])]
@@ -2886,13 +2910,15 @@ export function sharedPublisher(deps: {
               : "shared-input outputs",
             entry,
             totalRecords: records ?? summary.totalRecords,
-            deltaNote: delta
-              ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
-              : `${summary.changedCount} added or updated`,
+            // Not for a CAR that started from an unpublished one.
+            deltaNote:
+              delta && (!base || base.rebuilt || base.cid === publishedCid)
+                ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
+                : `${summary.changedCount} added or updated`,
             previousCid: meta.last?.cid,
             foreignCid: foreign,
             metaRows: [
-              ["config commit", plan.configCommit],
+              ["config commit", scriptsOf(plan)],
               ["producers", producers],
             ],
             cliVersion: version,
@@ -2984,9 +3010,23 @@ export function sharedPublisher(deps: {
 
     type Build = Awaited<ReturnType<typeof buildSnapshot>>;
     type ReadyBuild = Extract<Build, { action: "ready-to-upload" }>;
+    // The next pass goes on right away, without reading new outputs.
+    const goOn = (doneAt: number) => {
+      s.inFlightIngest = {
+        configCommit: plan.configCommit,
+        targetOffset: s.pinCursor,
+        reason,
+      };
+      s.stage = "idle";
+      s.updatedAt = doneAt;
+      ctx.set("status", s);
+      return { status: publicStatus(s), again: true };
+    };
     const finishWithoutUpload = (build: Exclude<Build, ReadyBuild>) => {
       if (build.action !== "empty" && "cid" in build && build.cid)
         s.lastBuild = buildProof(build);
+      // Only the last CAR, with all new records, is uploaded.
+      if (build.action === "part") return goOn(at);
       if (build.action === "recovered-published") {
         s.last = build.last;
         s.counts.publishedSlots = build.publishedSlots;
@@ -3079,7 +3119,8 @@ export function sharedPublisher(deps: {
             );
             // ponytail: the lane stands still while this builds. Let the next
             // in line build during the upload before it if that costs too much.
-            if (mayBuild) update = await buildSnapshot();
+            // Not in parts: with more to come each time it would never go out.
+            if (mayBuild) update = await buildSnapshot(true, false);
             // With nothing new it only exports the tables of the finished CAR
             // again. That needs no place among the builds, which can be taken
             // for an hour.
@@ -3092,7 +3133,7 @@ export function sharedPublisher(deps: {
             const { cli } = await resolveCli();
             await uploadGroupArtifacts({
               context: county.county + "." + gKey,
-              cli: pinnedCli(cli, plan.configCommit),
+              cli: pinnedCli(cli, scriptsOf(plan)),
               car: ready.car,
               tablesDir: ready.tablesDir,
               outDir: join(work, "out"),
@@ -3294,15 +3335,7 @@ export function sharedPublisher(deps: {
         s.counts.publishedSlots =
           proposeStep.publishedSlots ?? s.counts.publishedSlots;
       }
-      s.inFlightIngest = {
-        configCommit: plan.configCommit,
-        targetOffset: s.pinCursor,
-        reason,
-      };
-      s.stage = "idle";
-      s.updatedAt = doneAt;
-      ctx.set("status", s);
-      return { status: publicStatus(s), again: true };
+      return goOn(doneAt);
     }
 
     if (proposeStep.last) {

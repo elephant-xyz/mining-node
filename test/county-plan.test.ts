@@ -28,6 +28,7 @@ import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import { services } from "../src/services.ts";
 import { freePorts } from "./free-ports.ts";
 import {
+  moveRowsNext,
   markCountyMigrated,
   pinalPlanReport,
   tmpRoot,
@@ -1906,6 +1907,7 @@ test("direct CSV repin fetches only missing rows with the new pin, and keeps pat
   // Bump generation and update owner record so fleet re-plans to revision B.
   generation = 2;
   planCommit = SHARED_PREFIX_B;
+  moveRowsNext(root, "04021");
   await writeFile(
     join(root, "progress", "owners", "pinal.json"),
     JSON.stringify({ nodeId: "studio", generation: 2 }),

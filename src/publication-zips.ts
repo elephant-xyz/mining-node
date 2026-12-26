@@ -26,6 +26,8 @@ export type PublicationZips = {
   /** Of the publisher. */
   key: string;
   county: CanonicalCounty;
+  /** As the configuration spells it now. ZIPs under another spelling stay. */
+  publicationGroup: string;
   storageRoot: string;
 };
 
@@ -57,9 +59,9 @@ export function verifySlotBinding(
 
 export async function retireZip(
   artifacts: Pick<ArtifactStore, "retireTransform">,
-  { key, county }: Pick<PublicationZips, "key" | "county">,
+  { key, county, publicationGroup }: PublicationZips,
   entry: CatalogWork,
-  beforeDelete: () => Promise<void>,
+  beforeDelete?: () => Promise<void>,
 ) {
   verifySlotBinding(key, entry, county);
   await artifacts.retireTransform(
@@ -69,7 +71,7 @@ export async function retireZip(
       configCommit: entry.configCommit,
       datasetId: entry.producer.datasetId,
       transformId: entry.producer.transformId,
-      publicationGroup: entry.publicationGroup,
+      publicationGroup,
       inputArchiveId: entry.lineage.inputArchiveId,
       redoRun: entry.lineage.redoRun,
     },
@@ -84,11 +86,12 @@ export const keepDamaged = (e: unknown) => {
 };
 
 export type GatherInput = PublicationZips & {
-  /** The work directory of the publisher, and the folder the ZIPs go to. */
-  work: string;
+  /** The folder the ZIPs go to. */
   groupDir: string;
   /** With "unchanged" it adds those that are still there. */
   mode: InputMode;
+  /** The outputs to leave out. */
+  leave: ReadonlySet<string>;
   /** Whether to compare the hashes: a link proves only the size of the ZIP. */
   verify: boolean;
   /** On one filesystem the working copies are links. */
@@ -96,15 +99,20 @@ export type GatherInput = PublicationZips & {
   minFreeBytes: number;
 };
 
-/** Puts the ZIPs of a build into its folder and returns how many it added. */
+/**
+ * Puts the ZIPs of a build into its folder. Returns how many it added, and with
+ * "unchanged" the ids of those that are missing.
+ */
 export async function gatherZips(
   catalog: SharedPublisherCatalog,
+  work: string,
   input: GatherInput,
 ) {
-  const { key, county, work, groupDir, mode, sameFs, minFreeBytes } = input;
+  const { key, county, groupDir, mode, sameFs, minFreeBytes } = input;
   const isRecheck = mode === "unchanged";
   const artifacts = zipStore(input);
   let added = 0;
+  const missing: string[] = [];
   const verify = async (path: string, ref: ArtifactIntegrity) => {
     if (!input.verify) return;
     const { sha256, bytes } = await inspectArtifactFile(path);
@@ -114,6 +122,7 @@ export async function gatherZips(
   await catalog.forEachSlot(
     async (slotId, entry) => {
       verifySlotBinding(key, entry, county);
+      if (input.leave.has(entry.workId)) return;
       const zip = join(groupDir, `${slotId}.zip`);
       try {
         if (!sameFs) {
@@ -133,7 +142,8 @@ export async function gatherZips(
         await verify(zip, entry.archive);
         added++;
       } catch (error) {
-        if (isRecheck && error instanceof MissingArtifact) return;
+        if (isRecheck && error instanceof MissingArtifact)
+          return void missing.push(entry.workId);
         if (mode === "changes" && error instanceof MissingArtifact)
           throw new Blocked(
             `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
@@ -153,7 +163,8 @@ export async function gatherZips(
         await verify(zip, rec);
         added++;
       } catch (error) {
-        if (isRecheck && error instanceof MissingArtifact) return;
+        if (isRecheck && error instanceof MissingArtifact)
+          return void missing.push("legacy/" + name);
         if (
           error instanceof MissingArtifact ||
           error instanceof ArtifactIntegrityError
@@ -165,5 +176,5 @@ export async function gatherZips(
     mode,
     MATERIALIZE_CONCURRENCY,
   );
-  return added;
+  return { added, missing };
 }

@@ -30,6 +30,7 @@ import type {
 } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import {
+  moveRowsNext,
   addUnplanned,
   carText,
   cliFlag,
@@ -298,7 +299,9 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     atlas.atlas,
   );
   t.after(() => runtime.close());
-  const repin = async (commit: string, fields?: string[]) => {
+  let listedUnder = COMMIT_A;
+  /** Another version of the configuration, which only changes scripts. */
+  const newScripts = async (commit: string, fields?: string[]) => {
     await h.invoke("HarvestFleet", "studio", "sourceDone", {
       name: "pinal",
       sourceId: "assessor",
@@ -309,6 +312,12 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     const generation = ++cfg.counties.pinal.generation;
     await writeOwner(ownerFile, "studio", generation);
     await h.invoke("HarvestFleet", "studio", "reconcile");
+  };
+  /** One that the county's rows move to. */
+  const repin = async (commit: string, fields?: string[]) => {
+    moveRowsNext(root, "04021");
+    listedUnder = commit;
+    await newScripts(commit, fields);
   };
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const key = "04021~" + gKey;
@@ -333,9 +342,13 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       payload,
       runId: payload,
       redoRun,
-      ...(transformId ? { transformId } : {}),
+      ...(transformId && {
+        transformId,
+        datasetId: report.transforms[transformId].dataset,
+      }),
       publicationGroup: group,
       configCommit: report.config_commit,
+      listedUnder,
       generation: cfg.counties.pinal.generation,
     });
     return join(root, archive.location);
@@ -358,6 +371,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     network,
     uploads,
     repin,
+    newScripts,
     validations,
     faults,
     runtime,
@@ -572,6 +586,62 @@ test("a new manifest revision with the same key can extend the previous CAR with
     await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
     "100=first,200=second",
   );
+});
+
+test("new scripts go on with the same list of outputs, and make the next CAR", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=first");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+  await p.run();
+  await p.newScripts(COMMIT_B, ["parcel_identifier"]);
+  assert.equal((await p.run()).stage, "unchanged");
+  await p.seed("100", "100=second");
+  await p.seed("200", "200=new");
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.activePin, COMMIT_A, "the version of the rows");
+  assert.deepEqual(p.inputs, [["100=first"], ["100=second", "200=new"]]);
+  assert.equal(await p.car(), "100=second,200=new");
+  assert.match(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_B));
+  assert.doesNotMatch(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_A));
+});
+
+test("outputs of a new source join the group while the list keeps its name", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=first");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+  await p.run();
+  const { report } = p;
+  Object.assign(report.sources, { more: { ...report.sources.assessor } });
+  Object.assign(report.datasets, { more: { sources: ["more"] } });
+  report.transforms.more = { dataset: "more" };
+  report.publications.County.push("more");
+  await p.newScripts(COMMIT_B, ["parcel_identifier"]);
+  await p.seed("200", "200=new", undefined, "more");
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.activePin, COMMIT_A);
+  assert.equal(await p.car(), "100=first,200=new");
+});
+
+test("a run that began before the new scripts leaves their outputs to the next", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=first");
+  await p.run();
+  const { status } = p.atlas.atlas;
+  p.atlas.atlas.status = async () => {
+    p.atlas.atlas.status = status;
+    await p.newScripts(COMMIT_B, ["parcel_identifier"]);
+    await p.seed("200", "200=new");
+    return "open";
+  };
+  assert.equal((await p.run()).counts.ingestedWorks, 1);
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.deepEqual(p.inputs[1], ["200=new"]);
+  assert.match(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_B));
 });
 
 test("rolling back a pin cannot replay a retired change over a newer confirmed CAR", async (t) => {
@@ -1917,6 +1987,302 @@ test("a checked CAR replaces its ZIPs before the upload, and a failed upload sen
   assert.deepEqual(await carNames(dir), [next.pending!.cid]);
 });
 
+/** New ZIPs of up to `bytes` per build. */
+const inParts = (cfg: object, bytes: number) =>
+  Object.assign(cfg, { buildInputGB: bytes / 1e9 });
+
+/** The outputs that the record list of a CAR names. */
+const listedIn = (db: DatabaseSync, cid: string) =>
+  db
+    .prepare(
+      "SELECT archive_sha256 AS sha FROM attempt_slots JOIN works USING (work_id) WHERE cid = ?",
+    )
+    .all(cid)
+    .map(({ sha }) => sha)
+    .sort();
+
+/** Runs as the fleet does: again right after a part. */
+const allParts = async (run: () => Promise<SharedPublisherStatus>) => {
+  let s = await run();
+  for (let part = 1; part < 20 && s.stage === "idle"; part++) s = await run();
+  return s;
+};
+
+test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded", async (t) => {
+  const { cfg, seed, run, mined, dir, inputs, uploads, atlas, faults, car } =
+    await makePublisher(t);
+  inParts(cfg, 15);
+  const names = ["100=one", "200=two", "300=thr", "400=fou", "500=fiv"];
+  const zips: string[] = [];
+  for (const n of names) zips.push(await seed(n.slice(0, 3), n));
+  // What is on the disk when a part starts.
+  const seen: [number, number][] = [];
+  faults.before = async (command) => {
+    if (command === "hash")
+      seen.push([
+        zips.filter((zip) => existsSync(zip)).length,
+        existsSync(join(dir, "cars")) ? (await carNames(dir)).length : 0,
+      ]);
+  };
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.deepEqual(
+    inputs.map((part) => part.length),
+    [2, 2, 1],
+  );
+  // Those that came first go in first.
+  assert.deepEqual(inputs.flat(), names);
+  assert.deepEqual(seen, [
+    [5, 0],
+    [3, 1],
+    [1, 1],
+  ]);
+  assert.equal(await car(), names.join(","));
+  // The CAR and its tables.
+  assert.equal(uploads.length, 2);
+  assert.equal(atlas.proposals.length, 1);
+  assert.match(atlas.proposals[0].title, /5 records/);
+  assert.match(atlas.proposals[0].body, /5 added or updated/);
+  assert.equal(done.pending!.slotCount, 5);
+  assert.ok(zips.every((zip) => !existsSync(zip)));
+  assert.deepEqual(await carNames(dir), [done.pending!.cid]);
+  assert.deepEqual(await mined(), { records: 5, published: 5, pinCursor: 5 });
+  assert.equal((await run()).stage, "unchanged");
+});
+
+test("a build that stops between two parts goes on with the rest", async (t) => {
+  const { cfg, seed, run, mined, dir, inputs, atlas, faults } =
+    await makePublisher(t);
+  await seed("100", "100=old");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  inParts(cfg, 15);
+  const names = ["100=one", "200=two", "300=thr", "400=fou"];
+  const zips = new Map<string, string>();
+  for (const n of names) zips.set(n, await seed(n.slice(0, 3), n));
+  const left = () => names.filter((n) => existsSync(zips.get(n)!));
+  inputs.length = 0;
+  faults.before = async (command) => {
+    if (command === "hash" && inputs.length) throw Error("crash");
+  };
+  assert.match((await allParts(run)).error!, /crash/);
+  const first = inputs[0];
+  assert.equal(first.length, 2);
+  assert.deepEqual(
+    left(),
+    names.filter((n) => !first.includes(n)),
+  );
+  assert.equal(atlas.proposals.length, 1);
+  assert.equal((await mined())!.records, 4);
+  faults.before = undefined;
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.deepEqual(inputs.flat().sort(), names);
+  assert.deepEqual(left(), []);
+  assert.equal(await readCar(dir, done.pending!.cid), names.join(","));
+  atlas.setPrStatus(done.pending!.pr, "merged");
+  assert.equal((await run()).last!.slotCount, 4);
+});
+
+for (const first of [true, false])
+  test(`${first ? "the first" : "a"} part goes out only with what it has if a new version makes no more records`, async (t) => {
+    const { cfg, seed, run, repin, report, dir, atlas, inputs, faults } =
+      await makePublisher(t);
+    // Until ZIPs may go, no CAR replaces them.
+    if (first) keepZips(cfg);
+    const old = await Promise.all(
+      ["100", "200", "300"].map((key) => seed(key, key + "=old")),
+    );
+    atlas.setPrStatus((await run()).pending!.pr, "merged");
+    await run();
+    assert.ok(old.every((zip) => existsSync(zip) === first));
+    Reflect.deleteProperty(cfg, "garbageCollection");
+    inParts(cfg, 15);
+    const names = ["100=new", "200=new", "300=new", "400=new"];
+    const zips = await Promise.all(names.map((n) => seed(n.slice(0, 3), n)));
+    inputs.length = 0;
+    faults.before = async (command) => {
+      if (command === "hash" && inputs.length) throw Error("crash");
+    };
+    assert.match((await allParts(run)).error!, /crash/);
+    faults.before = undefined;
+    report.transforms = { rewritten: { dataset: "parcels" } };
+    report.publications = { County: ["rewritten"] };
+    await repin(COMMIT_B, ["parcel_identifier"]);
+    const sent = await run();
+    const inCar = (await readCar(dir, sent.pending!.cid)).split(",");
+    assert.equal(inCar.filter((s) => s.endsWith("=new")).length, 2);
+    assert.equal(sent.pending!.slotCount, inCar.length);
+    // What did not get into the CAR is still there.
+    assert.equal(zips.filter((zip) => existsSync(zip)).length, 2);
+  });
+
+test("the record list of a part names what is in it, also after a crash and with later versions", async (t) => {
+  const { cfg, seed, run, repin, report, dir, atlas, inputs, faults } =
+    await makePublisher(t);
+  await seed("100", "100=one");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  await run();
+  inParts(cfg, 1);
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  await seed("100", "100=two");
+  await seed("200", "200=x");
+  db.exec(`CREATE TRIGGER crash BEFORE INSERT ON attempts
+           BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await run()).error!, /crash/);
+  db.exec("DROP TRIGGER crash");
+  // The next part leaves the newest version out.
+  await seed("100", "100=three");
+  inputs.length = 0;
+  faults.before = async (command) => {
+    if (command === "hash" && inputs.length) throw Error("crash");
+  };
+  assert.match((await allParts(run)).error!, /crash/);
+  faults.before = undefined;
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  const { cid, slotCount } = (await run()).pending!;
+  const records = ["100=two", "200=x"];
+  assert.equal(await readCar(dir, cid), records.join());
+  assert.equal(slotCount, 2);
+  assert.deepEqual(listedIn(db, cid), records.map(sha256).sort());
+});
+
+test("the record list keeps the version that a CAR has if a new configuration no longer makes it", async (t) => {
+  const { seed, run, repin, report, dir, atlas, network } =
+    await makePublisher(t);
+  await seed("100", "100=old");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  await run();
+  await seed("100", "100=new");
+  network.offline = true;
+  assert.match((await run()).error!, /offline/);
+  network.offline = false;
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  // It never went out, so its records go out with the next one.
+  db.exec("UPDATE newest_car SET upload_started = 0");
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  await seed("300", "300=third", undefined, "rewritten");
+  const { cid } = (await run()).pending!;
+  const records = ["100=new", "300=third"];
+  assert.equal(await readCar(dir, cid), records.join());
+  assert.deepEqual(listedIn(db, cid), records.map(sha256).sort());
+});
+
+test("adopted records go into the first part together", async (t) => {
+  const { root, cfg, seed, run, inputs } = await makePublisher(t);
+  const legacy = join(root, "publish-runs", "pinal", "county", "validated");
+  await mkdir(legacy, { recursive: true });
+  const adopted = ["100=one", "200=two", "300=three"];
+  for (const [i, record] of adopted.entries())
+    await writeFile(join(legacy, `run-000${i}.zip`), record);
+  await seed("400", "400=four");
+  await seed("500", "500=five");
+  inParts(cfg, 1);
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.deepEqual(inputs, [adopted, ["400=four"], ["500=five"]]);
+});
+
+test("many parts after a CAR that never went out do not block the group", async (t) => {
+  const { cfg, seed, run, hooks, inputs, uploads } = await makePublisher(t);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 3 },
+      diskPressure: { enabled: true, criticalWatermarkGB: 10 },
+    },
+  });
+  await seed("100", "100=one");
+  hooks.beforeRun = (_service, _key, name) => {
+    if (name === "upload-artifacts") throw Error("stopped");
+  };
+  await run().catch(() => {});
+  delete hooks.beforeRun;
+  assert.equal(uploads.length, 0);
+  inParts(cfg, 1);
+  for (let i = 0; i < 7; i++) await seed(`${200 + i}`, `${200 + i}=x`);
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(inputs.length, 8);
+  assert.equal(done.pending!.slotCount, 8);
+});
+
+test("a CAR that waited for its upload takes all new records at once", async (t) => {
+  const { cfg, seed, run, hooks, inputs, uploads } = await makePublisher(t);
+  inParts(cfg, 1);
+  await seed("100", "100=one");
+  hooks.beforeRun = async (_service, _key, name) => {
+    if (name !== "upload-artifacts") return;
+    await seed("200", "200=two");
+    await seed("300", "300=three");
+  };
+  slowUploads(t);
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(inputs, [["100=one"], ["200=two", "300=three"]]);
+  assert.equal(uploads.length, 2);
+});
+
+test("many parts do not push out the record list of a closed proposal that Atlas takes after all", async (t) => {
+  const { cfg, seed, run, atlas, inputs, dir, faults } = await makePublisher(t);
+  await seed("100", "100=one");
+  atlas.setPrStatus((await run()).pending!.pr, "closed");
+  inParts(cfg, 1);
+  const names = Array.from({ length: 8 }, (_, i) => `${200 + i}=x`);
+  for (const n of names) await seed(n.slice(0, 3), n);
+  inputs.length = 0;
+  faults.before = async (command) => {
+    if (command !== "hash" || inputs.length !== 6) return;
+    const { path, content } = atlas.proposals[0];
+    atlas.pages.set(path, JSON.parse(content));
+  };
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(inputs.length, 8);
+  assert.equal(done.last!.slotCount, 1);
+  assert.equal(done.pending!.slotCount, 9);
+  assert.equal(
+    await readCar(dir, done.pending!.cid),
+    ["100=one", ...names].join(","),
+  );
+});
+
+test("a clock that goes back does not cost the newest CAR its record list", async (t) => {
+  const { cfg, seed, run, dir } = await makePublisher(t);
+  inParts(cfg, 1);
+  const records = [1, 2, 3, 4, 5, 6, 7].map((i) => `${i}00=x`);
+  for (const r of records) await seed(r.slice(0, 3), r);
+  await run();
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  // Every CAR before was made at a later time than the next one.
+  db.exec(`CREATE TRIGGER later AFTER INSERT ON attempts
+           BEGIN UPDATE attempts SET created_at = created_at + 1000 WHERE cid <> NEW.cid; END`);
+  const s = await allParts(run);
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(listedIn(db, s.pending!.cid), records.map(sha256).sort());
+});
+
+test("in parts, the output that came last wins a record that two of them have", async (t) => {
+  const { cfg, seed, run, dir } = await makePublisher(t);
+  inParts(cfg, 1);
+  const keys = ["100", "200", "300", "400"];
+  for (const key of keys) await seed("old-" + key, key + "=old");
+  for (const key of keys) await seed(key, key + "=new");
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(
+    await readCar(dir, done.pending!.cid),
+    keys.map((key) => key + "=new").join(),
+  );
+});
+
 test("a dry run set while the catalog notes the upload stops the upload", async (t) => {
   const { seed, run, uploads, cfg } = await makePublisher(t);
   await seed("100", "100=one");
@@ -2826,6 +3192,9 @@ for (const others of ["kept", "gone"] as const)
     );
     assert.ok(!existsSync(other));
     assert.equal(await readFile(p.left, "utf8"), "100=changed");
+    await p.seed("400", "400=four");
+    assert.equal((await p.run()).stage, "published");
+    assert.equal(await readFile(p.left, "utf8"), "100=changed");
     p.atlas.setPrStatus(s.pending!.pr, "merged");
     assert.equal((await p.run()).stage, "unchanged");
     assert.ok(existsSync(p.left));
@@ -2839,6 +3208,61 @@ test("a left-out change stays if it was replaced while cleanup was off", async (
   Reflect.deleteProperty(p.cfg, "garbageCollection");
   const s = await p.run();
   assert.equal(s.stage, "unchanged", s.error);
+  assert.ok(existsSync(p.left));
+});
+
+for (const upgraded of [false, true])
+  test(`an older version whose place in the CAR is not proven never replaces the newer one${upgraded ? " after an upgrade between two parts" : ""}`, async (t) => {
+    const p = await makePublisher(t);
+    const { cfg, seed, run, atlas, dir, report, repin } = p;
+    keepZips(cfg);
+    const old = await seed("100", "100=old");
+    const { pr } = (await run()).pending!;
+    const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+    t.after(() => db.close());
+    db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+    atlas.setPrStatus(pr, "merged");
+    Reflect.deleteProperty(cfg, "garbageCollection");
+    await seed("100", "100=new");
+    const proposed = (await run()).pending!;
+    if (upgraded) {
+      // Releases before this one did not note the old version.
+      db.exec(`DELETE FROM car_inputs WHERE id IN
+               (SELECT published_work_id FROM slots)`);
+      inParts(cfg, 1);
+    }
+    atlas.setPrStatus(proposed.pr, "closed");
+    await seed("200", "200=other");
+    if (upgraded) await seed("100", "100=latest");
+    const next = await run();
+    if (upgraded) assert.equal(next.stage, "idle", next.error);
+    else atlas.setPrStatus(next.pending!.pr, "closed");
+    report.transforms = { rewritten: { dataset: "parcels" } };
+    report.publications = { County: ["rewritten"] };
+    await repin(COMMIT_B, ["parcel_identifier"]);
+    await seed("300", "300=third", undefined, "rewritten");
+    const s = await allParts(run);
+    assert.equal(s.stage, "published", s.error);
+    const records = ["100=new", "200=other", "300=third"];
+    assert.equal(await readCar(dir, s.pending!.cid), records.join());
+    assert.deepEqual(listedIn(db, s.pending!.cid), records.map(sha256).sort());
+    assert.ok(existsSync(old));
+  });
+
+test("a ZIP that was not there when its CAR was checked stays if it comes back", async (t) => {
+  const p = await mergedWithoutChange(t);
+  delete p.faults.protect;
+  await rename(p.left, p.left + ".away");
+  await p.seed("400", "400=four");
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  db.exec(`CREATE TRIGGER crash BEFORE INSERT ON attempts
+           BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await p.run()).error!, /crash/);
+  db.exec("DROP TRIGGER crash");
+  await rename(p.left + ".away", p.left);
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
   assert.ok(existsSync(p.left));
 });
 

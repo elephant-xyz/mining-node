@@ -139,6 +139,7 @@ export function storeCatchUp(
   archiveId: string,
   { location, sha256, bytes }: StorageArchiveRef,
   now: number,
+  scriptsCommit?: string,
 ) {
   if (readDeleted(tx, archiveId).location !== location)
     throw Error(`The new ZIP of ${archiveId} is in another place`);
@@ -146,7 +147,7 @@ export function storeCatchUp(
     .set({
       sha256,
       bytes,
-      fetchedCommit: sql`${records.configCommit}`,
+      fetchedCommit: scriptsCommit ?? sql`${records.configCommit}`,
       cleanupPhase: null,
       cleanupAttempt: null,
       cleanupAlreadyMissing: null,

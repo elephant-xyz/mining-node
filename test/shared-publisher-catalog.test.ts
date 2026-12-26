@@ -460,6 +460,29 @@ async function seedCatalog(catalog: SharedPublisherCatalog, count: number) {
   });
 }
 
+test("the count of new outputs looks up each version in the record list, not the list for each", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-lookup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+  const count = 20_000;
+  await seedCatalog(catalog, count);
+  catalog.carBuilds("scope");
+  await catalog.commitNewestCar(
+    { cid: "newest", records: count, atlasCid: null },
+    { snapshotHash: "hash", slotCount: count, changedCount: count },
+    1000,
+  );
+  // All published, and none noted as contained.
+  catalog["db"].exec(`
+    UPDATE slots SET published_work_id = staged_work_id, staged_work_id = NULL;
+    DELETE FROM car_inputs WHERE id NOT LIKE 'legacy/%'`);
+  const start = performance.now();
+  assert.equal(await catalog.changedInputs(), count);
+  // Milliseconds, or half a minute if every row reads the whole list.
+  assert.ok(performance.now() - start < 5000);
+});
+
 test("forEachSlot and forEachLegacyRecord support bounded concurrency with deterministic error handling and drained in-flight work", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "catalog-bounded-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -10,8 +10,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { StatementSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { Worker } from "node:worker_threads";
 import {
   ArtifactIntegrityError,
   MissingArtifact,
@@ -110,16 +110,21 @@ async function publication(t: TestContext, count: number) {
     pageLength: count,
     items: works.map((slot, idx) => ({ idx, slot })),
   });
-  const zips = { key: fips + "~county", county: PINAL, storageRoot: root };
+  const zips = {
+    key: fips + "~county",
+    county: PINAL,
+    publicationGroup: "County",
+    storageRoot: root,
+  };
   const gatherWith = (
     from: SharedPublisherCatalog,
     input: Partial<GatherInput> = {},
   ) =>
     from.gatherZips({
       ...zips,
-      work,
       groupDir,
       mode: "effective",
+      leave: new Set(),
       verify: true,
       sameFs: true,
       minFreeBytes: 0,
@@ -146,19 +151,25 @@ test("the ZIPs of a build are gathered and deleted outside the main thread, page
   const n = await publication(t, 600);
   const { catalog, zips } = n;
   const { snapshotHash, changedCount } = await catalog.computeSnapshotSummary();
-  const onMain: string[] = [];
-  for (const method of ["all", "run"] as const) {
-    const original = StatementSync.prototype[method];
-    t.mock.method(
-      StatementSync.prototype,
-      method,
-      function (this: StatementSync, ...params: never[]) {
-        onMain.push(this.sourceSQL);
-        return Reflect.apply(original, this, params);
-      },
-    );
-  }
-  assert.equal(await n.gather(), 601);
+  const inThread: string[] = [];
+  const { postMessage } = Worker.prototype;
+  t.mock.method(
+    Worker.prototype,
+    "postMessage",
+    function (this: Worker, message: { method?: string } | null) {
+      if (message?.method) inThread.push(message.method);
+      return postMessage.call(this, message);
+    },
+  );
+  const { workId } = n.works[0];
+  assert.deepEqual(await n.gather({ leave: new Set([workId]) }), {
+    added: 600,
+    missing: [],
+  });
+  assert.equal((await readdir(n.groupDir)).length, 600);
+  await rm(n.groupDir, { recursive: true });
+  await mkdir(n.groupDir);
+  assert.equal((await n.gather()).added, 601);
   assert.equal((await readdir(n.groupDir)).length, 601);
 
   catalog.carBuilds("scope");
@@ -169,6 +180,15 @@ test("the ZIPs of a build are gathered and deleted outside the main thread, page
   );
   // This one is not what the CAR has.
   await writeFile(n.zipOf(3), "other");
+  // The configuration spells the group in another way.
+  await assert.rejects(
+    catalog.retireTakenZips(
+      { ...zips, publicationGroup: "COUNTY" },
+      async () => {},
+    ),
+    /location/i,
+  );
+  assert.equal(await n.left(), 600);
   // The settings change after the first page.
   let checks = 0;
   const stopped = catalog.retireTakenZips(zips, async () => {
@@ -182,7 +202,16 @@ test("the ZIPs of a build are gathered and deleted outside the main thread, page
   await catalog.retireTakenZips(zips, async () => {});
   assert.equal(await n.left(), 1);
   assert.equal(catalog.hasTakenZips(), false);
-  assert.deepEqual(onMain, []);
+  assert.deepEqual(
+    inThread.filter((method) => /Zips|Page/.test(method)),
+    [
+      "gatherZips",
+      "gatherZips",
+      "retireTakenPage",
+      "retireTakenPage",
+      "retireTakenPage",
+    ],
+  );
 });
 
 test("the main thread can tell apart why the ZIPs of a build could not be gathered", async (t) => {
@@ -202,7 +231,7 @@ test("the main thread can tell apart why the ZIPs of a build could not be gather
     /Cannot copy the ZIPs/,
   );
   assert.ok(noSpace instanceof NoSpace && noSpace instanceof Blocked);
-  assert.equal(await gather({ sameFs: false }), 3);
+  assert.equal((await gather({ sameFs: false })).added, 3);
   await rm(groupDir, { recursive: true });
   await mkdir(groupDir);
 
@@ -233,6 +262,6 @@ test("an adopted ZIP with a newer version on Atlas is not gathered", async (t) =
     newer: { [loan]: slotId },
   }))!;
   t.after(() => next.close());
-  assert.equal(await gatherWith(next), 1);
+  assert.equal((await gatherWith(next)).added, 1);
   assert.deepEqual(await readdir(groupDir), [slotId + ".zip"]);
 });

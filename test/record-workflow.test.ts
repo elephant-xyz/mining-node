@@ -15,7 +15,8 @@ import {
   steps,
 } from "../src/county-schema.ts";
 import { createArtifactStore } from "../src/artifact-store.ts";
-import { adoptConfig } from "../src/config-change.ts";
+import { adoptConfig, switchPlan } from "../src/config-change.ts";
+import type { CountyPlan } from "../src/county-plan.ts";
 import { deleteInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
@@ -1029,6 +1030,45 @@ for (const state of ["began", "ended", "is being taken back"])
       20,
     );
   });
+
+test("what ran while the scripts changed is done again with the new ones, without moving a row", async (t) => {
+  let next: CountyPlan | undefined;
+  const { cli, calls } = transformCli(async (_transform, row) => {
+    if (row !== "P-9" || next) return;
+    next = pinalPlan(COMMIT_B);
+    next = await switchPlan(n.db, next, n.plan);
+  });
+  const n = await pinal(t, cli);
+  await adoptConfig(n.db, n.plan);
+  const ids = await n.seed(Array.from({ length: 20 }, (_, i) => "P-" + i));
+
+  await n.feed();
+
+  const finished = n.outputs("Tax").map((o) => o.lineage.inputArchiveId);
+  assert.ok(finished.length > 0 && finished.length < 20);
+  calls.length = 0;
+  await n.h.invoke("RecordFeeder", n.plan.fips, "run", { c: n.c, plan: next! });
+
+  assert.equal(calls.length, 3 * (20 - finished.length));
+  const outputs = n.outputs("Tax");
+  assert.deepEqual(
+    outputs.map((o) => [o.listedUnder, o.position]),
+    ids.map((_, i) => [COMMIT_A, i]),
+  );
+  for (const { lineage, ...output } of outputs) {
+    const isOld = finished.includes(lineage.inputArchiveId);
+    const { status, configCommit, madeCommit } = n.step(
+      lineage.inputArchiveId,
+      "tax",
+    );
+    assert.equal(output.configCommit, isOld ? COMMIT_A : COMMIT_B);
+    assert.ok(output.location.includes(output.configCommit));
+    assert.deepEqual(
+      [status, configCommit, madeCommit],
+      ["completed", COMMIT_A, isOld ? null : COMMIT_B],
+    );
+  }
+});
 
 test("a ZIP marked for deletion before a configuration change is deleted, so a new transform can fetch it again", async (t) => {
   let folder = "";

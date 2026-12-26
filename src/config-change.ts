@@ -1,6 +1,11 @@
-// Adopting another configuration version keeps a county's progress. All work is
-// found by version, so its rows move to the new one: whatever is finished stays
-// finished, whatever is not goes on with the new configuration.
+// Adopting another configuration version keeps a county's progress: whatever is
+// finished stays finished, whatever is not goes on with the new configuration.
+//
+// Mostly only scripts change. Then all rows stay as they are, and the plan names
+// two versions: the one the rows are under and the one whose scripts run.
+//
+// Otherwise the rows move to the new version, since all work is found by it. For
+// millions of rows that takes an hour, and the county stands still meanwhile.
 //
 // Sources, datasets and transforms are matched by their id in the plan. Rows of
 // ids that are not in the plan stay where they are, until the id comes back.
@@ -9,8 +14,14 @@
 // each joined dataset moves its own row last, since that row tells which
 // version to continue from.
 import { once } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout } from "node:timers/promises";
-import { isMainThread, Worker, workerData } from "node:worker_threads";
+import {
+  isMainThread,
+  parentPort,
+  Worker,
+  workerData,
+} from "node:worker_threads";
 import {
   and,
   eq,
@@ -32,13 +43,15 @@ import { alias, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import { oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
 import {
   countyMigrated,
+  isCurrentVersion,
   openCountyDb,
+  setScripts,
   syncCountyDb,
   threadsMayWrite,
   type CountyDb,
   type CountyDbs,
 } from "./county-db.ts";
-import type { CountyPlan } from "./county-plan.ts";
+import { scriptsOf, type CountyPlan } from "./county-plan.ts";
 import {
   county,
   datasets,
@@ -53,7 +66,9 @@ import {
   buildConsumer,
   datasetsForSource,
   sourceConsumersFromPlan,
+  transformConsumerId,
   type ArchiveConsumer,
+  type ConsumerStatus,
 } from "./input-state.ts";
 
 /** Rows per transaction: other writers of the county wait while one runs. */
@@ -91,19 +106,32 @@ function versionsOf(
 
 type Move = { db: CountyDb; to: string; now: number; chunk: number };
 
-type SwitchInput = { root: string; plan: CountyPlan; previous?: CountyPlan };
+type SwitchInput = {
+  root: string;
+  plan: CountyPlan;
+  previous?: CountyPlan;
+  /** Moves all rows: another change was begun before and is not pinned. */
+  full?: boolean;
+};
 
 /**
  * Switches counties in the background, since a large one takes minutes. Each
  * has a thread of its own, or the downloads of all counties would wait for it.
- * Ask again with the same plan until it answers true; a failure is thrown once
- * and the next call starts over.
+ * Ask again with the same plan until it answers with the one to go on with; a
+ * failure is thrown once and the next call starts over.
  */
 export function configSwitcher(root: string) {
-  const switching = new Map<string, { plan: string; done: Promise<true> }>();
-  return async (plan: CountyPlan, previous?: CountyPlan): Promise<boolean> => {
+  const switching = new Map<
+    string,
+    { plan: string; done: Promise<CountyPlan> }
+  >();
+  return async (
+    plan: CountyPlan,
+    previous?: CountyPlan,
+    full?: boolean,
+  ): Promise<CountyPlan | null> => {
     const { fips } = plan;
-    if (!countyMigrated(root, fips)) return true;
+    if (!countyMigrated(root, fips)) return plan;
     const wanted = JSON.stringify(plan);
     let job = switching.get(fips);
     if (job?.plan !== wanted) {
@@ -115,14 +143,17 @@ export function configSwitcher(root: string) {
     try {
       return await Promise.race([
         job.done,
-        setTimeout(1000, false, { ref: false }).then(() => (finished = false)),
+        setTimeout(1000, null, { ref: false }).then((none) => {
+          finished = false;
+          return none;
+        }),
       ]);
     } finally {
       if (finished && switching.get(fips) === job) switching.delete(fips);
     }
 
     /** Two switches of one county never run at the same time. */
-    async function run(earlier?: Promise<true>): Promise<true> {
+    async function run(earlier?: Promise<CountyPlan>): Promise<CountyPlan> {
       await earlier?.catch(() => {});
       const db = openCountyDb(root, fips);
       try {
@@ -130,20 +161,20 @@ export function configSwitcher(root: string) {
         const isSmall = [records, requests].every(
           (t) => lastRow(db, t) <= CHUNK,
         );
-        if (isSmall || !threadsMayWrite()) {
-          await adoptConfig(db, plan, previous);
-          return true;
-        }
+        if (isSmall || !threadsMayWrite())
+          return await switchPlan(db, plan, previous, full);
       } finally {
         db.$client.close();
       }
-      const switchCounty: SwitchInput = { root, plan, previous };
+      const switchCounty: SwitchInput = { root, plan, previous, full };
       const worker = new Worker(new URL(import.meta.url), {
         workerData: { switchCounty },
       });
-      const [code] = await once(worker, "exit");
-      if (code) throw Error("The switch was stopped");
-      return true;
+      let next: CountyPlan | undefined;
+      worker.once("message", (answer) => (next = answer));
+      await once(worker, "exit");
+      if (!next) throw Error("The switch was stopped");
+      return next;
     }
   };
 }
@@ -154,14 +185,21 @@ const lastRow = (db: CountyDb, table: typeof records | typeof requests) =>
     .from(table)
     .get()!.rowid;
 
-/** Whether a county's work can still be under several versions. */
+/**
+ * Whether a county's work can still be under several versions, or an earlier
+ * release changed its plan and left the row of other scripts behind.
+ */
 export function neverAdopted(
   { migrated, get }: Pick<CountyDbs, "migrated" | "get">,
-  fips: string,
+  plan: CountyPlan,
 ) {
+  const { fips } = plan;
   try {
+    if (!migrated(fips)) return false;
+    const db = get(fips);
     return (
-      migrated(fips) && !get(fips).select().from(county).get()?.configCommit
+      !db.select().from(county).get()?.configCommit ||
+      !isCurrentVersion(db, plan)
     );
   } catch (e) {
     // Going on might fetch old work again. The switch reports what is wrong and
@@ -171,18 +209,142 @@ export function neverAdopted(
   }
 }
 
+/** Switches to a plan. Returns it with the version that the rows are under. */
+export async function switchPlan(
+  db: CountyDb,
+  plan: CountyPlan,
+  previous?: CountyPlan,
+  full?: boolean,
+): Promise<CountyPlan> {
+  // Every row is looked up by a random id, so the default 2 MB would read the
+  // same pages from disk over and over. Gone when the caller closes `db`.
+  db.run(sql`PRAGMA cache_size = -262144`);
+  if (!previous || full || !rowsCanStay(db, plan, previous)) {
+    await adoptConfig(db, plan, previous);
+    return plan;
+  }
+  const { configCommit } = previous;
+  const next = { ...plan, configCommit };
+  if (plan.configCommit !== configCommit)
+    next.scriptsCommit = plan.configCommit;
+  // From here on, calls that still carry other scripts do nothing.
+  db.transaction((tx) => setScripts(tx, next));
+  if (scriptsOf(next) !== scriptsOf(previous)) await tryStoppedAgain(db, next);
+  // Now it must stay: the caller goes on with the new version.
+  await syncCountyDb(db);
+  return next;
+}
+
+/**
+ * Whether all rows are under the previous plan's version and fit the new one.
+ * New sources, and what reads only them, start without any row.
+ */
+function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
+  const { configCommit, scriptsCommit } = previous;
+  // The first move after the migration is to the plan that is pinned already.
+  if (plan.configCommit === configCommit && !scriptsCommit) return false;
+  if (db.select().from(county).get()?.configCommit !== configCommit)
+    return false;
+  const added = Object.keys(plan.sources).filter(
+    (id) => !Object.hasOwn(previous.sources, id),
+  );
+  const addedDatasets = Object.keys(plan.datasets).filter((id) =>
+    plan.datasets[id].sources.every((source) => added.includes(source)),
+  );
+  const addedTransforms = Object.keys(plan.transforms).filter((id) =>
+    addedDatasets.includes(plan.transforms[id].dataset),
+  );
+  const without = <T>(all: Record<string, T>, ids: string[]) =>
+    Object.fromEntries(Object.entries(all).filter(([id]) => !ids.includes(id)));
+  const kept = {
+    ...plan,
+    sources: without(plan.sources, added),
+    datasets: without(plan.datasets, addedDatasets),
+    transforms: without(plan.transforms, addedTransforms),
+    publications: Object.fromEntries(
+      Object.entries(plan.publications).map(([group, ids]) => [
+        group,
+        ids.filter((id) => !addedTransforms.includes(id)),
+      ]),
+    ),
+  };
+  const workOf = (p: CountyPlan) => [
+    Object.fromEntries(
+      Object.entries(p.sources).map(([id, { mode, host }]) => [
+        id,
+        mode + host,
+      ]),
+    ),
+    p.datasets,
+    p.transforms,
+    p.publications,
+    p.publicationIdentities,
+    p.rankedGroups?.toSorted(),
+  ];
+  if (!isDeepStrictEqual(workOf(kept), workOf(previous))) return false;
+  if (!added.length) return true;
+  // What an older plan had by one of these names has rows under its version.
+  const consumerIds = addedTransforms.map((id) =>
+    transformConsumerId(plan.transforms[id].dataset, id),
+  );
+  return !(
+    [records, requests, sources].some((t) =>
+      db.$count(t, inArray(t.sourceId, added)).sync(),
+    ) ||
+    db.$count(datasets, inArray(datasets.datasetId, addedDatasets)).sync() ||
+    db.$count(steps, inArray(steps.consumerId, consumerIds)).sync()
+  );
+}
+
+/** New scripts may be the fix for whatever failed. */
+async function tryStoppedAgain(db: CountyDb, plan: CountyPlan) {
+  const consumerIds = Object.entries(plan.transforms).map(([id, { dataset }]) =>
+    transformConsumerId(dataset, id),
+  );
+  const stopped = db
+    .select({ rowid: sql`rowid`.mapWith(Number) })
+    .from(steps)
+    .where(
+      and(
+        eq(steps.configCommit, plan.configCommit),
+        inArray(steps.consumerId, consumerIds),
+        inArray(steps.status, STOPPED),
+      ),
+    )
+    .orderBy(sql`rowid`)
+    .all()
+    .map(({ rowid }) => rowid);
+  let at = 0;
+  await inChunks({ db }, (tx) => {
+    const page = stopped.slice(at, (at += CHUNK));
+    tryAgain(tx, oneOf(sql`rowid`, page), Date.now());
+    return { done: at >= stopped.length };
+  });
+  // A join that is reading or storing goes on: its inputs are the same.
+  db.update(datasets)
+    .set({ status: "ready", job: null, snapshotCounts: null, lastError: null })
+    .where(
+      and(
+        eq(datasets.configCommit, plan.configCommit),
+        inArray(datasets.datasetId, Object.keys(plan.datasets)),
+        eq(datasets.status, "failed"),
+      ),
+    )
+    .run();
+}
+
 export async function adoptConfig(
   db: CountyDb,
   plan: CountyPlan,
   previous?: CountyPlan,
   chunk = CHUNK,
 ) {
-  // Every row is looked up by a random id, so the default 2 MB would read the
-  // same pages from disk over and over. Gone when the caller closes `db`.
-  db.run(sql`PRAGMA cache_size = -262144`);
   const move = { db, to: plan.configCommit, now: Date.now(), chunk };
   // From here on, calls that still carry another version do nothing.
-  db.update(county).set({ configCommit: move.to }).run();
+  db.transaction((tx) => {
+    tx.update(county).set({ configCommit: move.to }).run();
+    setScripts(tx, plan);
+  });
   // First, so that new outputs line up behind the ones that are there.
   for (const group of Object.keys(plan.publications))
     await moveOutputs(move, group, previous);
@@ -190,13 +352,16 @@ export async function adoptConfig(
     await moveSource(move, plan, previous, sourceId);
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
+  // Rows that were under this version already did not move.
+  if (previous && scriptsOf(previous) !== scriptsOf(plan))
+    await tryStoppedAgain(db, plan);
   // Now it must stay: the caller goes on with the new version.
   await syncCountyDb(db);
 }
 
 /** Runs `work` in transactions of its own until it says that it is done. */
 async function inChunks(
-  { db }: Move,
+  { db }: Pick<Move, "db">,
   work: (tx: Tx) => { done: boolean },
 ): Promise<void> {
   for (;;) {
@@ -390,6 +555,34 @@ async function moveRecords(
 
 const idOf = ({ archiveId }: { archiveId: string }) => archiveId;
 
+const STOPPED: ConsumerStatus[] = ["failed", "blocked", "rejected"];
+
+/**
+ * The change may be the fix for what went wrong. Failed steps stay due retries,
+ * which do not wait behind new records as old rejects do.
+ */
+function tryAgain(
+  tx: Tx,
+  which: SQL | undefined,
+  now: number,
+  planned?: Partial<typeof steps.$inferInsert>,
+) {
+  tx.update(steps)
+    .set({
+      ...planned,
+      status: sql`CASE ${steps.status} WHEN 'failed' THEN 'failed' ELSE 'ready' END`,
+      unknownAttempts: null,
+      reason: null,
+      lastError: null,
+      retryAttempt: null,
+      nextRetryAt: null,
+      completedAt: null,
+      updatedAt: now,
+    })
+    .where(and(which, inArray(steps.status, STOPPED)))
+    .run();
+}
+
 /** One reader's steps on these records: finished ones stay as they are. */
 function moveSteps(
   tx: Tx,
@@ -410,27 +603,7 @@ function moveSteps(
     eq(steps.consumerId, consumerId),
     ne(steps.configCommit, to),
   );
-  // The change may be the fix for what went wrong. Failed steps stay due
-  // retries, which do not wait behind new records as old rejects do.
-  tx.update(steps)
-    .set({
-      ...planned,
-      status: sql`CASE ${steps.status} WHEN 'failed' THEN 'failed' ELSE 'ready' END`,
-      unknownAttempts: null,
-      reason: null,
-      lastError: null,
-      retryAttempt: null,
-      nextRetryAt: null,
-      completedAt: null,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        ofOtherVersion,
-        inArray(steps.status, ["failed", "blocked", "rejected"]),
-      ),
-    )
-    .run();
+  tryAgain(tx, ofOtherVersion, now, planned);
   const isFinished = inArray(steps.status, ["completed", "skipped"]);
   tx.update(steps)
     .set({
@@ -735,10 +908,10 @@ async function moveOutputs(
 }
 
 if (!isMainThread && workerData?.switchCounty) {
-  const { root, plan, previous }: SwitchInput = workerData.switchCounty;
+  const { root, plan, previous, full }: SwitchInput = workerData.switchCounty;
   const db = openCountyDb(root, plan.fips);
   try {
-    await adoptConfig(db, plan, previous);
+    parentPort!.postMessage(await switchPlan(db, plan, previous, full));
   } finally {
     db.$client.close();
   }
