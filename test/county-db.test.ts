@@ -26,6 +26,7 @@ import {
   isWalResetSafe,
   openCountyDb,
   readAside,
+  sharesSqliteLocks,
   syncCountyDb,
   threadsMayWrite,
   upgradeCountyDbs,
@@ -812,4 +813,22 @@ test("isCurrentVersion reuses its prepared statement per database connection and
   db.update(county).set({ configCommit: commitB }).run();
   assert.equal(isCurrentVersion(db, { configCommit: commitA }), false);
   assert.equal(isCurrentVersion(db, { configCommit: commitB }), true);
+});
+
+test("the node knows a SQLite whose locks all threads share, such as Homebrew's", () => {
+  assert.equal(
+    sharesSqliteLocks(["DEFAULT_MEMSTATUS=0", "THREADSAFE=1"]),
+    false,
+  );
+  assert.equal(sharesSqliteLocks(["THREADSAFE=1"]), true);
+  assert.equal(
+    sharesSqliteLocks(["DEFAULT_MEMSTATUS=0", "ENABLE_MEMORY_MANAGEMENT"]),
+    true,
+  );
+  // The official builds, which bring their own SQLite.
+  if (!(
+    "node_shared_sqlite" in process.config.variables &&
+    process.config.variables.node_shared_sqlite
+  ))
+    assert.equal(sharesSqliteLocks(), false);
 });

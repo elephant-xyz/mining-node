@@ -84,6 +84,17 @@ test("the command goes to ~/.local/bin when the folder of node is read-only", as
   assert.equal(miner.type(join(own, "elephant-miner")).status, 2);
 });
 
+test("the command goes to ~/.local/bin when the installation has its own node", async (t) => {
+  const miner = await installed(t);
+  const bin = join(miner.root, "node/bin");
+  await mkdir(bin, { recursive: true });
+  await symlink(process.execPath, join(bin, "node"));
+  const own = join(miner.home, ".local/bin");
+  assert.ok(miner.install(bin).includes(`add ${own} to PATH`));
+  assert.deepEqual(await readdir(bin), ["node"]);
+  assert.equal(miner.type(join(own, "elephant-miner")).status, 2);
+});
+
 test("a taken name is left alone and reported", async (t) => {
   const miner = await installed(t);
   const name = join(miner.tools, "elephant-miner");

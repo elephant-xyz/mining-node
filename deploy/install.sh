@@ -3,14 +3,19 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash
 #
-# It installs what the node needs (Homebrew, the GitHub CLI, Node.js 24, Kubo
+# It installs what the node needs (Homebrew, the GitHub CLI, Node.js, Kubo
 # and Restate), signs in to GitHub, installs the latest signed release and
 # starts the node's launch agents. Running it again on an installed node only
-# checks the GitHub login: the node updates itself.
+# checks the GitHub login and that it runs on the official Node.js: the node
+# updates itself.
 set -euo pipefail
 
 REPO=elephant-xyz/mining-node
 ATLAS_REPO=elephant-xyz/atlas
+# As in https://nodejs.org/dist/v26.15.1/SHASUMS256.txt
+NODE_VERSION=26.15.1
+NODE_SHA256_ARM64=61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515
+NODE_SHA256_X64=e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32
 RESTATE_VERSION=1.8.1
 RESTATE_SHA256_AARCH64=e2ea3dce01140981fe4d15a09e53718681574d3a290f5566b1025b4a2696a3eb
 RESTATE_SHA256_X86_64=c6c079291b6171ff34358dd94b9315d5c374fc1e2ca96b62573caf8ac047e6c0
@@ -71,20 +76,102 @@ github_login() {
   fi
 }
 
-install_packages() {
-  local formula
-  for formula in node@24 kubo; do
-    if ! brew list --formula "$formula" >/dev/null 2>&1; then
-      say "Installing $formula"
-      brew install "$formula"
-    fi
-  done
-  # node@24 is keg-only: put it first so the node's agents run this Node.js.
-  PATH="$(brew --prefix node@24)/bin:$PATH"
+install_kubo() {
+  brew list --formula kubo >/dev/null 2>&1 && return
+  say "Installing Kubo"
+  brew install kubo
+}
+
+# The official build, not Homebrew's: in the SQLite of that one all threads
+# share locks, so every county makes the others slower.
+install_node() {
+  local arch sha file dir="$root/node-v$NODE_VERSION"
+  # It gets this name once it is complete, and stays: a node may run from it.
+  if [ ! -x "$dir/bin/node" ]; then
+    case "$(uname -m)" in
+    arm64) arch=arm64 sha=$NODE_SHA256_ARM64 ;;
+    x86_64) arch=x64 sha=$NODE_SHA256_X64 ;;
+    *) fail "Unsupported processor $(uname -m)." ;;
+    esac
+    say "Installing Node.js $NODE_VERSION"
+    file="node-v$NODE_VERSION-darwin-$arch.tar.gz"
+    curl -fsSL -o "$tmp/$file" "https://nodejs.org/dist/v$NODE_VERSION/$file"
+    echo "$sha  $tmp/$file" | shasum -a 256 -c - >/dev/null ||
+      fail "The Node.js download does not match its checksum."
+    rm -rf "$dir" "$dir.new"
+    mkdir "$dir.new"
+    tar -xzf "$tmp/$file" -C "$dir.new" --strip-components 1
+    "$dir.new/bin/node" --version >/dev/null || fail "Node.js does not run on this Mac."
+    mv "$dir.new" "$dir"
+  fi
+  # In one step, so that there is always one to start the node with.
+  ln -sfn "node-v$NODE_VERSION" "$root/node.new"
+  mv -fh "$root/node.new" "$root/node"
+  PATH="$root/node/bin:$PATH"
   export PATH
-  node -e 'const [a, b] = process.versions.node.split(".").map(Number);
-    process.exit(a > 24 || (a === 24 && b >= 10) ? 0 : 1)' ||
-    fail "Node.js 24.10 or later is needed. Run 'brew upgrade node@24', then run this again."
+}
+
+# Moves a node that this installer set up from a Node.js with shared locks (see
+# install_node), or from one that is gone, to the official one. The node takes
+# it at its next start. Everything else stays, and so does any other agent.
+switch_node() {
+  local agent=xyz.elephant.miner.node script="$root/bin/start-node.sh"
+  local plist="$HOME/Library/LaunchAgents/$agent.plist" new="$root/node/bin/node"
+  local supervisor="$root/bin/supervisor.mjs" old rest text from to path gh
+  value() { plutil -extract "$1" raw -o - "$plist" 2>/dev/null; }
+  ! value Program >/dev/null && ! value ProgramArguments.2 >/dev/null || return 0
+  path=$(value EnvironmentVariables.PATH) || return 0
+  old=$(value ProgramArguments.0) || return 0
+  rest=$(value ProgramArguments.1) || return 0
+  if [ "$old" = /bin/bash ] && [ "$rest" = "$script" ]; then
+    text=$(cat "$script")
+    from=$(tail -n 1 "$script")
+    old=${from#exec \"}
+    old=${old%%\"*}
+    gh=$(sed -n 3p "$script")
+    gh=${gh#*\$(\"}
+    gh=${gh%%\"*}
+    # Exactly as install-macos.sh writes it, or as it is after a switch.
+    [ "$from" = "exec \"$new\" \"$supervisor\"" ] || [ "$text" = "#!/bin/bash
+# Gives the node the GitHub CLI's login for its Atlas pull requests.
+if [ -z \"\${ATLAS_GITHUB_TOKEN:-}\" ] && token=\$(\"$gh\" auth token --hostname github.com 2>/dev/null); then
+  export ATLAS_GITHUB_TOKEN=\"\$token\"
+fi
+exec \"$old\" \"$supervisor\"" ] || return 0
+  elif [ "$rest" != "$supervisor" ]; then
+    return 0
+  fi
+  [[ $old == */node ]] || return 0
+  if [ "$old" = "$new" ]; then # Switched before: see that it is there.
+    install_node
+    return
+  fi
+  # As sharesSqliteLocks() in src/county-db.ts. 3 says that it has none.
+  "$old" -e 'const { DatabaseSync } = require("node:sqlite");
+    const options = new DatabaseSync(":memory:").prepare("PRAGMA compile_options")
+      .all().map((row) => row.compile_options);
+    process.exit(!options.includes("DEFAULT_MEMSTATUS=0") ||
+      options.includes("ENABLE_MEMORY_MANAGEMENT") ? 0 : 3);' >/dev/null 2>&1 ||
+    [ $? != 3 ] || return 0
+  install_node
+  # Each way changes one file, in one step.
+  if [ -n "${from:-}" ]; then
+    to="export PATH=\"$root/node/bin:\$PATH\"
+exec \"$new\" \"$supervisor\""
+    printf '%s\n' "${text%"$from"}$to" >"$script.new"
+    chmod 700 "$script.new"
+    mv "$script.new" "$script"
+  else
+    cp -p "$plist" "$plist.new"
+    plutil -replace EnvironmentVariables.PATH -string "$root/node/bin:$path" "$plist.new"
+    # Not -replace: in a list that inserts.
+    plutil -remove ProgramArguments.0 "$plist.new"
+    plutil -insert ProgramArguments.0 -string "$new" "$plist.new"
+    plutil -lint "$plist.new" >/dev/null
+    mv "$plist.new" "$plist"
+  fi
+  echo "The node uses the official Node.js from its next start. To restart it now:"
+  echo "  launchctl bootout gui/$(id -u)/$agent; until launchctl bootstrap gui/$(id -u) \"$plist\" 2>/dev/null; do sleep 1; done"
 }
 
 install_restate() {
@@ -193,12 +280,14 @@ main() {
   if [ -e "$HOME/Library/LaunchAgents/xyz.elephant.miner.node.plist" ]; then
     say "The mining node is already installed"
     echo "It updates itself from signed releases. Check it with: $root/bin/elephant-miner status"
+    switch_node
     # A release from before this command only prints its usage.
     "$root/bin/elephant-miner" dashboard 2>/dev/null || true
     return
   fi
-  install_packages
+  install_kubo
   mkdir -p "$root/bin"
+  install_node
   install_restate
 
   say "Installing the latest signed release"

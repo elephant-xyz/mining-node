@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readlink, symlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { readIfAny, stage } from "./updates.ts";
 
 const OURS =
@@ -22,9 +22,11 @@ exec ${quote(node)} "releases/$release/src/county-cli.ts" "$@"
 `;
 
 /** Links the launcher where a shell finds it, but never over something else. */
-async function link(launcher: string, node: string) {
+async function link(launcher: string, node: string, root: string) {
   const own = join(homedir(), ".local/bin");
-  for (const folder of [dirname(node), own]) {
+  // No shell looks in the folder of the installation's own Node.js.
+  const folders = node.startsWith(root + sep) ? [own] : [dirname(node), own];
+  for (const folder of folders) {
     const path = join(folder, "elephant-miner");
     try {
       if (folder === own) await mkdir(own, { recursive: true });
@@ -68,7 +70,7 @@ export async function installLauncher(root: string) {
     // A second node beside the installed one must not take its name.
     if (root !== join(homedir(), ".local/share/elephant-miner"))
       return `To control the counties: ${launcher} status`;
-    const path = (await link(launcher, node))!;
+    const path = (await link(launcher, node, root))!;
     const found = process.env.PATH?.split(delimiter).includes(dirname(path));
     return (
       "To control the counties: elephant-miner status" +

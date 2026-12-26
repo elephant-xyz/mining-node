@@ -32,13 +32,13 @@ You need a Mac, a GitHub account, and office or home internet (not a phone hotsp
 - **Incoming connections for `ipfs`.** With the firewall on, macOS may ask whether `ipfs` may accept incoming network connections. Click Allow. If "Block all incoming connections" is on, gateways cannot fetch what the node publishes; the installer warns about this.
 - **Staying awake.** A sleeping Mac stops mining. Keep it plugged in, and in System Settings > Battery > Options (or Energy) let it stay awake while the display is off.
 
-The node now runs in the background, starts again after every login and updates itself. You can close Terminal. Running the line from step 2 again only checks your GitHub sign-in.
+The node now runs in the background, starts again after every login and updates itself. You can close Terminal. Running the line from step 2 again only checks your GitHub sign-in and the node's Node.js.
 
 What the script does, in order:
 
 1. Installs Homebrew if it is missing.
 2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login. Without write access to `elephant-xyz/atlas` it opens them from a fork in your account, so no access is needed; send your GitHub username to an Elephant admin, because Atlas merges automatically only from accounts it knows.
-3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
+3. Installs Kubo with Homebrew, and Node.js 26.15.1 from nodejs.org and Restate Server 1.8.1 from its GitHub release after checking their pinned SHA-256. Node.js goes into the node's own folder, `~/.local/share/elephant-miner/node`. Homebrew's Node.js would work too, but in its SQLite all threads share locks, so the node gets slower with every county.
 4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
 5. Names the node after the Mac plus a short code from its hardware ID, so the name is unique and survives a reinstall (set `ELEPHANT_NODE_ID` to choose it), writes `config.yaml` and runs `deploy/install-macos.sh`.
 
@@ -102,7 +102,7 @@ elephant-miner status         # what runs, with which settings, and which files 
 elephant-miner dashboard      # where the dashboard is, and open it
 ```
 
-The installer sets this command up. An older installation gets it with its next update. It is a link beside `node`, or in `~/.local/bin` if that folder is read-only, to `~/.local/share/elephant-miner/bin/elephant-miner`, which runs the current release. If something else already has the name, the node's log says so and the full path works. For development, use `npm run county -- status` in the folder of `config.yaml`.
+The installer sets this command up. An older installation gets it with its next update. It is a link in `~/.local/bin` to `~/.local/share/elephant-miner/bin/elephant-miner`, which runs the current release. Add `~/.local/bin` to your `PATH` if your shell does not find it. If the node runs on another Node.js than its own, such as Homebrew's, the link is beside that `node` if possible. If something else already has the name, the node's log says so and the full path works. For development, use `npm run county -- status` in the folder of `config.yaml`.
 
 - A command answers once its change is on disk, and starts a fleet pass. If it refuses, everything runs on as before. A broken file never affects a county that is already running.
 - Name several counties to change them together: `apply duval clay`. Counties on one site need this when their shared pacing changes, because a county is always checked against the others that are on.
@@ -243,10 +243,10 @@ Set `browser.diagnosticsDir` to a separate absolute directory per county. The wo
 
 Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and records it in `merged.json` (`key`, `bytes`, `sha256`, `pages`, and the receipt's `receiptSha256`). Both are written create-only, like the pages and `index.json`; nothing is ever overwritten. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
 
-To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads the applied settings and uses the same storage credentials as the node. On a macOS install:
+To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads the applied settings and uses the same storage credentials as the node. On a macOS install ([without `./node/bin/node`](docs/updates.md#nodejs) on an older one):
 
 ```bash
-cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
+cd ~/.local/share/elephant-miner && ./node/bin/node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
 ```
 
 Pass `<year>/<instrument>` for one document, or only the county for every page set. In a development checkout, `npm run merge -- dallas` from the directory holding `config.yaml` does the same.
@@ -283,10 +283,10 @@ The stage uses the `mortgage` package from the signed county-scripts release (`d
 - If the county's Atlas page already has a mortgage group this node did not publish, the publish stops as `blocked`. Set `allowReplace: true` only after deciding how its loans carry over. A dry run reports the group it would replace.
 - `POST /MortgagePublisher/<county>/status` shows the stage, `cliVersion`, counts, last publish and last error. `POST /MortgagePublisher/<county>/run` publishes now. Send `{"dryRun": true}` to build without uploading.
 
-To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled. The command uses the applied settings, or the file of a county that was never started:
+To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled. The command uses the applied settings, or the file of a county that was never started. An older installation [has no `./node/bin/node`](docs/updates.md#nodejs):
 
 ```bash
-cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/publish-cli.ts" duval --limit 20
+cd ~/.local/share/elephant-miner && ./node/bin/node "releases/$(cat releases/current)/src/publish-cli.ts" duval --limit 20
 ```
 
 It transforms and validates up to `--limit` loans (all without it), builds and validates the county CAR and tables and writes `data/publish/duval/out/`: the CAR, `tables/`, the proposed Atlas page under `atlas/`, `pr.md` and `summary.json`. Nothing is uploaded and no pull request opens. A rerun continues where it stopped. OCR takes about 1.5 seconds a page. In a development checkout, `npm run publish-dry-run -- duval` from the directory holding `config.yaml` does the same.
@@ -430,6 +430,7 @@ service at startup. For example, a dedicated macOS launchd job using an
 existing GitHub CLI keychain login and a local Kubo service can start its
 supervisor with the following script. Set the port variables, release
 directory and configuration pin in the isolated job. Use absolute paths
+([without `node/bin/node`](docs/updates.md#nodejs) on an older installation)
 and verify the keychain is available on unattended restart.
 
 ```sh
@@ -437,7 +438,7 @@ set -eu
 ATLAS_GITHUB_TOKEN=$(/opt/homebrew/bin/gh auth token --hostname github.com)
 export ATLAS_GITHUB_TOKEN
 export IPFS_API=http://127.0.0.1:5001
-exec /opt/homebrew/bin/node "$HOME/.local/share/elephant-miner/bin/supervisor.mjs"
+exec "$HOME/.local/share/elephant-miner/node/bin/node" "$HOME/.local/share/elephant-miner/bin/supervisor.mjs"
 ```
 
 Check the draft head's county page, retrieve the CAR and tables from an
