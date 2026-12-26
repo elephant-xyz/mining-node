@@ -83,7 +83,7 @@ export function paced(cli: Cli, gate: Gate): Cli {
   return async (args, timeout, env) => {
     const id = await gate.acquire().catch(() => null);
     if (!id) return { ok: false, report: { error_kind: "rate_limited" } };
-    let status = 500;
+    let status: number | "refused" = 500;
     let retryAfter: string | undefined;
     try {
       const response = await cli(args, timeout, env);
@@ -94,7 +94,7 @@ export function paced(cli: Cli, gate: Gate): Cli {
         retry_after_seconds?: number;
       };
       if (response.ok) status = 200;
-      else if (report?.http_status === 403) status = 403;
+      else if (report?.http_status === 403) status = "refused";
       else if (report?.error_kind === "rate_limited") {
         status = 429;
         retryAfter =

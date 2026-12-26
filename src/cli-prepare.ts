@@ -391,8 +391,9 @@ export async function prepareRun(o: PrepareOptions): Promise<PrepareRun> {
     await deliver(saved.ready);
     await save();
   }
-  // New rows first, then at most one attempt per outstanding failure.
-  const total = lines.length - next + run.failed.length;
+  // New rows alone, as the site can hold the run at each failure. Otherwise at
+  // most one attempt per outstanding failure.
+  const total = lines.length - next || run.failed.length;
   let attempts = 0;
   for (let i = 0; i < total; i++) {
     const fresh = next < lines.length;

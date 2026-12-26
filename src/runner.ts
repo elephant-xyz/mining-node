@@ -42,7 +42,12 @@ export type Source = {
 export type Gate = {
   blocked?: boolean;
   acquire(): Promise<string>;
-  release(id: string, status: number, retryAfter?: string): Promise<void>;
+  /** "refused": the CLI met an HTTP 403, which alone does not hold the site. */
+  release(
+    id: string,
+    status: number | "refused",
+    retryAfter?: string,
+  ): Promise<void>;
   challenge(): Promise<void>;
 };
 type Window = { from: string; to: string };

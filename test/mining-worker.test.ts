@@ -50,7 +50,7 @@ async function setup(t: TestContext, continuous = false) {
   };
   const fetched: string[] = [];
   const listed: string[][] = [];
-  const releases: [number, string?][] = [];
+  const releases: [number | string, string?][] = [];
   const portal = {
     foreign: false,
     merged: false,

@@ -571,10 +571,8 @@ export function sourceWorker(
       const fetchRows = async (runId: string): Promise<Outcome> => {
         const run = { sourceId, configCommit, runId };
         const catchingUp = runId === CATCH_UP_RUN;
-        const picked = await step("pick", () => ({
-          // Keeps each start apart from an earlier one of the same row.
-          turn: crypto.randomUUID(),
-          rows: deps
+        const picked = await step("pick", () => {
+          const next = deps
             .db(plan.fips)
             .select({
               index: requests.recordIndex,
@@ -589,9 +587,21 @@ export function sourceWorker(
             )
             .orderBy(requests.nextRetryAt, requests.recordIndex)
             .limit(resolved.batchSize ?? TURN_ROWS)
-            .all()
-            .flatMap(({ index, due }) => ((due ?? 0) <= now ? index : [])),
-        }));
+            .all();
+          // New rows go alone. A site can hold the source at each failed row,
+          // and the run is only left for the next one once all were tried.
+          const fresh = catchingUp
+            ? []
+            : next.filter(({ due }) => due === null);
+          const rows = fresh.length
+            ? fresh
+            : next.filter(({ due }) => (due ?? 0) <= now);
+          return {
+            // Keeps each start apart from an earlier one of the same row.
+            turn: crypto.randomUUID(),
+            rows: rows.map(({ index }) => index),
+          };
+        });
         const waiting = picked.rows;
         let fetched = 0;
         let stopped: SiteStop | undefined;

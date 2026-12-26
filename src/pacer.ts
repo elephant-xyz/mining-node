@@ -351,9 +351,10 @@ type LocalSiteEntry = {
   pendingChallenge?: number;
   pendingGroups?: Map<string, number>;
   pendingPostChallenges?: Set<PendingPostChallenge>;
-  /** HTTP 403 answers since the last success, without those during a hold. */
+  /** Refusals since the last success, without answers to `outdated`. */
   refusals?: number;
-  refusedUntil?: number;
+  /** Requests that were under way when the last hold began. */
+  outdated?: Set<string>;
 };
 
 // One record can be off limits. This many refusals in a row, for any records,
@@ -627,27 +628,28 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
             turn.resolve(next);
           }
         },
-        async release(id, status, retryAfter) {
+        async release(id, answer, retryAfter) {
+          let status = answer === "refused" ? 500 : answer;
           if (status === 429 || (status === 503 && retryAfter))
             this.blocked = true;
           held.delete(id);
           const entry = sites.get(c.site);
           if (!entry?.state?.leases[id]) return;
           const now = Date.now();
-          // Requests that were under way when a hold began say nothing new.
-          const news = now >= (entry.refusedUntil ?? 0);
-          if (news && status >= 200 && status < 400) entry.refusals = 0;
-          if (status === 403) {
-            if (news) entry.refusals = (entry.refusals ?? 0) + 1;
-            const extra = (entry.refusals ?? 0) - REFUSALS;
-            if (!news || extra < 0) status = 500;
-            else {
-              const seconds = Math.min(86400, 900 * 2 ** extra);
-              entry.refusedUntil = now + seconds * 1000;
-              retryAfter = String(seconds);
-              console.warn(
-                `${c.site} refuses this node (HTTP 403): on hold for ${seconds / 60} minutes`,
-              );
+          if (!entry.outdated?.delete(id)) {
+            if (status >= 200 && status < 400) entry.refusals = 0;
+            if (answer === "refused") {
+              entry.refusals = (entry.refusals ?? 0) + 1;
+              const extra = entry.refusals - REFUSALS;
+              if (extra >= 0) {
+                const seconds = Math.min(86400, 900 * 2 ** extra);
+                status = 403;
+                retryAfter = String(seconds);
+                entry.outdated = new Set(Object.keys(entry.state.leases));
+                console.warn(
+                  `${c.site} refuses this node (HTTP 403): on hold for ${seconds / 60} minutes`,
+                );
+              }
             }
           }
           const group = c.pacing.group?.name;

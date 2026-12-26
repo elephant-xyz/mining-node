@@ -960,6 +960,32 @@ test("raising backfill.through parks older failed days, and lowering it brings t
   assert.equal(n.db.select().from(records).all().length, 4);
 });
 
+test("records that the site always refuses do not keep the next day waiting", async (t) => {
+  // The site is on hold after five refusals, then takes one request a time.
+  let asked = 5;
+  const refused = ["r1", "r2", "r3", "r4", "r5", "r6"];
+  const n = await dated(
+    t,
+    { "2026-12-03": refused, "2026-12-02": ["good"] },
+    { backfill },
+    async (row) => {
+      if (asked-- <= 0) return limited(1);
+      return idOf(row) === "good" ? { ok: true, report: {} } : broken;
+    },
+  );
+  // Five records, the sixth, one of them again, and then the next day.
+  for (let i = 0; i < 4; i++) {
+    await n.advance();
+    asked = 1;
+    n.h.advanceClock(100_000);
+  }
+  assert.equal(n.fetched.at(-1), "good");
+  assert.deepEqual(
+    (await n.status()).retries?.map((r) => r.date),
+    ["2026-12-03"],
+  );
+});
+
 const hopeless = {
   "holds the site": () => limited(1),
   "breaks the listing": () => ({ ok: true, report: { count: 1 } }),
