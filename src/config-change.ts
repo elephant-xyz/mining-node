@@ -71,8 +71,6 @@ import {
   type ConsumerStatus,
 } from "./input-state.ts";
 
-/** Marks a county whose rows are not all moved yet, beside its scripts' row. */
-const MOVING = "moving";
 /** Rows per transaction: other writers of the county wait while one runs. */
 const CHUNK = 250;
 
@@ -108,7 +106,13 @@ function versionsOf(
 
 type Move = { db: CountyDb; to: string; now: number; chunk: number };
 
-type SwitchInput = { root: string; plan: CountyPlan; previous?: CountyPlan };
+type SwitchInput = {
+  root: string;
+  plan: CountyPlan;
+  previous?: CountyPlan;
+  /** Moves all rows: another change was begun before and is not pinned. */
+  full?: boolean;
+};
 
 /**
  * Switches counties in the background, since a large one takes minutes. Each
@@ -124,6 +128,7 @@ export function configSwitcher(root: string) {
   return async (
     plan: CountyPlan,
     previous?: CountyPlan,
+    full?: boolean,
   ): Promise<CountyPlan | null> => {
     const { fips } = plan;
     if (!countyMigrated(root, fips)) return plan;
@@ -157,11 +162,11 @@ export function configSwitcher(root: string) {
           (t) => lastRow(db, t) <= CHUNK,
         );
         if (isSmall || !threadsMayWrite())
-          return await switchPlan(db, plan, previous);
+          return await switchPlan(db, plan, previous, full);
       } finally {
         db.$client.close();
       }
-      const switchCounty: SwitchInput = { root, plan, previous };
+      const switchCounty: SwitchInput = { root, plan, previous, full };
       const worker = new Worker(new URL(import.meta.url), {
         workerData: { switchCounty },
       });
@@ -209,11 +214,12 @@ export async function switchPlan(
   db: CountyDb,
   plan: CountyPlan,
   previous?: CountyPlan,
+  full?: boolean,
 ): Promise<CountyPlan> {
   // Every row is looked up by a random id, so the default 2 MB would read the
   // same pages from disk over and over. Gone when the caller closes `db`.
   db.run(sql`PRAGMA cache_size = -262144`);
-  if (!previous || !rowsCanStay(db, plan, previous)) {
+  if (!previous || full || !rowsCanStay(db, plan, previous)) {
     await adoptConfig(db, plan, previous);
     return plan;
   }
@@ -234,23 +240,8 @@ function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
   const { configCommit, scriptsCommit } = previous;
   // The first move after the migration is to the plan that is pinned already.
   if (plan.configCommit === configCommit && !scriptsCommit) return false;
-  if (
-    db.select().from(county).get()?.configCommit !== configCommit ||
-    db.select().from(sources).where(eq(sources.configCommit, MOVING)).get()
-  )
+  if (db.select().from(county).get()?.configCommit !== configCommit)
     return false;
-  // A move to other groups ended here, but was given up before it was pinned.
-  const joins = db
-    .select()
-    .from(datasets)
-    .where(eq(datasets.configCommit, configCommit))
-    .all();
-  for (const { datasetId, transforms } of joins)
-    if (
-      Object.hasOwn(previous.datasets, datasetId) &&
-      !isDeepStrictEqual(transforms, metaOf(previous, datasetId).transforms)
-    )
-      return false;
   const workOf = (p: CountyPlan) => [
     Object.fromEntries(
       Object.entries(p.sources).map(([id, { mode, host }]) => [
@@ -315,9 +306,6 @@ export async function adoptConfig(
   db.transaction((tx) => {
     tx.update(county).set({ configCommit: move.to }).run();
     setScripts(tx, plan);
-    tx.insert(sources)
-      .values({ sourceId: "", configCommit: MOVING, progress: {} })
-      .run();
   });
   // First, so that new outputs line up behind the ones that are there.
   for (const group of Object.keys(plan.publications))
@@ -329,7 +317,6 @@ export async function adoptConfig(
   // Rows that were under this version already did not move.
   if (previous && scriptsOf(previous) !== scriptsOf(plan))
     await tryStoppedAgain(db, plan);
-  db.transaction((tx) => setScripts(tx, plan));
   // Now it must stay: the caller goes on with the new version.
   await syncCountyDb(db);
 }
@@ -691,11 +678,6 @@ async function moveRequests(
   });
 }
 
-const metaOf = (plan: CountyPlan, datasetId: string) =>
-  datasetsForSource(plan, plan.datasets[datasetId].sources[0]).find(
-    (d) => d.datasetId === datasetId,
-  )!;
-
 async function moveJoin(
   move: Move,
   plan: CountyPlan,
@@ -712,7 +694,10 @@ async function moveJoin(
     .all();
   const current = continueFrom(rows, to, previous, (d) => d.updatedAt ?? 0);
   const from = current?.configCommit;
-  const meta = metaOf(plan, datasetId);
+  const meta = datasetsForSource(
+    plan,
+    plan.datasets[datasetId].sources[0],
+  ).find((d) => d.datasetId === datasetId)!;
   const ofDataset = eq(datasets.datasetId, datasetId);
   // First, so a page stored under this version meanwhile has every step.
   db.update(datasets)
@@ -885,10 +870,10 @@ async function moveOutputs(
 }
 
 if (!isMainThread && workerData?.switchCounty) {
-  const { root, plan, previous }: SwitchInput = workerData.switchCounty;
+  const { root, plan, previous, full }: SwitchInput = workerData.switchCounty;
   const db = openCountyDb(root, plan.fips);
   try {
-    parentPort!.postMessage(await switchPlan(db, plan, previous));
+    parentPort!.postMessage(await switchPlan(db, plan, previous, full));
   } finally {
     db.$client.close();
   }

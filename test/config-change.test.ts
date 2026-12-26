@@ -1004,9 +1004,9 @@ function crashesAfter(
   db: CountyDb,
   next: CountyPlan,
   before: CountyPlan,
-  change: (
-    ...args: Parameters<typeof adoptConfig>
-  ) => Promise<unknown> = adoptConfig,
+  change: (...args: [CountyDb, CountyPlan, CountyPlan]) => Promise<unknown> = (
+    ...args
+  ) => adoptConfig(...args, 1),
 ) {
   let left = writes;
   const crashing = new Proxy(db, {
@@ -1017,7 +1017,7 @@ function crashesAfter(
       return value.bind(target);
     },
   });
-  return change(crashing, next, before, 1).then(
+  return change(crashing, next, before).then(
     () => false,
     (e) => {
       assert.equal(e.message, "crash");
@@ -1093,7 +1093,7 @@ test("rows that a cut short move left behind are still moved, whatever comes nex
     const pinned = under(B, first);
     assert.equal(await crashesAfter(1, db, pinned, pinned, switchPlan), true);
 
-    const now = await switchPlan(db, next, pinned);
+    const now = await switchPlan(db, next, pinned, true);
 
     assert.equal(now.scriptsCommit, undefined);
     assert.equal(workUnder(db, next.configCommit).records.length, parcels);
@@ -1118,26 +1118,6 @@ test("the same scripts again, as after other settings, try nothing again", async
   assert.equal(
     db.$count(steps, eq(steps.status, "rejected")).sync(),
     db.$count(steps).sync(),
-  );
-});
-
-test("rows move if a change that was given up has left a join with other readers", async (t) => {
-  const fewer = everything(A);
-  const pinned: CountyPlan = {
-    ...fewer,
-    transforms: { ...fewer.transforms, loans: { dataset: "deeds" } },
-    publications: { ...fewer.publications, "Mortgage History": ["loans"] },
-  };
-  const db = await openTestCounty(t);
-  joinedCounty(db, [], { status: "running", job: freshJob }, pinned);
-  await adoptConfig(db, pinned);
-  await adoptConfig(db, fewer, pinned);
-
-  await switchPlan(db, { ...pinned, configCommit: B }, pinned);
-
-  assert.deepEqual(
-    workUnder(db, B).datasets[0]?.transforms.map((t) => t.transformId),
-    ["sales", "loans"],
   );
 });
 
@@ -1384,12 +1364,8 @@ async function settledNode(t: TestContext) {
   return node;
 }
 
-test("new scripts leave every row where it is and give failed work another try", async (t) => {
-  const { db, pass, plan } = await settledNode(t);
-  const before = workUnder(db, A);
-  plan(under(B));
-
-  // The release before could not go on from here after a rollback.
+/** A new release that the supervisor may still take back, until confirmed. */
+async function pendingRelease(t: TestContext) {
   const releases = await mkdtemp(join(tmpdir(), "releases-"));
   process.env.MINING_RELEASES = releases;
   t.after(() => {
@@ -1397,8 +1373,18 @@ test("new scripts leave every row where it is and give failed work another try",
     return rm(releases, { recursive: true });
   });
   await writeFile(join(releases, "pending"), "");
+  return () => rm(join(releases, "pending"));
+}
+
+test("new scripts leave every row where it is and give failed work another try", async (t) => {
+  const { db, pass, plan } = await settledNode(t);
+  const before = workUnder(db, A);
+  plan(under(B));
+
+  // The release before could not go on from here after a rollback.
+  const confirm = await pendingRelease(t);
   assert.match((await pass()).county!, /^switching/);
-  await rm(join(releases, "pending"));
+  await confirm();
   const { started, pinned } = await pass();
 
   const withNewScripts = { ...sacramento, scriptsCommit: B };
@@ -1421,6 +1407,17 @@ test("new scripts leave every row where it is and give failed work another try",
   // Work that still runs the old scripts is refused, also by the next change.
   assert.equal(isCurrentVersion(db, sacramento), false);
   assert.equal(isCurrentVersion(db, withNewScripts), true);
+});
+
+test("rows move after a change that was given up before it was pinned", async (t) => {
+  const { pass, plan, configure } = await settledNode(t);
+  const confirm = await pendingRelease(t);
+  plan(under(B));
+  await pass();
+  configure(3);
+  plan(under(C));
+  await confirm();
+  assert.deepEqual(versionsIn(await pass()), [C, undefined]);
 });
 
 test("rows move once the plan changes, and keep the version that made them", async (t) => {

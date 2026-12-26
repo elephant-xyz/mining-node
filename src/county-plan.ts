@@ -110,6 +110,8 @@ export type CountyPlan = {
 export type PinnedCountyPlan = {
   plan: CountyPlan;
   fingerprint: string;
+  /** Set if the rows may be half-way to another plan, and must all move. */
+  full?: boolean;
 };
 
 const hasDuplicates = (items: readonly string[]) =>

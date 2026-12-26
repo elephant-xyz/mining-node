@@ -1517,7 +1517,7 @@ export function services(
                 neverAdopted(databases, existing.plan),
               ))
             ) {
-              adopting = existing;
+              adopting = { ...existing, full: true };
               ctx.set("adopting:" + name, adopting);
             }
             let plan: CountyPlan | null =
@@ -1575,13 +1575,17 @@ export function services(
                   tryLater("plan error: " + planned.error.slice(0, 200));
                   continue;
                 }
-                adopting = { plan: planned.plan, fingerprint };
+                adopting = {
+                  plan: planned.plan,
+                  fingerprint,
+                  full: !!adopting,
+                };
                 ctx.set("adopting:" + name, adopting);
               }
-              const next = adopting.plan;
+              const { plan: next, full } = adopting;
               const switched = await ctx.run("switch:" + name, async () => {
                 try {
-                  const plan = await switchConfig(next, existing?.plan);
+                  const plan = await switchConfig(next, existing?.plan, full);
                   if (!plan) return { done: false };
                   const stayed = plan.configCommit !== next.configCommit;
                   // Asked again once this release stays: the one before it
