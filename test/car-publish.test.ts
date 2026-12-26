@@ -2072,6 +2072,36 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
   assert.equal((await run()).stage, "unchanged");
 });
 
+test("a last part without space for its tables keeps its CAR, and the next run only makes them and uploads", async (t) => {
+  const { cfg, seed, run, dir, inputs, uploads, faults } =
+    await makePublisher(t);
+  inParts(cfg, 15);
+  const names = ["100=one", "200=two", "300=thr"];
+  const zips: string[] = [];
+  for (const n of names) zips.push(await seed(n.slice(0, 3), n));
+  faults.fullAt = "export-tables";
+  const refused = await allParts(run);
+  assert.equal(refused.error, NO_ROOM);
+  assert.deepEqual(
+    inputs.map((part) => part.length),
+    [2, 1],
+  );
+  const { cid } = refused.lastBuild!;
+  assert.ok(zips.every((zip) => !existsSync(zip)));
+  assert.deepEqual(await carNames(dir), [cid]);
+  assert.equal(await readCar(dir, cid), names.join());
+  assert.deepEqual(uploads, []);
+
+  delete faults.fullAt;
+  const commands: string[] = [];
+  faults.before = async (command) => void commands.push(command);
+  const sent = await run();
+  assert.equal(sent.stage, "published", sent.error);
+  assert.equal(sent.pending!.cid, cid);
+  // Before the tables it checks the file that it is about to send.
+  assert.deepEqual(commands, ["validate", "export-tables", "upload", "upload"]);
+});
+
 test("a last part without its tables stops no later build if older CARs are kept", async (t) => {
   const { cfg, seed, run, dir, atlas, inputs, faults } = await makePublisher(t);
   await seed("100", "100=one");
