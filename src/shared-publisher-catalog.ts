@@ -802,7 +802,8 @@ export class SharedPublisherCatalog {
   /**
    * Makes a checked CAR on disk the original of all current records, except
    * the `missing` ones. From then on their ZIPs may go, and only this lists
-   * what the CAR contains. Returns the number of records in its attempt.
+   * what the CAR contains. The ZIPs of the `unproven` ones stay, as the CAR may
+   * lack them. Returns the number of records in its attempt.
    */
   async commitNewestCar(
     car: Omit<NewestCar, "uploadStarted">,
@@ -811,6 +812,7 @@ export class SharedPublisherCatalog {
     },
     createdAt: number,
     missing: ReadonlySet<string> = new Set(),
+    unproven: ReadonlySet<string> = new Set(),
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
     const before = inherit && this.readAttempt(inherit);
@@ -837,7 +839,7 @@ export class SharedPublisherCatalog {
           upload_started INTEGER NOT NULL DEFAULT 0
         );`);
       const take = this.db.prepare(
-        "INSERT OR IGNORE INTO car_inputs (id) VALUES (?)",
+        "INSERT OR IGNORE INTO car_inputs (id, has_zip) VALUES (?, ?)",
       );
       const list = this.db.prepare(
         "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
@@ -856,15 +858,17 @@ export class SharedPublisherCatalog {
         (rows) => {
           for (const { slot_id, work_id, published_work_id } of rows) {
             const deferred = work_id !== null && missing.has(work_id);
-            const isNew = work_id && !deferred && take.run(work_id).changes > 0;
+            const isNew =
+              work_id && !deferred && take.run(work_id, 1).changes > 0;
             // The first newest CAR has the published records from its base.
-            // Later ones cannot tell that of an output that was missing then.
+            // Later ones cannot tell, so there the ZIP stays. But no later
+            // build may put the old version over the new one in this CAR.
             if (
-              !inherit &&
               published_work_id &&
-              !missing.has(published_work_id)
+              !missing.has(published_work_id) &&
+              !(inherit && deferred)
             )
-              take.run(published_work_id);
+              take.run(published_work_id, inherit ? 0 : 1);
             // The rest of the list is that of the CAR before.
             const listed =
               isNew || !before
@@ -880,6 +884,10 @@ export class SharedPublisherCatalog {
       this.db.exec(
         "INSERT OR IGNORE INTO car_inputs (id) SELECT 'legacy/' || name FROM legacy_records",
       );
+      const keep = this.db.prepare(
+        "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
+      );
+      for (const id of unproven) keep.run(id);
       this.db
         .prepare(
           `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
@@ -1300,9 +1308,11 @@ export class SharedPublisherCatalog {
            SELECT cid, ROW_NUMBER() OVER (
              PARTITION BY cid IN (SELECT cid FROM cids)
              ORDER BY created_at DESC, rowid DESC) AS age FROM attempts
-         ) WHERE age > ?`,
+         ) WHERE age > ? AND cid IS NOT ?`,
       )
-      .all(MAX_RETAINED_ATTEMPTS) as { cid: string }[];
+      .all(MAX_RETAINED_ATTEMPTS, this.newestCar()?.cid ?? null) as {
+      cid: string;
+    }[];
     for (const { cid } of old) await this.clearAttempts({ cid });
   }
 

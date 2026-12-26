@@ -2181,6 +2181,22 @@ test("many parts do not push out the record list of a closed proposal that Atlas
   );
 });
 
+test("a clock that goes back does not cost the newest CAR its record list", async (t) => {
+  const { cfg, seed, run, dir } = await makePublisher(t);
+  inParts(cfg, 1);
+  const records = [1, 2, 3, 4, 5, 6, 7].map((i) => `${i}00=x`);
+  for (const r of records) await seed(r.slice(0, 3), r);
+  await run();
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  // Every CAR before was made at a later time than the next one.
+  db.exec(`CREATE TRIGGER later AFTER INSERT ON attempts
+           BEGIN UPDATE attempts SET created_at = created_at + 1000 WHERE cid <> NEW.cid; END`);
+  const s = await allParts(run);
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(listedIn(db, s.pending!.cid), records.map(sha256).sort());
+});
+
 test("in parts, the output that came last wins a record that two of them have", async (t) => {
   const { cfg, seed, run, dir } = await makePublisher(t);
   inParts(cfg, 1);
@@ -3120,6 +3136,50 @@ test("a left-out change stays if it was replaced while cleanup was off", async (
   Reflect.deleteProperty(p.cfg, "garbageCollection");
   const s = await p.run();
   assert.equal(s.stage, "unchanged", s.error);
+  assert.ok(existsSync(p.left));
+});
+
+test("an older version whose place in the CAR is not proven never replaces the newer one", async (t) => {
+  const p = await makePublisher(t);
+  const { cfg, seed, run, atlas, dir, report, repin } = p;
+  keepZips(cfg);
+  const old = await seed("100", "100=old");
+  const { pr } = (await run()).pending!;
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+  atlas.setPrStatus(pr, "merged");
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  await seed("100", "100=new");
+  await run();
+  await seed("200", "200=other");
+  atlas.setPrStatus((await run()).pending!.pr, "closed");
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  await seed("300", "300=third", undefined, "rewritten");
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  const records = ["100=new", "200=other", "300=third"];
+  assert.equal(await readCar(dir, s.pending!.cid), records.join());
+  assert.deepEqual(listedIn(db, s.pending!.cid), records.map(sha256).sort());
+  assert.ok(existsSync(old));
+});
+
+test("a ZIP that was not there when its CAR was checked stays if it comes back", async (t) => {
+  const p = await mergedWithoutChange(t);
+  delete p.faults.protect;
+  await rename(p.left, p.left + ".away");
+  await p.seed("400", "400=four");
+  const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  db.exec(`CREATE TRIGGER crash BEFORE INSERT ON attempts
+           BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await p.run()).error!, /crash/);
+  db.exec("DROP TRIGGER crash");
+  await rename(p.left + ".away", p.left);
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
   assert.ok(existsSync(p.left));
 });
 

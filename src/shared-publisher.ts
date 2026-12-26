@@ -2640,7 +2640,8 @@ export function sharedPublisher(deps: {
                   await verify(zip, entry.archive);
                   if (isRecheck) rechecked++;
                 } catch (error) {
-                  if (isRecheck && error instanceof MissingArtifact) return;
+                  if (isRecheck && error instanceof MissingArtifact)
+                    return void unproven.add(entry.workId);
                   if (mode === "changes" && error instanceof MissingArtifact)
                     throw new Blocked(
                       `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
@@ -2662,7 +2663,8 @@ export function sharedPublisher(deps: {
                   await verify(zip, rec);
                   if (isRecheck) rechecked++;
                 } catch (error) {
-                  if (isRecheck && error instanceof MissingArtifact) return;
+                  if (isRecheck && error instanceof MissingArtifact)
+                    return void unproven.add("legacy/" + name);
                   if (
                     error instanceof MissingArtifact ||
                     error instanceof ArtifactIntegrityError
@@ -2763,6 +2765,8 @@ export function sharedPublisher(deps: {
             !newest && meta.last && builds.isUnchecked(meta.last);
           const recheck = unchecked && cleanup;
           let rechecked = 0;
+          // Nothing proves that the CAR has these, so their ZIPs stay.
+          const unproven = new Set<string>();
           // The new ZIPs that are too much for this build. The next one takes them.
           let left: ReadonlySet<string> = new Set();
           // Its upload has started, so that file goes out as it is. Records
@@ -2947,7 +2951,6 @@ export function sharedPublisher(deps: {
               // The order matters: the CAR is on disk, then the catalog names it
               // as the original, and only then its ZIPs and older CARs go.
               if (!resend) {
-                const unproven = new Set<string>();
                 // The new version of a slot does not prove that the CAR has the
                 // old one, so a ZIP of that stays.
                 if (recheck)
@@ -2975,7 +2978,8 @@ export function sharedPublisher(deps: {
                     changedCount: summary.changedCount - left.size,
                   },
                   now,
-                  recheck ? unproven : left,
+                  left,
+                  unproven,
                 );
                 summary = { ...summary, totalRecords };
               }
