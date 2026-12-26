@@ -320,7 +320,7 @@ function expectedProgress(
     activePin: s.activePin,
     pinCursor: s.pinCursor,
     ingestedWorks: s.counts.ingestedWorks,
-    hasPending: Boolean(s.pending),
+    pendingPr: s.pending?.pr,
     hasLast: Boolean(s.last),
     publishedSlots: s.counts.publishedSlots,
     legacyRecords: s.counts.legacyRecords,
@@ -1055,6 +1055,19 @@ export function sharedPublisher(deps: {
     return begins;
   }
 
+  /** The Atlas page, asked again from GitHub itself if it does not list `cid`. */
+  async function atlasPage(
+    atlas: AtlasClient,
+    { publish, groupKey: gKey }: FencedAssignment,
+    path: string,
+    cid?: string,
+  ) {
+    const page = await atlas.page(publish.atlasRepo, path);
+    return !cid || page?.groups?.[gKey]?.cid === cid
+      ? page
+      : atlas.page(publish.atlasRepo, path, true);
+  }
+
   const isPendingAhead = (
     catalogPending: { pr: string; cid: string } | undefined,
     expected: { pr: string; cid: string },
@@ -1084,12 +1097,12 @@ export function sharedPublisher(deps: {
     publishedSlots?: number;
     activeSlots: number;
   }> {
-    const { county, groupKey: gKey, publish } = assignment;
+    const { county, groupKey: gKey } = assignment;
     const activeSlots = () => catalog.readMeta().activeSlots;
     const meta = catalog.readMeta();
     const page =
       prStatus === "merged"
-        ? await atlas.page(publish.atlasRepo, atlasPath)
+        ? await atlasPage(atlas, assignment, atlasPath, pendingRef.cid)
         : null;
     const liveCid = page?.groups?.[gKey]?.cid;
     if (
@@ -1190,6 +1203,7 @@ export function sharedPublisher(deps: {
       if (
         s.pending &&
         meta.pending?.cid !== s.pending.cid &&
+        (meta.pending || meta.last?.pr !== s.pending.pr) &&
         !isPendingAhead(meta.pending, s.pending, s.lastUpload?.cid)
       )
         throw new Blocked(
@@ -1201,8 +1215,8 @@ export function sharedPublisher(deps: {
         !(
           meta.last &&
           catalog.hasCid(s.last.cid) &&
-          (await liveAtlas().page(publish.atlasRepo, atlasPath))?.groups?.[gKey]
-            ?.cid === meta.last.cid
+          (await atlasPage(liveAtlas(), assignment, atlasPath, meta.last.cid))
+            ?.groups?.[gKey]?.cid === meta.last.cid
         )
       )
         throw new Blocked(
@@ -1298,8 +1312,18 @@ export function sharedPublisher(deps: {
           // A missing live CAR is already protected by CID. A damaged
           // cache still warrants suspending deletion until repaired.
           if (!path && !intact && (await isCached(last.cid))) return false;
-          const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
-          if (head?.groups?.[gKey]?.cid !== last.cid)
+          const head = await atlasPage(
+            liveAtlas(),
+            assignment,
+            atlasPath,
+            last.cid,
+          );
+          const listed = head?.groups?.[gKey]?.cid;
+          // An own proposal can have merged since. Its CAR stays as well.
+          if (
+            !listed ||
+            ![last.cid, meta.pending?.cid, ...attempts].includes(listed)
+          )
             throw new Blocked("Atlas no longer references the confirmed CAR");
           if (path) base = { cid: last.cid, path };
         }
@@ -2375,27 +2399,38 @@ export function sharedPublisher(deps: {
           );
           let { base } = pre;
           const { cleanup, storage, recovery } = pre;
-          const page = await atlas.page(publish.atlasRepo, atlasPath);
+          const page = await atlasPage(
+            atlas,
+            assignment,
+            atlasPath,
+            meta.last?.cid,
+          );
           const publishedCid = page?.groups?.[gKey]?.cid;
           // Other builds can take hours, and the settings can change meanwhile.
           await verifyBeforeSideEffect(assignment, !effectiveDryRun);
 
-          // If a prior unconfirmed proposal (without an open pending PR) already merged on Atlas,
-          // promote its exact snapshot into published before building the next CAR.
+          // If a prior proposal already merged on Atlas, promote its exact
+          // snapshot into published before building the next CAR. An open one
+          // can merge at any time while this group waits for its turn.
           let reconciledMerged:
             | { last?: SharedPublishLast; publishedSlots: number }
             | undefined;
           if (
             !effectiveDryRun &&
-            !meta.pending &&
             publishedCid &&
             publishedCid !== meta.last?.cid &&
-            catalog.readAttempt(publishedCid)
+            (publishedCid === meta.pending?.cid ||
+              catalog.readAttempt(publishedCid))
           ) {
-            reconciledMerged = await catalog.promoteAttemptToPublished(
-              publishedCid,
-              now,
-            );
+            const pr = meta.pending?.pr;
+            reconciledMerged =
+              publishedCid === meta.pending?.cid
+                ? await catalog.promotePendingToPublished(now, pr)
+                : await catalog.promoteAttemptToPublished(
+                    publishedCid,
+                    now,
+                    pr,
+                  );
             meta = catalog.readMeta();
             summary = await catalog.computeSnapshotSummary();
             if (
@@ -3022,14 +3057,23 @@ export function sharedPublisher(deps: {
       ctx.set("status", s);
       return { status: publicStatus(s), again: true };
     };
+    // A build notes a merge only when no proposal is left open.
+    const noteMerge = (merged: {
+      last?: SharedPublishLast;
+      publishedSlots: number;
+    }) => {
+      s.last = merged.last ?? s.last;
+      s.counts.publishedSlots = merged.publishedSlots;
+      delete s.pending;
+      s.counts.pendingSlots = 0;
+    };
     const finishWithoutUpload = (build: Exclude<Build, ReadyBuild>) => {
       if (build.action !== "empty" && "cid" in build && build.cid)
         s.lastBuild = buildProof(build);
       // Only the last CAR, with all new records, is uploaded.
       if (build.action === "part") return goOn(at);
       if (build.action === "recovered-published") {
-        s.last = build.last;
-        s.counts.publishedSlots = build.publishedSlots;
+        noteMerge(build);
         return succeed(ctx, s, "unchanged", at);
       }
       if ("pending" in build && build.pending) {
@@ -3042,10 +3086,7 @@ export function sharedPublisher(deps: {
       return finishWithoutUpload(buildStep);
 
     const saveBuild = (build: ReadyBuild) => {
-      if (build.reconciled?.last) {
-        s.last = build.reconciled.last;
-        s.counts.publishedSlots = build.reconciled.publishedSlots;
-      }
+      if (build.reconciled) noteMerge(build.reconciled);
       s.lastBuild = buildProof(build);
       s.buildBase = build.expectedAtlasCid ?? null;
     };
@@ -3248,7 +3289,12 @@ export function sharedPublisher(deps: {
       }
 
       if (identity) {
-        const current = await atlas.page(publish.atlasRepo, atlasPath);
+        const current = await atlasPage(
+          atlas,
+          assignment,
+          atlasPath,
+          ready.expectedAtlasCid,
+        );
         if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
           throw new Blocked(
             "Atlas baseline changed during upload; rebuild before proposing",

@@ -217,7 +217,8 @@ export type CountyPage = {
 // Reads a county's Atlas page and opens or updates its pull request (not
 // in a dry run).
 export type AtlasClient = {
-  page(repo: string, path: string): Promise<CountyPage | null>;
+  // The public copy can be minutes old; `fresh` asks GitHub itself.
+  page(repo: string, path: string, fresh?: boolean): Promise<CountyPage | null>;
   propose?(o: {
     repo: string;
     branch: string;
@@ -395,7 +396,10 @@ export function githubAtlas(
     return file && JSON.parse(Buffer.from(file.content, "base64").toString());
   }
   return {
-    page: (repo, path) => publicPage(repo, path, send),
+    page: async (repo, path, fresh) =>
+      fresh
+        ? ((await pageAt(repo, path, "main")) ?? null)
+        : publicPage(repo, path, send),
     async refresh({ repo, url, path, group, cid, verify }) {
       const pr = await pull(repo, url);
       const home: string | undefined = pr.head.repo?.full_name;

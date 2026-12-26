@@ -136,7 +136,7 @@ export type ExpectedCatalogProgress = {
   activePin?: string;
   pinCursor?: number;
   ingestedWorks?: number;
-  hasPending?: boolean;
+  pendingPr?: string;
   hasLast?: boolean;
   publishedSlots?: number;
   legacyRecords?: number;
@@ -253,7 +253,7 @@ export function hasExpectedProgress(
     expected.activePin !== undefined ||
     (expected.pinCursor ?? 0) > 0 ||
     (expected.ingestedWorks ?? 0) > 0 ||
-    expected.hasPending ||
+    expected.pendingPr ||
     expected.hasLast ||
     (expected.publishedSlots ?? 0) > 0 ||
     (expected.legacyRecords ?? 0) > 0,
@@ -1184,7 +1184,13 @@ export class SharedPublisherCatalog {
       throw new Blocked(
         `Catalog ingested count ${meta.ingestedWorks} is behind Restate count ${expected.ingestedWorks}; work directory may be missing or stale`,
       );
-    if (expected.hasPending && !expected.allowClearedPending && !meta.pending)
+    if (
+      expected.pendingPr &&
+      !expected.allowClearedPending &&
+      !meta.pending &&
+      // A build notes a merge here before Restate knows of it.
+      meta.last?.pr !== expected.pendingPr
+    )
       throw new Blocked(
         "Publisher catalog lost pending PR state tracked by Restate; restore work directory before continuing",
       );

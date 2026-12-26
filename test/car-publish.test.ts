@@ -2408,6 +2408,85 @@ test("a CAR that waited long for its upload takes the new records just before it
   assert.equal((await run()).stage, "unchanged");
 });
 
+/** A group on Atlas with 100, and an open proposal that adds 200. */
+async function openProposal(p: Awaited<ReturnType<typeof makePublisher>>) {
+  await p.seed("100", "100=one");
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "merged");
+  await p.seed("200", "200=two");
+  const s = await p.run();
+  assert.notEqual(s.last!.cid, s.pending!.cid);
+  return s.pending!;
+}
+
+for (const step of ["build-snapshot", "upload-artifacts"])
+  test(`a proposal that merges just before ${step} becomes the base of the next one`, async (t) => {
+    const p = await makePublisher(t);
+    const open = await openProposal(p);
+    await p.seed("300", "300=three");
+    let merged = false;
+    p.hooks.beforeRun = async (_service, _key, name) => {
+      if (name !== step || merged) return;
+      merged = true;
+      p.atlas.setPrStatus(open.pr, "merged");
+      await p.seed("400", "400=four");
+    };
+    slowUploads(t);
+    const s = await p.run();
+    assert.equal(s.stage, "published", s.error);
+    assert.deepEqual([s.last!.cid, s.last!.pr], [open.cid, open.pr]);
+    assert.notEqual(s.pending!.pr, open.pr);
+    assert.equal(
+      await readCar(p.dir, s.pending!.cid),
+      "100=one,200=two,300=three,400=four",
+    );
+  });
+
+test("a merge that only the catalog has noted does not stop the restarted upload", async (t) => {
+  const p = await makePublisher(t);
+  const open = await openProposal(p);
+  await p.seed("300", "300=three");
+  const resume = await crashedPass(p, "beforeRun", "upload-artifacts");
+  p.atlas.setPrStatus(open.pr, "merged");
+  await p.seed("400", "400=four");
+  slowUploads(t);
+  p.hooks.afterRun = (_service, _key, name) => {
+    if (name === "upload-artifacts") throw Error("stopped");
+  };
+  await assert.rejects(resume(), /stopped/);
+  delete p.hooks.afterRun;
+  const s = await resume();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.last!.cid, open.cid);
+  assert.equal(
+    await readCar(p.dir, s.pending!.cid),
+    "100=one,200=two,300=three,400=four",
+  );
+});
+
+test("an outdated copy of the Atlas page does not block the group, another publisher's CID does", async (t) => {
+  const { seed, run, atlas } = await makePublisher(t);
+  await seed("100", "100=one");
+  const first = (await run()).pending!;
+  atlas.setPrStatus(first.pr, "merged");
+  await run();
+  await seed("200", "200=two");
+  const second = (await run()).pending!;
+  const [path, old] = structuredClone([...atlas.pages][0]);
+  atlas.setPrStatus(second.pr, "merged");
+  await seed("300", "300=three");
+  const { page } = atlas.atlas;
+  atlas.atlas.page = async (repo, at, fresh) =>
+    fresh ? page(repo, at) : structuredClone(old);
+  const third = await run();
+  assert.equal(third.stage, "published", third.error);
+  assert.equal(third.last!.cid, second.cid);
+  atlas.pages.get(path)!.groups.county.cid = "other";
+  await seed("400", "400=four");
+  const blocked = await run();
+  assert.equal(blocked.stage, "blocked");
+  assert.equal(atlas.proposals.length, 3);
+});
+
 test("a CAR whose upload failed goes out unchanged, however long it waits", async (t) => {
   const { seed, run, network, inputs } = await makePublisher(t);
   await seed("100", "100=one");

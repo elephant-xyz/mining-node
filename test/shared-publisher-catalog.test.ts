@@ -320,7 +320,7 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
       activePin: COMMIT_A,
       pinCursor: 4,
       ingestedWorks: 4,
-      hasPending: true,
+      pendingPr: "https://github.com/o/atlas/pull/1",
     },
   }))!;
   const meta2 = cat2.readMeta();

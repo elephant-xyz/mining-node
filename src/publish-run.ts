@@ -84,7 +84,7 @@ export function atlasClient({
   dryRun,
   verificationId,
 }: NonNullable<County["publish"]>): AtlasClient {
-  if (dryRun) return { page: publicPage };
+  if (dryRun) return { page: (repo, path) => publicPage(repo, path) };
   const token = process.env.ATLAS_GITHUB_TOKEN;
   if (!token) throw new Blocked("ATLAS_GITHUB_TOKEN is not set");
   return githubAtlas(token, fetch, verificationId);
