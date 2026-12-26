@@ -52,6 +52,7 @@ import {
   noRoom,
   NO_ROOM,
   pinalPlanReport,
+  reconcile,
   tmpRoot,
   type HarnessHooks,
   stageUpdate,
@@ -321,7 +322,7 @@ async function makePublisher(
     report.publication_identities = fields ? { [group]: fields } : undefined;
     const generation = ++cfg.counties.pinal.generation;
     await writeOwner(ownerFile, "studio", generation);
-    await h.invoke("HarvestFleet", "studio", "reconcile");
+    await reconcile(h);
   };
   /** One that the county's rows move to. */
   const repin = async (commit: string, fields?: string[]) => {
@@ -329,7 +330,7 @@ async function makePublisher(
     listedUnder = commit;
     await newScripts(commit, fields);
   };
-  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await reconcile(h);
   const key = "04021~" + gKey;
   const run = (input: { dryRun?: boolean } = {}) =>
     h.invoke<SharedPublisherStatus>("SharedPublisher", key, "run", input);
@@ -2770,7 +2771,7 @@ test("a restarted upload that has to build after all waits for a place", async (
   await setTimeout(300);
   assert.deepEqual(p.inputs, [["100=one"]]);
   p.cfg.publishConcurrency = 1;
-  await p.h.invoke("HarvestFleet", "studio", "reconcile");
+  await reconcile(p.h);
   const s = await resumed;
   assert.equal(s.stage, "published", s.error);
   assert.deepEqual(p.inputs, [["100=one"], ["200=two"]]);
@@ -3916,7 +3917,7 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
     hooks,
   );
   t.after(() => runtime.close());
-  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await reconcile(h);
 
   const pub = ["SharedPublisher", "04021~county"] as const;
   const id = pub.join("::");
