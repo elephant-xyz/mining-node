@@ -4,17 +4,25 @@ process.env.UV_THREADPOOL_SIZE ||= "32";
 
 const [
   { dirname },
+  { sharesSqliteLocks },
   { bringDashboard },
   { installLauncher },
   { runtimePorts, start },
   { openSettings },
 ] = await Promise.all([
   import("node:path"),
+  import("./county-db.ts"),
   import("./dashboard.ts"),
   import("./launcher.ts"),
   import("./main.ts"),
   import("./settings.ts"),
 ]);
+if (sharesSqliteLocks())
+  console.warn(
+    `The SQLite of this Node.js (${process.execPath}) makes all threads wait for each other, which slows the node down. ` +
+      "Run it with the official build from https://nodejs.org. On an installed Mac this command switches to it: " +
+      "curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash",
+  );
 const config = process.env.MINING_CONFIG ?? "config.yaml";
 const app = await start({
   config,

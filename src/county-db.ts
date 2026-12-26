@@ -93,6 +93,26 @@ export function isWalResetSafe(version: string): boolean {
   );
 }
 
+/**
+ * Whether all threads share locks in this SQLite, although each has a database
+ * of its own: it counts every allocation or keeps one page cache for all. More
+ * threads then make the node slower. Homebrew's does both, Node.js's own none.
+ */
+export function sharesSqliteLocks(options = compileOptions()): boolean {
+  return (
+    !options.includes("DEFAULT_MEMSTATUS=0") ||
+    options.includes("ENABLE_MEMORY_MANAGEMENT")
+  );
+}
+
+function compileOptions(): string[] {
+  using client = new DatabaseSync(":memory:");
+  return client
+    .prepare("PRAGMA compile_options")
+    .all()
+    .map((row) => String(row.compile_options));
+}
+
 const countyDbPath = (root: string, fips: string) =>
   join(root, "counties", fips + ".sqlite");
 

@@ -32,13 +32,13 @@ You need a Mac, a GitHub account, and office or home internet (not a phone hotsp
 - **Incoming connections for `ipfs`.** With the firewall on, macOS may ask whether `ipfs` may accept incoming network connections. Click Allow. If "Block all incoming connections" is on, gateways cannot fetch what the node publishes; the installer warns about this.
 - **Staying awake.** A sleeping Mac stops mining. Keep it plugged in, and in System Settings > Battery > Options (or Energy) let it stay awake while the display is off.
 
-The node now runs in the background, starts again after every login and updates itself. You can close Terminal. Running the line from step 2 again only checks your GitHub sign-in.
+The node now runs in the background, starts again after every login and updates itself. You can close Terminal. Running the line from step 2 again only checks your GitHub sign-in and the node's Node.js.
 
 What the script does, in order:
 
 1. Installs Homebrew if it is missing.
 2. Installs the GitHub CLI if it is missing and runs `gh auth login` if you are not signed in. The node opens its Atlas pull requests with this login. Without write access to `elephant-xyz/atlas` it opens them from a fork in your account, so no access is needed; send your GitHub username to an Elephant admin, because Atlas merges automatically only from accounts it knows.
-3. Installs Node.js 24 and Kubo with Homebrew, and Restate Server 1.8.1 from its GitHub release after checking a pinned SHA-256.
+3. Installs Kubo with Homebrew, and Node.js 26.15.1 from nodejs.org and Restate Server 1.8.1 from its GitHub release after checking their pinned SHA-256. Node.js goes into the node's own folder, `~/.local/share/elephant-miner/node`. Homebrew's Node.js would work too, but in its SQLite all threads share locks, so the node gets slower with every county.
 4. Downloads the latest release, checks its signature against the key the node pins, installs it, and checks that the release's tag holds the same source.
 5. Names the node after the Mac plus a short code from its hardware ID, so the name is unique and survives a reinstall (set `ELEPHANT_NODE_ID` to choose it), writes `config.yaml` and runs `deploy/install-macos.sh`.
 
@@ -437,7 +437,7 @@ set -eu
 ATLAS_GITHUB_TOKEN=$(/opt/homebrew/bin/gh auth token --hostname github.com)
 export ATLAS_GITHUB_TOKEN
 export IPFS_API=http://127.0.0.1:5001
-exec /opt/homebrew/bin/node "$HOME/.local/share/elephant-miner/bin/supervisor.mjs"
+exec "$HOME/.local/share/elephant-miner/node/bin/node" "$HOME/.local/share/elephant-miner/bin/supervisor.mjs"
 ```
 
 Check the draft head's county page, retrieve the CAR and tables from an

@@ -3,14 +3,19 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/elephant-xyz/mining-node/main/deploy/install.sh | bash
 #
-# It installs what the node needs (Homebrew, the GitHub CLI, Node.js 24, Kubo
+# It installs what the node needs (Homebrew, the GitHub CLI, Node.js, Kubo
 # and Restate), signs in to GitHub, installs the latest signed release and
 # starts the node's launch agents. Running it again on an installed node only
-# checks the GitHub login: the node updates itself.
+# checks the GitHub login and that it runs on the official Node.js: the node
+# updates itself.
 set -euo pipefail
 
 REPO=elephant-xyz/mining-node
 ATLAS_REPO=elephant-xyz/atlas
+# As in https://nodejs.org/dist/v26.15.1/SHASUMS256.txt
+NODE_VERSION=26.15.1
+NODE_SHA256_ARM64=61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515
+NODE_SHA256_X64=e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32
 RESTATE_VERSION=1.8.1
 RESTATE_SHA256_AARCH64=e2ea3dce01140981fe4d15a09e53718681574d3a290f5566b1025b4a2696a3eb
 RESTATE_SHA256_X86_64=c6c079291b6171ff34358dd94b9315d5c374fc1e2ca96b62573caf8ac047e6c0
@@ -71,20 +76,77 @@ github_login() {
   fi
 }
 
-install_packages() {
-  local formula
-  for formula in node@24 kubo; do
-    if ! brew list --formula "$formula" >/dev/null 2>&1; then
-      say "Installing $formula"
-      brew install "$formula"
-    fi
-  done
-  # node@24 is keg-only: put it first so the node's agents run this Node.js.
-  PATH="$(brew --prefix node@24)/bin:$PATH"
+install_kubo() {
+  brew list --formula kubo >/dev/null 2>&1 && return
+  say "Installing Kubo"
+  brew install kubo
+}
+
+# The official build, not Homebrew's: in the SQLite of that one all threads
+# share locks, so every county makes the others slower.
+install_node() {
+  local arch sha file
+  if [ "$("$root/node/bin/node" --version 2>/dev/null)" != "v$NODE_VERSION" ]; then
+    case "$(uname -m)" in
+    arm64) arch=arm64 sha=$NODE_SHA256_ARM64 ;;
+    x86_64) arch=x64 sha=$NODE_SHA256_X64 ;;
+    *) fail "Unsupported processor $(uname -m)." ;;
+    esac
+    say "Installing Node.js $NODE_VERSION"
+    file="node-v$NODE_VERSION-darwin-$arch.tar.gz"
+    curl -fsSL -o "$tmp/$file" "https://nodejs.org/dist/v$NODE_VERSION/$file"
+    echo "$sha  $tmp/$file" | shasum -a 256 -c - >/dev/null ||
+      fail "The Node.js download does not match its checksum."
+    rm -rf "$root/node.new" "$root/node.old"
+    mkdir -p "$root/node.new"
+    tar -xzf "$tmp/$file" -C "$root/node.new" --strip-components 1
+    "$root/node.new/bin/node" --version >/dev/null || fail "Node.js does not run on this Mac."
+    # A node may run from the old one.
+    [ ! -e "$root/node" ] || mv "$root/node" "$root/node.old"
+    mv "$root/node.new" "$root/node"
+    rm -rf "$root/node.old"
+  fi
+  PATH="$root/node/bin:$PATH"
   export PATH
-  node -e 'const [a, b] = process.versions.node.split(".").map(Number);
-    process.exit(a > 24 || (a === 24 && b >= 10) ? 0 : 1)' ||
-    fail "Node.js 24.10 or later is needed. Run 'brew upgrade node@24', then run this again."
+}
+
+# Moves an installed node from a Node.js with shared locks (see install_node) to
+# the official one, from its next start. Everything else stays as it is.
+switch_node() {
+  local agent=xyz.elephant.miner.node script="$root/bin/start-node.sh"
+  local plist="$HOME/Library/LaunchAgents/$agent.plist" new="$root/node/bin/node"
+  local old text path
+  old=$(plutil -extract ProgramArguments.0 raw -o - "$plist") || return 0
+  if [ "$old" = /bin/bash ]; then
+    [ "$(plutil -extract ProgramArguments.1 raw -o - "$plist")" = "$script" ] || return 0
+    old=$(sed -n 's/^exec "\(.*\)" ".*\/supervisor\.mjs"$/\1/p' "$script")
+  fi
+  # Anything else is a program of the operator's own.
+  [[ $old == */node ]] || return 0
+  # As sharesSqliteLocks() in src/county-db.ts.
+  "$old" -e 'const { DatabaseSync } = require("node:sqlite");
+    const options = new DatabaseSync(":memory:").prepare("PRAGMA compile_options")
+      .all().map((row) => row.compile_options);
+    process.exit(!options.includes("DEFAULT_MEMSTATUS=0") ||
+      options.includes("ENABLE_MEMORY_MANAGEMENT") ? 0 : 1);' >/dev/null 2>&1 || return 0
+  install_node
+  path=$(plutil -extract EnvironmentVariables.PATH raw -o - "$plist") || path=/usr/bin:/bin
+  cp -p "$plist" "$plist.new"
+  plutil -replace EnvironmentVariables.PATH -string "$root/node/bin:$path" "$plist.new"
+  if [ "$(plutil -extract ProgramArguments.0 raw -o - "$plist")" = "$old" ]; then
+    # Not -replace: in a list that inserts.
+    plutil -remove ProgramArguments.0 "$plist.new"
+    plutil -insert ProgramArguments.0 -string "$new" "$plist.new"
+  else
+    text=$(cat "$script")
+    printf '%s\n' "${text/"$old"/$new}" >"$script.new"
+    chmod 700 "$script.new"
+    mv "$script.new" "$script"
+  fi
+  plutil -lint "$plist.new" >/dev/null
+  mv "$plist.new" "$plist"
+  echo "The node uses the official Node.js from its next start. To restart it now:"
+  echo "  launchctl bootout gui/$(id -u)/$agent; until launchctl bootstrap gui/$(id -u) \"$plist\" 2>/dev/null; do sleep 1; done"
 }
 
 install_restate() {
@@ -193,12 +255,14 @@ main() {
   if [ -e "$HOME/Library/LaunchAgents/xyz.elephant.miner.node.plist" ]; then
     say "The mining node is already installed"
     echo "It updates itself from signed releases. Check it with: $root/bin/elephant-miner status"
+    switch_node
     # A release from before this command only prints its usage.
     "$root/bin/elephant-miner" dashboard 2>/dev/null || true
     return
   fi
-  install_packages
+  install_kubo
   mkdir -p "$root/bin"
+  install_node
   install_restate
 
   say "Installing the latest signed release"

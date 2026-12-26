@@ -71,6 +71,16 @@ Restate polls the application feed every 15 minutes when running under the super
 
 Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `pending` and `rejected` files. The latter two files only exist during an upgrade or after a failure.
 
+## Node.js
+
+A release does not contain Node.js. Up to December 2026 the installer took Homebrew's, whose SQLite makes all threads wait for each other. A node that runs on it says so in its log at each start. To switch, run the [install command](../README.md) again. On an installed node it:
+
+1. downloads the official build into `~/.local/share/elephant-miner/node` and checks its SHA-256,
+2. puts its path into the node's launch agent, or into `bin/start-node.sh` if the agent starts that,
+3. prints the command that restarts the node. Until then, or until the next login, the node runs on as before.
+
+Downloads, databases, settings and Restate data stay where they are. An agent that starts the node with a script of its own is left alone: change the path to Node.js there. Homebrew's Node.js stays installed. To go back, put its path in the same place and restart the node.
+
 ## Settings files
 
 The first start of a version with the [`elephant-miner` command](../README.md#settings-files-and-commands) moves an installation that has all counties in `config.yaml`. It needs no edit, and the same counties go on with the same settings:
