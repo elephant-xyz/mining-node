@@ -53,6 +53,7 @@ import {
   type RecordValidatedOutputInput,
 } from "../src/publication-handoff.ts";
 import { countyCommand } from "../src/county-cli.ts";
+import { platformCheckId, platformFeed } from "../src/updates.ts";
 import { countOutputs } from "../src/shared-publisher.ts";
 import { canonicalCounty } from "../src/fips.ts";
 import { DECIMAL_GB } from "../src/disk-pressure.ts";
@@ -1497,3 +1498,36 @@ export async function changeCounties(
 /** The settings a node runs on. */
 export const appliedSettings = async (config: string) =>
   (await openSettings(config)).load();
+
+/** Stages a release, and says whether the node now stops for it. */
+export async function stageUpdate(
+  t: TestContext,
+  { root, h }: { root: string; h: ReturnType<typeof createRuntimeHarness> },
+) {
+  const { send } = process;
+  process.send = () => true;
+  process.env.MINING_RELEASES = join(root, "releases");
+  t.after(() => {
+    process.send = send;
+    delete process.env.MINING_RELEASES;
+  });
+  h.stores.set(
+    "NodeUpdater::studio",
+    new Map([
+      [
+        "platform",
+        {
+          result: "staged",
+          version: "9.9.9",
+          checkedAt: Date.now(),
+          checkId: platformCheckId(platformFeed()!),
+        },
+      ],
+    ]),
+  );
+  return async () => {
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    const status = h.stores.get("HarvestFleet::studio")!.get("status");
+    return Boolean((status as { draining?: boolean }).draining);
+  };
+}

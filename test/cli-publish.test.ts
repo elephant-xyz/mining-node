@@ -34,6 +34,7 @@ import {
   noRoom,
   createRuntimeHarness,
   HOURLY_LIVE,
+  stageUpdate,
   listedZips,
   type ServiceDef,
 } from "./shared-input-harness.ts";
@@ -349,6 +350,9 @@ test("single-group publishers take turns to upload and build in the meantime", a
     await t.waitFor(() => assert.equal(uploads.length, done), soon);
     await wait(30);
     assert.equal(uploads.length, done);
+    // The file of an upload that is cut would have to be built again.
+    if (done === 3)
+      assert.equal(await (await stageUpdate(t, { root, h }))(), false);
     uploads[done - 1]();
   }
   await runs;

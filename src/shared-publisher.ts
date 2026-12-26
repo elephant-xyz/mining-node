@@ -129,6 +129,15 @@ const MAX_INGEST_STEPS_PER_TURN = 4;
 const MAX_BACKOFF_MS = 86400000;
 // A CAR that waited this long for its upload takes the new records first.
 const UPDATE_WAITING_MS = 3600_000;
+// An update may cut an upload that is not older. It starts over after it, so
+// each file is cut only once.
+const MAY_CUT_MS = 30 * 60_000;
+
+/**
+ * The publishers with a call that has begun and not ended, and until when an
+ * update may cut each one.
+ */
+export type PublishersAtWork = Map<string, number>;
 
 export const sharedPublisherKey = publicationHandoffKey;
 
@@ -658,8 +667,7 @@ export function sharedPublisher(deps: {
   mayPackCars?: () => boolean;
   /** Whether an update waits, so that no publish or compaction may begin. */
   updating?: () => boolean;
-  /** The publishers with a call that has begun and not ended. */
-  atWork?: Set<string>;
+  atWork?: PublishersAtWork;
   done?: (ctx: r.ObjectContext, result: SharedPublishCompletion) => void;
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
@@ -989,11 +997,12 @@ export function sharedPublisher(deps: {
       if (!byHand && deps.updating?.()) return false;
       if (!deps.countyDbs.migrated(fips)) return false;
       // At once, so that no update can miss it.
-      deps.atWork?.add(ctx.key);
+      deps.atWork?.set(ctx.key, 0);
       return true;
     });
-    // A repeated call does not run the step above again.
-    if (begins) deps.atWork?.add(ctx.key);
+    // A repeated call does not run the step above again. It can join an upload
+    // that has begun.
+    if (begins && !deps.atWork?.has(ctx.key)) deps.atWork?.set(ctx.key, 0);
     return begins;
   }
 
@@ -3114,8 +3123,11 @@ export function sharedPublisher(deps: {
     if (abortedPreUpload) return abortedPreUpload;
 
     // Step 5: Upload CAR + tables and persist CID history before proposal.
-    const uploadStep = await step("upload-artifacts", () =>
-      runUploadLimited(buildStep.car, async () => {
+    const uploadStep = await step("upload-artifacts", () => {
+      // Only a CAR in the catalog can go again without its build.
+      if (buildStep.newest) deps.atWork?.set(ctx.key, Infinity);
+      return runUploadLimited(buildStep.car, async () => {
+        deps.atWork?.set(ctx.key, 0);
         // After a restart the files in out/ may belong to another build.
         const filesReady = call.steps.has("build-snapshot");
         let update: Build | undefined;
@@ -3176,6 +3188,11 @@ export function sharedPublisher(deps: {
               beforeUpload: async () => {
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
                 if (!ready.newest) return;
+                // The tables come second, when the CAR is there.
+                const again =
+                  catalog.hasCid(ready.cid) ||
+                  catalog.newestCar()?.uploadStarted;
+                deps.atWork?.set(ctx.key, again ? 0 : Date.now() + MAY_CUT_MS);
                 await catalog.startUpload(ready.cid);
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
               },
@@ -3194,8 +3211,8 @@ export function sharedPublisher(deps: {
           if (!progress || deps.stopping?.aborted) throw e;
           return { ...classifyStepError(e), update, progress };
         }
-      }),
-    );
+      });
+    });
     const { update, progress } =
       "progress" in uploadStep ? uploadStep : { update: undefined };
     if (progress) {
