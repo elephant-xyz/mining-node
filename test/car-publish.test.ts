@@ -2480,7 +2480,7 @@ test("an outdated copy of the Atlas page does not block the group", async (t) =>
 for (const full of [false, true])
   test(`another publisher's CID is not replaced ${full ? "by a full build" : "by a CAR"}, also if only GitHub itself lists it yet`, async (t) => {
     const p = await makePublisher(t);
-    if (full) p.report.publication_identities = undefined;
+    if (full) await p.repin(COMMIT_B);
     const open = await openProposal(p);
     const [path, old] = structuredClone([...p.atlas.pages][0]);
     p.atlas.setPrStatus(open.pr, "merged");
@@ -2494,6 +2494,22 @@ for (const full of [false, true])
     assert.match(s.error!, /baseline changed/);
     assert.equal(p.atlas.proposals.length, 2);
   });
+
+test("a foreign group that only GitHub itself lists yet stops the first CAR", async (t) => {
+  const p = await makePublisher(t);
+  const foreign = {
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: { county: { cid: "other", schema: "schema", tables: "tables" } },
+  };
+  p.atlas.atlas.page = async (_repo, _path, fresh) =>
+    fresh ? structuredClone(foreign) : null;
+  const zip = await p.seed("100", "100=one");
+  assert.match((await p.run()).error!, /set publish.allowReplace/);
+  assert.ok(existsSync(zip));
+  assert.deepEqual(p.inputs, []);
+});
 
 test("a CAR whose upload failed goes out unchanged, however long it waits", async (t) => {
   const { seed, run, network, inputs } = await makePublisher(t);

@@ -1055,7 +1055,7 @@ export function sharedPublisher(deps: {
     return begins;
   }
 
-  /** The Atlas page, asked again from GitHub itself if it does not list `cid`. */
+  /** The Atlas page, asked again from GitHub itself unless it lists `cid`. */
   async function atlasPage(
     atlas: AtlasClient,
     { publish, groupKey: gKey }: FencedAssignment,
@@ -1063,7 +1063,7 @@ export function sharedPublisher(deps: {
     cid: string | undefined,
   ) {
     const page = await atlas.page(publish.atlasRepo, path);
-    return page?.groups?.[gKey]?.cid === cid
+    return cid && page?.groups?.[gKey]?.cid === cid
       ? page
       : atlas.page(publish.atlasRepo, path, true);
   }
