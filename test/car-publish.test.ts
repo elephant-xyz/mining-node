@@ -637,6 +637,49 @@ const noSpace = {
   },
 };
 
+test("a retry runs under the schedule it failed under, and a changed one decides anew", async (t) => {
+  const { seed, h, cfg, faults, inputs } = await makePublisher(t);
+  const nudge = async () => {
+    await h.invoke("SharedPublisher", "04021~county", "nudge", {});
+    return h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      "04021~county",
+      "status",
+      {},
+    );
+  };
+  const publish = cfg.counties.pinal.publish!;
+  const hourly = publish.schedule;
+  await seed("100", "100=one");
+  await nudge();
+  faults.crashAt = "hash";
+  let builds = 0;
+  faults.before = async (command) => {
+    if (command === "hash") builds++;
+  };
+  h.advanceClock(3600_000);
+  const failed = await nudge();
+  assert.equal(failed.stage, "failed");
+  const wait = failed.nextRetryAt! - failed.updatedAt!;
+  assert.ok(wait < 3600_000);
+  h.advanceClock(wait);
+  const again = await nudge();
+  assert.equal(again.stage, "failed");
+  assert.equal(builds, 2, "the schedule is the same");
+  assert.ok(again.nextRetryAt! < again.updatedAt! + 2 * 3600_000);
+
+  publish.schedule = { ...hourly!, cron: "0 0 1 1 *" } as typeof hourly;
+  h.advanceClock(2 * 3600_000);
+  const held = await nudge();
+  assert.equal(builds, 2, "on hold");
+  assert.equal(held.nextRetryAt, undefined);
+
+  publish.schedule = hourly;
+  delete faults.crashAt;
+  assert.equal((await nudge()).stage, "published");
+  assert.deepEqual(inputs, [["100=one"]]);
+});
+
 for (const step of ["hash", "hash+", "export-tables"])
   test(`a build refused for lack of space at ${step} keeps every file and succeeds in the next hourly run`, async (t) => {
     const { dir, seed, run, h, atlas, faults, inputs, uploads, mined } =
@@ -3405,6 +3448,39 @@ test("a call that meets the work of a killed one tries again soon and counts no 
   p.h.advanceClock(60000);
   await p.h.invoke("SharedPublisher", "04021~county", "nudge", retry.input);
   assert.equal(p.uploads.length, 2);
+});
+
+test("a new schedule ends the wait for a busy lock, also after the county had two entries", async (t) => {
+  const p = await heldPublish(t, "validate");
+  p.drop();
+  assert.equal((await p.call("other")).stage, "building");
+  const nudge = async () => {
+    await p.h.invoke("SharedPublisher", "04021~county", "nudge", {});
+    return p.h.stores
+      .get("SharedPublisher::04021~county")!
+      .get("status") as Record<string, unknown>;
+  };
+  const { counties } = p.cfg;
+  counties.twin = { ...counties.pinal, fips: "04021" };
+  assert.equal((await nudge()).stage, "blocked");
+  delete counties.twin;
+  assert.equal((await nudge()).stage, "building");
+
+  counties.pinal.publish!.schedule = { cron: "0 0 1 1 *", timeZone: "UTC" };
+  p.h.advanceClock(60000);
+  const held = await nudge();
+  assert.equal(held.stage, "idle");
+  for (const key of [
+    "error",
+    "errorPin",
+    "retryAttempt",
+    "nextRetryAt",
+    "retrySchedule",
+  ])
+    assert.equal(held[key], undefined, key);
+  const ended = p.step("afterRun", "build-snapshot");
+  p.release();
+  await ended;
 });
 
 test("a killed call does not upload the files of the call after it", async (t) => {
