@@ -8,12 +8,12 @@ import {
   Worker,
   workerData,
 } from "node:worker_threads";
-import { answerOf, DURABLE, rowsAside } from "./county-db.ts";
 import {
   ArtifactIntegrityError,
   MissingArtifact,
   retireAdoptedZip,
 } from "./artifact-store.ts";
+import { answerOf, DURABLE, rowsAside } from "./county-db.ts";
 import { Blocked, NoSpace } from "./mortgage-publish.ts";
 import type { ValidatedOutputRecord } from "./publication-handoff.ts";
 import {
@@ -609,11 +609,7 @@ export class SharedPublisherCatalog {
     if (!thread) return;
     await this.writing?.catch(() => {});
     try {
-      const { error } = await thread.ask({
-        work,
-        method: "close",
-        args: [],
-      });
+      const { error } = await thread.ask({ work, method: "close", args: [] });
       if (!error && idleWriters.length < IDLE_WRITERS)
         return void idleWriters.push(thread);
     } catch {}
