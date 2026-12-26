@@ -124,8 +124,7 @@ function sortRetries(p: SourceProgress, through = ""): SourceProgress {
   const old = (r: Retry) => r.date < through && r.run.includes("-backfill-");
   // An older release that replays a turn saves the two apart.
   const all = [...(p.retries ?? []), ...(p.parked ?? [])].sort(
-    (a, b) =>
-      (a.heldAt ?? 0) - (b.heldAt ?? 0) || b.date.localeCompare(a.date),
+    (a, b) => (a.heldAt ?? 0) - (b.heldAt ?? 0) || b.date.localeCompare(a.date),
   );
   const parked = all.filter(old);
   const retries = all.filter((r) => !old(r));
