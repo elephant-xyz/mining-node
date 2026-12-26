@@ -975,6 +975,13 @@ test("stops when new outputs took the places of lost ones", async (t) => {
   assert.match(sameCount.error ?? "", /lost outputs/);
 
   await add("400");
+  // A newer version of it that was not taken either is no excuse.
+  await seedValidatedOutput({
+    root,
+    runId: "run-3",
+    recordKey: "300",
+    payload: "parcel-300-v2",
+  });
   const more = await run();
   assert.equal(more.stage, "blocked");
   assert.equal(more.pinCursor, 2);

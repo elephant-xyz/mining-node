@@ -466,7 +466,6 @@ async function countKeptOutputs(
 ) {
   // Can be ahead of Restate's cursor, if the node stopped in between.
   const { pinCursor } = catalog.readMeta();
-  const listed = outputsOf(group, plan.configCommit);
   const total = countOutputs(listDb(), group, plan.configCommit);
   if (total < pinCursor)
     throw lostOutputs(
@@ -1345,7 +1344,8 @@ export function sharedPublisher(deps: {
 
   /**
    * Where a turn stopped with more to take. If the next one goes on there in
-   * the same process, no taken output can have been lost in between.
+   * the same process, no taken output can have been lost in between: a copy of
+   * a county database is only restored while the node is stopped.
    */
   const ended = new Map<string, number>();
 
