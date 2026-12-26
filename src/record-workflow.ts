@@ -95,8 +95,11 @@ type WorkflowInput = FeederInput & {
 export type TransformLimiter = {
   /** Ending `signal` gives up a place in the queue, not a running `fn`. */
   run: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
-  /** Called within `run`: lets the next one start while `fn` runs. */
-  outside: <T>(fn: () => Promise<T>) => Promise<T>;
+  /**
+   * Called within `run`: lets the next one start while `fn` runs. If heavy work
+   * follows, it then waits for a place again, before all others.
+   */
+  outside: <T>(fn: () => Promise<T>, heavyNext?: boolean) => Promise<T>;
   setLimit: (next: number | null) => void;
   /** Runs that are active or wait. */
   size: () => number;
@@ -145,11 +148,17 @@ export function createTransformLimiter(
         drain();
       }
     },
-    outside: async <T>(fn: () => Promise<T>): Promise<T> => {
+    outside: async <T>(fn: () => Promise<T>, heavyNext = false): Promise<T> => {
       active--;
       drain();
       try {
-        return await fn();
+        const result = await fn();
+        if (heavyNext && limit !== null && active >= limit) {
+          await new Promise<void>((resolve) => waiters.unshift(resolve));
+          // `drain` has counted it.
+          active--;
+        }
+        return result;
       } finally {
         // May exceed the limit until the caller ends, so only light work may
         // follow. Waiting for a place would hold finished uploads back.

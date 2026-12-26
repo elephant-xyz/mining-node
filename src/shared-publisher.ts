@@ -276,11 +276,22 @@ type StepFailure = {
   /** Busy: the lock is taken, mostly by a killed call. Nothing has failed. */
   kind: "aborted" | "blocked" | "failed" | "busy";
   error: string;
+  /** The CAR that had replaced its ZIPs by then. */
+  built?: SharedPublishBuild;
 };
 
 class AssignmentAborted extends Error {}
+class StoppedAfterBuild extends Error {
+  readonly built: SharedPublishBuild;
+  constructor(cause: unknown, built: SharedPublishBuild) {
+    super("Stopped after the build", { cause });
+    this.built = built;
+  }
+}
 
 function classifyStepError(e: unknown): StepFailure {
+  if (e instanceof StoppedAfterBuild)
+    return { ...classifyStepError(e.cause), built: e.built };
   if (e instanceof AssignmentAborted)
     return { ok: false, kind: "aborted", error: e.message };
   if (e instanceof Blocked)
@@ -640,7 +651,7 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   /** Gives the place of a build to the next one while `fn` runs. */
-  outsidePublish?: <T>(fn: () => Promise<T>) => Promise<T>;
+  outsidePublish?: <T>(fn: () => Promise<T>, heavyNext: boolean) => Promise<T>;
   limitUpload?: LimitUpload;
   /** The node goes down: no command starts any more, and no step fails. */
   stopping?: AbortSignal;
@@ -810,6 +821,7 @@ export function sharedPublisher(deps: {
     at: number,
     options?: { updateAttempt?: boolean; scheduleRetry?: boolean },
   ): { status: SharedPublisherStatus; again: boolean } {
+    if (failure.built) s.lastBuild = failure.built;
     if (failure.kind === "aborted") {
       s.stage = "idle";
       s.updatedAt = at;
@@ -2361,9 +2373,10 @@ export function sharedPublisher(deps: {
       type Run = <T>(fn: () => Promise<T>) => Promise<T>;
       const here: Run = (fn) => fn();
       const limit: Run = limited ? runPublishLimited : here;
-      const outside: Run =
-        (limited && pre.cleanup && deps.outsidePublish) || here;
+      const outside = (limited && pre.cleanup && deps.outsidePublish) || here;
       return limit(() => {
+        // From when the catalog names it as the newest CAR.
+        let newestBuild: SharedPublishBuild | undefined;
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
@@ -2772,14 +2785,9 @@ export function sharedPublisher(deps: {
           const runBuild = async () => {
             if (resend) {
               await link(base!.path, recovery.previousOutput);
-              const exported = await exportGroupCar({
-                ...target,
-                car: recovery.previousOutput,
-              });
-              if (exported.entry.cid !== newest.cid)
-                throw Error("export-tables changed the newest CAR root");
               return {
-                ...exported,
+                car: recovery.previousOutput,
+                cid: newest.cid,
                 records: newest.records,
                 delta: undefined,
               };
@@ -2823,15 +2831,25 @@ export function sharedPublisher(deps: {
               groupDir,
             });
           };
-          const { car, tablesDir, updated, entry, records, delta } =
-            await runBuild().catch(async (error) => {
-              // Until the next run its files would only take more space. The
-              // CARs that count are in cars/ by now.
-              if (error instanceof NoSpace)
-                for (const dir of [out, groupDir])
-                  await removeTree(dir).catch(() => {});
-              throw error;
-            });
+          const clearIfFull = async (error: unknown) => {
+            // Until the next run its files would only take more space. The
+            // CARs that count are in cars/ by now.
+            if (error instanceof NoSpace)
+              for (const dir of [out, groupDir])
+                await removeTree(dir).catch(() => {});
+            throw error;
+          };
+          const built = await runBuild().catch(clearIfFull);
+          const { car, records, delta } = built;
+          const exportTables = () =>
+            exportGroupCar({ ...target, car, cid: built.cid }).catch(
+              clearIfFull,
+            );
+          // Tables take time and space, so if the CAR replaces its ZIPs, those
+          // are deleted before. After a stop in between, the next run makes the
+          // tables from the newest CAR.
+          let exported = adopt ? undefined : await exportTables();
+          const cid = exported?.entry.cid ?? built.cid!;
           // New versions of an output are normal. But if two outputs share a
           // record with different facts, the later one replaces it here too.
           if (delta?.updated && base && base.cid !== publishedCid)
@@ -2843,15 +2861,17 @@ export function sharedPublisher(deps: {
           if (base?.rebuilt && base.cid === baseCid)
             await cacheCandidate(work, base.path, baseCid, pinned);
           if (identity && !effectiveDryRun && !resend) {
-            await cacheCandidate(work, car, entry.cid, "validated-build");
+            await cacheCandidate(work, car, cid, "validated-build");
             await builds.record(
-              entry.cid,
+              cid,
               summary.snapshotHash,
               // After a recheck, only the newest CAR says which ZIPs may go.
               !left.size && (!unchecked || (!!recheck && !adopt)),
               !unchecked,
             );
           }
+          // An older file does not have everything up to the cursor.
+          const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           // Takes longer than the build itself and needs hardly any CPU.
           await outside(async () => {
             if (cleanup) await removeTree(groupDir);
@@ -2868,14 +2888,14 @@ export function sharedPublisher(deps: {
                 // Its attempt can have records of an earlier configuration too.
                 const totalRecords = await catalog.commitNewestCar(
                   {
-                    cid: entry.cid,
+                    cid,
                     records: records!,
                     // Without its records, only the named CID may be replaced.
                     atlasCid: replaced ? null : (publishedCid ?? null),
                   },
                   {
                     // A part is no snapshot of the catalog.
-                    snapshotHash: left.size ? entry.cid : summary.snapshotHash,
+                    snapshotHash: left.size ? cid : summary.snapshotHash,
                     configCommit: plan.configCommit,
                     slotCount: left.size ? null : summary.totalRecords,
                     changedCount: summary.changedCount - left.size,
@@ -2886,6 +2906,16 @@ export function sharedPublisher(deps: {
                 );
                 summary = { ...summary, totalRecords };
               }
+              newestBuild = {
+                cid,
+                // Like a part: a dry run takes a snapshot for one with tables.
+                snapshotHash: cid,
+                slots: summary.totalRecords,
+                records,
+                at: now,
+                configCommit: plan.configCommit,
+                pinCursor,
+              };
               if (cleanup)
                 await reclaim(
                   catalog,
@@ -2896,19 +2926,19 @@ export function sharedPublisher(deps: {
                   async () => true,
                 );
             }
-          });
+          }, !exported && !left.size);
           if (left.size)
             return {
               ok: true as const,
               action: "part" as const,
               carRecords: records,
               records: summary.totalRecords,
-              snapshotHash: entry.cid,
-              cid: entry.cid,
+              snapshotHash: cid,
+              cid,
               cliVersion: version,
             };
-          // An older file does not have everything up to the cursor.
-          const pinCursor = waiting && changes ? 0 : meta.pinCursor;
+          exported ??= await exportTables();
+          const { tablesDir, updated, entry } = exported;
           const producers = [...(plan.publications[publicationGroup] ?? [])]
             .sort()
             .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
@@ -2986,9 +3016,15 @@ export function sharedPublisher(deps: {
           };
         };
         return openCatalog(expectedProgress(s), (catalog) =>
-          build(catalog).finally(() =>
-            rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
-          ),
+          build(catalog)
+            .catch((e) => {
+              throw newestBuild && !deps.stopping?.aborted
+                ? new StoppedAfterBuild(e, newestBuild)
+                : e;
+            })
+            .finally(() =>
+              rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
+            ),
         );
       });
     };
