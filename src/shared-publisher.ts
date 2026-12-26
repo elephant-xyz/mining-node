@@ -2323,7 +2323,7 @@ export function sharedPublisher(deps: {
         last: recovered.last,
       };
     };
-    const buildSnapshot = async (limited = true) => {
+    const buildSnapshot = async (limited = true, inParts = true) => {
       const live = await verifyBeforeSideEffect(assignment, !effectiveDryRun);
       const atlas = getAtlas(publish, effectiveDryRun);
       const pre = await openCatalog(expectedProgress(s), async (catalog) => {
@@ -2654,7 +2654,6 @@ export function sharedPublisher(deps: {
             );
             await catalog.forEachLegacyRecord(
               async (name, rec) => {
-                if (left.has("legacy/" + name)) return;
                 const zip = join(groupDir, `l-${name}`);
                 try {
                   await materializeAdoptedZip(work, name, zip, rec, {
@@ -2875,8 +2874,8 @@ export function sharedPublisher(deps: {
               };
             }
             // Only if this CAR replaces its ZIPs does a part free their space.
-            if (adopt && cleanup && !recheck && !base?.rebuilt)
-              left = await catalog.inputsBeyond(
+            if (inParts && adopt && cleanup && !recheck && !base?.rebuilt)
+              left = await catalog.worksBeyond(
                 await buildInputBytes(
                   work,
                   recovery.minFreeBytes,
@@ -2966,7 +2965,7 @@ export function sharedPublisher(deps: {
                     // A part is no snapshot of the catalog.
                     snapshotHash: left.size ? entry.cid : summary.snapshotHash,
                     configCommit: plan.configCommit,
-                    slotCount: summary.totalRecords - left.size,
+                    slotCount: left.size ? null : summary.totalRecords,
                     changedCount: summary.changedCount - left.size,
                   },
                   now,
@@ -2989,6 +2988,10 @@ export function sharedPublisher(deps: {
             return {
               ok: true as const,
               action: "part" as const,
+              carRecords: records,
+              records: summary.totalRecords,
+              snapshotHash: entry.cid,
+              cid: entry.cid,
               cliVersion: version,
             };
           // An older file does not have everything up to the cursor.
@@ -3010,7 +3013,7 @@ export function sharedPublisher(deps: {
             totalRecords: records ?? summary.totalRecords,
             // Not for a CAR that started from an unpublished one.
             deltaNote:
-              delta && (!base || base.cid === publishedCid)
+              delta && (!base || base.rebuilt || base.cid === publishedCid)
                 ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
                 : `${summary.changedCount} added or updated`,
             previousCid: meta.last?.cid,
@@ -3121,10 +3124,10 @@ export function sharedPublisher(deps: {
       return { status: publicStatus(s), again: true };
     };
     const finishWithoutUpload = (build: Exclude<Build, ReadyBuild>) => {
-      // Only the last CAR, with all new records, is uploaded.
-      if (build.action === "part") return goOn(at);
       if (build.action !== "empty" && "cid" in build && build.cid)
         s.lastBuild = buildProof(build);
+      // Only the last CAR, with all new records, is uploaded.
+      if (build.action === "part") return goOn(at);
       if (build.action === "recovered-published") {
         s.last = build.last;
         s.counts.publishedSlots = build.publishedSlots;
@@ -3217,7 +3220,8 @@ export function sharedPublisher(deps: {
             );
             // ponytail: the lane stands still while this builds. Let the next
             // in line build during the upload before it if that costs too much.
-            if (mayBuild) update = await buildSnapshot();
+            // Not in parts: with more to come each time it would never go out.
+            if (mayBuild) update = await buildSnapshot(true, false);
             // With nothing new it only exports the tables of the finished CAR
             // again. That needs no place among the builds, which can be taken
             // for an hour.

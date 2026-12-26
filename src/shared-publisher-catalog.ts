@@ -160,7 +160,8 @@ type CatalogOp =
     }
   | {
       kind: "snapshot-attempt";
-      meta: AttemptMeta;
+      /** Without a count, that of the listed records is taken. */
+      meta: Omit<AttemptMeta, "slotCount"> & { slotCount: number | null };
       createdAt: number;
       /** The attempt whose records are in this CAR too. */
       inherit?: string;
@@ -764,41 +765,38 @@ export class SharedPublisherCatalog {
   }
 
   /**
-   * The inputs that do not fit into `bytes`. Those that came first go in first,
-   * so a later record replaces an earlier one, as between two builds. One
+   * The outputs that do not fit into `bytes`. Those that came first go in first,
+   * so a later one replaces an earlier one, as between two builds. The order of
+   * adopted records is not known, so all of them go in at once. One input
    * always fits.
    */
-  async inputsBeyond(
+  async worksBeyond(
     bytes: number,
     mode: "changes" | "effective",
   ): Promise<ReadonlySet<string>> {
     const beyond = new Set<string>();
     if (bytes === Infinity) return beyond;
     const { slot, legacy } = this.inputsOf(mode);
-    const inputs: { id: string; bytes: number; age: number }[] = [];
-    // Adopted records are older than all others.
-    for (const page of [
-      `SELECT name AS key, 'legacy/' || name AS id, bytes, 0 AS age
-       FROM legacy_records WHERE name > ? AND ${legacy} ORDER BY name LIMIT ?`,
-      `SELECT s.slot_id AS key, w.work_id AS id, w.archive_bytes AS bytes, w.rowid AS age
+    let taken = this.db
+      .prepare(
+        `SELECT TOTAL(bytes) AS bytes FROM legacy_records WHERE ${legacy}`,
+      )
+      .get()!.bytes as number;
+    const works: { id: string; bytes: number; age: number }[] = [];
+    await this.forEachKeysetChunk<(typeof works)[number] & { slot_id: string }>(
+      `SELECT s.slot_id, w.work_id AS id, w.archive_bytes AS bytes, w.rowid AS age
        FROM slots s JOIN works w ON w.work_id = ${CURRENT}
        WHERE s.slot_id > ? AND ${slot} ORDER BY s.slot_id LIMIT ?`,
-    ])
-      await this.forEachKeysetChunk<(typeof inputs)[number] & { key: string }>(
-        page,
-        "",
-        READ_CHUNK_SIZE,
-        (row) => row.key,
-        (rows) => {
-          for (const { id, bytes, age } of rows)
-            inputs.push({ id, bytes, age });
-        },
-      );
-    inputs.sort((a, b) => a.age - b.age);
-    let room = bytes;
-    for (const [i, input] of inputs.entries()) {
-      room -= input.bytes;
-      if (i && room < 0) beyond.add(input.id);
+      "",
+      READ_CHUNK_SIZE,
+      (row) => row.slot_id,
+      (rows) => {
+        works.push(...rows);
+      },
+    );
+    for (const work of works.sort((a, b) => a.age - b.age)) {
+      if (taken && taken + work.bytes > bytes) beyond.add(work.id);
+      taken += work.bytes;
     }
     return beyond;
   }
@@ -810,7 +808,9 @@ export class SharedPublisherCatalog {
    */
   async commitNewestCar(
     car: Omit<NewestCar, "uploadStarted">,
-    snapshot: Omit<AttemptMeta, "cid">,
+    snapshot: Omit<AttemptMeta, "cid" | "slotCount"> & {
+      slotCount: number | null;
+    },
     createdAt: number,
     missing: ReadonlySet<string> = new Set(),
   ): Promise<number> {
@@ -860,13 +860,9 @@ export class SharedPublisherCatalog {
               if (id && !missing.has(id)) take.run(id);
         },
       );
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO car_inputs (id)
-           SELECT 'legacy/' || name FROM legacy_records
-           WHERE 'legacy/' || name NOT IN (SELECT value FROM json_each(?))`,
-        )
-        .run(JSON.stringify([...missing]));
+      this.db.exec(
+        "INSERT OR IGNORE INTO car_inputs (id) SELECT 'legacy/' || name FROM legacy_records",
+      );
       this.db
         .prepare(
           `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
@@ -1547,10 +1543,9 @@ export class SharedPublisherCatalog {
       }
 
       case "snapshot-attempt": {
-        const taken = (id: string) =>
-          `(SELECT c.id FROM car_inputs c WHERE c.id = ${id})`;
-        const inCar = ["staged", "pending", "published"].map((state) =>
-          taken(`${state}_work_id`),
+        const inCar = ["staged", "pending", "published"].map(
+          (state) =>
+            `(SELECT c.id FROM car_inputs c WHERE c.id = s.${state}_work_id)`,
         );
         const insAttemptSlot = this.db.prepare(
           "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
@@ -1600,8 +1595,7 @@ export class SharedPublisherCatalog {
             .run(op.meta.cid);
           this.db
             .prepare(
-              `INSERT INTO attempt_legacy (cid, name) SELECT ?, name FROM legacy_records
-               ${op.newest ? `WHERE ${taken("'legacy/' || name")} IS NOT NULL` : ""}`,
+              "INSERT INTO attempt_legacy (cid, name) SELECT ?, name FROM legacy_records",
             )
             .run(op.meta.cid);
           this.db

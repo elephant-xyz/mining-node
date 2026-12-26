@@ -2001,33 +2001,93 @@ test("a build that stops between two parts goes on with the rest", async (t) => 
   assert.equal((await run()).last!.slotCount, 4);
 });
 
-test("a part goes out only with what it has if a new version makes no more records", async (t) => {
-  const { cfg, seed, run, repin, report, dir, atlas, inputs, faults } =
-    await makePublisher(t);
-  const old = await Promise.all(
-    ["100", "200", "300"].map((key) => seed(key, key + "=old")),
-  );
-  atlas.setPrStatus((await run()).pending!.pr, "merged");
-  await run();
-  assert.ok(old.every((zip) => !existsSync(zip)));
-  inParts(cfg, 15);
-  const names = ["100=new", "200=new", "300=new", "400=new"];
-  const zips = await Promise.all(names.map((n) => seed(n.slice(0, 3), n)));
-  inputs.length = 0;
-  faults.before = async (command) => {
-    if (command === "hash" && inputs.length) throw Error("crash");
+for (const first of [true, false])
+  test(`${first ? "the first" : "a"} part goes out only with what it has if a new version makes no more records`, async (t) => {
+    const { cfg, seed, run, repin, report, dir, atlas, inputs, faults } =
+      await makePublisher(t);
+    // Until ZIPs may go, no CAR replaces them.
+    if (first) keepZips(cfg);
+    const old = await Promise.all(
+      ["100", "200", "300"].map((key) => seed(key, key + "=old")),
+    );
+    atlas.setPrStatus((await run()).pending!.pr, "merged");
+    await run();
+    assert.ok(old.every((zip) => existsSync(zip) === first));
+    Reflect.deleteProperty(cfg, "garbageCollection");
+    inParts(cfg, 15);
+    const names = ["100=new", "200=new", "300=new", "400=new"];
+    const zips = await Promise.all(names.map((n) => seed(n.slice(0, 3), n)));
+    inputs.length = 0;
+    faults.before = async (command) => {
+      if (command === "hash" && inputs.length) throw Error("crash");
+    };
+    assert.match((await allParts(run)).error!, /crash/);
+    faults.before = undefined;
+    report.transforms = { rewritten: { dataset: "parcels" } };
+    report.publications = { County: ["rewritten"] };
+    await repin(COMMIT_B, ["parcel_identifier"]);
+    const sent = await run();
+    const inCar = (await readCar(dir, sent.pending!.cid)).split(",");
+    assert.equal(inCar.filter((s) => s.endsWith("=new")).length, 2);
+    assert.equal(sent.pending!.slotCount, inCar.length);
+    // What did not get into the CAR is still there.
+    assert.equal(zips.filter((zip) => existsSync(zip)).length, 2);
+  });
+
+test("adopted records go into the first part together", async (t) => {
+  const { root, cfg, seed, run, inputs } = await makePublisher(t);
+  const legacy = join(root, "publish-runs", "pinal", "county", "validated");
+  await mkdir(legacy, { recursive: true });
+  const adopted = ["100=one", "200=two", "300=three"];
+  for (const [i, record] of adopted.entries())
+    await writeFile(join(legacy, `run-000${i}.zip`), record);
+  await seed("400", "400=four");
+  await seed("500", "500=five");
+  inParts(cfg, 1);
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.deepEqual(inputs, [adopted, ["400=four"], ["500=five"]]);
+});
+
+test("many parts after a CAR that never went out do not block the group", async (t) => {
+  const { cfg, seed, run, hooks, inputs, uploads } = await makePublisher(t);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 3 },
+      diskPressure: { enabled: true, criticalWatermarkGB: 10 },
+    },
+  });
+  await seed("100", "100=one");
+  hooks.beforeRun = (_service, _key, name) => {
+    if (name === "upload-artifacts") throw Error("stopped");
   };
-  assert.match((await allParts(run)).error!, /crash/);
-  faults.before = undefined;
-  report.transforms = { rewritten: { dataset: "parcels" } };
-  report.publications = { County: ["rewritten"] };
-  await repin(COMMIT_B, ["parcel_identifier"]);
-  const sent = await run();
-  const inCar = (await readCar(dir, sent.pending!.cid)).split(",");
-  assert.equal(inCar.filter((s) => s.endsWith("=new")).length, 2);
-  assert.equal(sent.pending!.slotCount, inCar.length);
-  // What did not get into the CAR is still there.
-  assert.equal(zips.filter((zip) => existsSync(zip)).length, 2);
+  await run().catch(() => {});
+  delete hooks.beforeRun;
+  assert.equal(uploads.length, 0);
+  inParts(cfg, 1);
+  for (let i = 0; i < 7; i++) await seed(`${200 + i}`, `${200 + i}=x`);
+  const done = await allParts(run);
+  assert.equal(done.stage, "published", done.error);
+  assert.equal(inputs.length, 8);
+  assert.equal(done.pending!.slotCount, 8);
+});
+
+test("a CAR that waited for its upload takes all new records at once", async (t) => {
+  const { cfg, seed, run, hooks, inputs, uploads } = await makePublisher(t);
+  inParts(cfg, 1);
+  await seed("100", "100=one");
+  hooks.beforeRun = async (_service, _key, name) => {
+    if (name !== "upload-artifacts") return;
+    await seed("200", "200=two");
+    await seed("300", "300=three");
+  };
+  slowUploads(t);
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  assert.deepEqual(inputs, [["100=one"], ["200=two", "300=three"]]);
+  assert.equal(uploads.length, 2);
 });
 
 test("many parts do not push out the record list of a closed proposal that Atlas takes after all", async (t) => {
