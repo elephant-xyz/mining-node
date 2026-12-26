@@ -1208,15 +1208,22 @@ const joinOfScripts = joinWith();
 type Setup = Awaited<ReturnType<typeof setup>>;
 
 /** One record per parcel, all steps there, every source read, no files left. */
-function assertJoinedOnce(s: Setup, count: number) {
-  assert.equal(s.dataset().configCommit, COMMIT_B);
-  assert.equal(s.dataset().status, "completed");
-  assert.equal(s.dataset().job?.phase, "done");
+function assertStoredOnce(s: Setup, count: number, version: string) {
+  const { status, configCommit, job } = s.dataset();
+  assert.deepEqual(
+    [status, configCommit, job?.phase],
+    ["completed", version, "done"],
+  );
   const joined = s.joined();
   assert.deepEqual(joined.map((r) => r.recordKey).sort(), parcels(count));
-  for (const record of joined) {
+  for (const record of joined) assert.ok(zipOf(s, record));
+  assert.equal(s.deleted().length, count, "the permits, once each");
+}
+
+function assertJoinedOnce(s: Setup, count: number) {
+  assertStoredOnce(s, count, COMMIT_B);
+  for (const record of s.joined()) {
     assert.equal(record.configCommit, COMMIT_B);
-    assert.ok(zipOf(s, record));
     assert.deepEqual(
       s
         .stepsOf(record.archiveId)
@@ -1232,7 +1239,6 @@ function assertJoinedOnce(s: Setup, count: number) {
   for (const source of ["assessor", "permits"])
     for (const { archiveId } of s.sourceRecords(source))
       assert.equal(s.assembleStep(archiveId).status, "completed");
-  assert.equal(s.deleted().length, count, "the permits, once each");
   const work = join(s.root, "assembly-work", "12057");
   for (const commit of [COMMIT_A, COMMIT_B])
     assert.deepEqual(
@@ -1354,20 +1360,7 @@ test("a join that stopped for good goes on after a configuration change", async 
 });
 
 function assertGoneOn(s: Setup, count: number, joins: number) {
-  const { status, configCommit, job } = s.dataset();
-  assert.deepEqual(
-    [status, configCommit, job?.phase],
-    ["completed", COMMIT_A, "done"],
-  );
-  assert.deepEqual(
-    s
-      .joined()
-      .map((r) => r.recordKey)
-      .sort(),
-    parcels(count),
-  );
-  for (const record of s.joined()) assert.ok(zipOf(s, record));
-  assert.equal(s.deleted().length, count, "the permits, once each");
+  assertStoredOnce(s, count, COMMIT_A);
   assert.equal(s.node.joins, joins);
 }
 
