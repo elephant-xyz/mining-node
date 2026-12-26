@@ -117,24 +117,32 @@ install_node() {
 switch_node() {
   local agent=xyz.elephant.miner.node script="$root/bin/start-node.sh"
   local plist="$HOME/Library/LaunchAgents/$agent.plist" new="$root/node/bin/node"
-  local supervisor="$root/bin/supervisor.mjs" old rest text from to path
+  local supervisor="$root/bin/supervisor.mjs" old rest text from to path gh
+  # One that was switched before: only see that its Node.js is there.
+  if grep -qsF "$new" "$plist" "$script"; then
+    install_node
+    return
+  fi
   value() { plutil -extract "$1" raw -o - "$plist" 2>/dev/null; }
   ! value Program >/dev/null && ! value ProgramArguments.2 >/dev/null || return 0
   path=$(value EnvironmentVariables.PATH) || return 0
   old=$(value ProgramArguments.0) || return 0
   rest=$(value ProgramArguments.1) || return 0
   if [ "$old" = /bin/bash ] && [ "$rest" = "$script" ]; then
-    # As install-macos.sh writes it, with any path to gh and to Node.js.
     text=$(cat "$script")
-    [[ $text == '#!/bin/bash
-# Gives the node the GitHub CLI'"'"'s login for its Atlas pull requests.
-if [ -z "${ATLAS_GITHUB_TOKEN:-}" ] && token=$("'*'" auth token --hostname github.com 2>/dev/null); then
-  export ATLAS_GITHUB_TOKEN="$token"
-fi
-exec "'*"\" \"$supervisor\"" ]] || return 0
     from=$(tail -n 1 "$script")
     old=${from#exec \"}
     old=${old%%\"*}
+    gh=$(sed -n 3p "$script")
+    gh=${gh#*\$(\"}
+    gh=${gh%%\"*}
+    # Exactly as install-macos.sh writes it.
+    [ "$text" = "#!/bin/bash
+# Gives the node the GitHub CLI's login for its Atlas pull requests.
+if [ -z \"\${ATLAS_GITHUB_TOKEN:-}\" ] && token=\$(\"$gh\" auth token --hostname github.com 2>/dev/null); then
+  export ATLAS_GITHUB_TOKEN=\"\$token\"
+fi
+exec \"$old\" \"$supervisor\"" ] || return 0
   elif [ "$rest" != "$supervisor" ]; then
     return 0
   fi

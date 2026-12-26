@@ -79,7 +79,7 @@ A release does not contain Node.js. Up to December 2026 the installer took Homeb
 2. puts it into `bin/start-node.sh`, or into the node's launch agent if that starts Node.js directly: the path to run and, first in `PATH`, its folder,
 3. prints the command that restarts the node. Until then, or until the next login, the node runs on as before.
 
-Downloads, databases, settings and Restate data stay where they are. An agent that the installer did not write is left alone: change the path to Node.js there. Before the switch there is no `./node/bin/node`: in commands that name it, use `$(brew --prefix node@24)/bin/node`.
+Downloads, databases, settings and Restate data stay where they are. An agent or start script that differs from what the installer writes is left alone: change the path to Node.js there. An agent made by hand is switched only if it runs `node` with `bin/supervisor.mjs` and nothing else. Before the switch there is no `./node/bin/node`: in commands that name it, use `$(brew --prefix node@24)/bin/node`.
 
 Homebrew's Node.js stays installed. To go back, restore both in the same place and restart the node.
 

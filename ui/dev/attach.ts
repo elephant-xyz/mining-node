@@ -54,7 +54,7 @@ execFileSync(
 const port = 20_000 + Math.floor(Math.random() * 20_000);
 // The remote server dies with its input, so a lost connection leaves nothing.
 const script = `
-for node in ${values.node ?? NODES}; do command -v "$node" >/dev/null && break; done
+for node in ${values.node ? `"${values.node}"` : NODES}; do command -v "$node" >/dev/null && break; done
 DASHBOARD_READ_ONLY=true DASHBOARD_PUBLIC_PORT=0 DASHBOARD_PORT=${port} \
 DASHBOARD_DATA=${folder}/data DASHBOARD_VERSION=attached-${Date.now().toString(36)} \
 nice -n 10 "$node" ${folder}/dist/server/main.js </dev/null & pid=$!

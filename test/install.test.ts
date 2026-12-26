@@ -381,8 +381,10 @@ for (const start of ["directly", "through the start script"])
         node,
         script(`[ "$1" = --version ] && echo v${version} || exit 3`),
       );
+      await rm(join(root, "node"));
       assert.equal(installer(home, "switch_node"), "");
       assert.deepEqual(await read(), switched);
+      assert.equal(await readlink(join(root, "node")), "node-v" + version);
     },
   );
 
@@ -402,10 +404,6 @@ test(
     await mkdir(join(home, "own"));
     for (const path of [own, node])
       await executable(path, script('touch "$HOME/started"'));
-    await executable(
-      startNode,
-      script(`readonly PATH\nexec "${node}" "${supervisor}"`),
-    );
     for (const agent of [
       { ProgramArguments: ["/bin/bash", own] },
       { ProgramArguments: [own] },
@@ -413,9 +411,19 @@ test(
       { ProgramArguments: [node, "/custom/entry.js"] },
       { ProgramArguments: [node, supervisor, "--more"] },
       { Program: own, ProgramArguments: [node, supervisor] },
-      { ProgramArguments: ["/bin/bash", startNode] },
+      { ProgramArguments: ["/bin/bash", startNode], script: "readonly PATH\n" },
+      { ProgramArguments: ["/bin/bash", startNode], option: " --more" },
       {},
-    ]) {
+    ] as { script?: string; option?: string }[]) {
+      // The installer's own, except for one detail.
+      const text = `#!/bin/bash
+# Gives the node the GitHub CLI's login for its Atlas pull requests.
+if [ -z "\${ATLAS_GITHUB_TOKEN:-}" ] && token=$("/gh" auth token --hostname github.com 2>/dev/null); then
+  export ATLAS_GITHUB_TOKEN="$token"
+fi
+${agent.script ?? ""}exec "${node}"${agent.option ?? ""} "${supervisor}"
+`;
+      await writeFile(startNode, text);
       execFileSync("/usr/bin/plutil", ["-convert", "xml1", "-o", plist, "-"], {
         input: JSON.stringify({
           EnvironmentVariables: { PATH: "/usr/bin:/bin" },
@@ -425,6 +433,7 @@ test(
       const before = await readFile(plist, "utf8");
       installer(home, "switch_node");
       assert.equal(await readFile(plist, "utf8"), before);
+      assert.equal(await readFile(startNode, "utf8"), text);
     }
     assert.equal(await fetched(), "");
     await assert.rejects(readFile(join(home, "started")), /ENOENT/);
