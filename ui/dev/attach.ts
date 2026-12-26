@@ -13,12 +13,12 @@ const { values, positionals } = parseArgs({
   options: {
     port: { type: "string", default: "18888" },
     name: { type: "string", default: "attach" },
-    node: {
-      type: "string",
-      default: "$HOME/.local/share/elephant-miner/node/bin/node",
-    },
+    node: { type: "string" },
   },
 });
+// The installation's own, or Homebrew's on one from before it had that.
+const NODES =
+  '"$HOME/.local/share/elephant-miner/node/bin/node" /opt/homebrew/opt/node@24/bin/node /usr/local/opt/node@24/bin/node /opt/homebrew/bin/node';
 const [host] = positionals;
 if (!host || !/^\d+$/.test(values.port) || !/^[a-z0-9-]+$/.test(values.name))
   throw Error("Usage: node dev/attach.ts <ssh host> [--port N] [--name slug]");
@@ -54,7 +54,7 @@ execFileSync(
 const port = 20_000 + Math.floor(Math.random() * 20_000);
 // The remote server dies with its input, so a lost connection leaves nothing.
 const script = `
-node="${values.node}"; [ -x "$node" ] || node=/opt/homebrew/bin/node
+for node in ${values.node ?? NODES}; do command -v "$node" >/dev/null && break; done
 DASHBOARD_READ_ONLY=true DASHBOARD_PUBLIC_PORT=0 DASHBOARD_PORT=${port} \
 DASHBOARD_DATA=${folder}/data DASHBOARD_VERSION=attached-${Date.now().toString(36)} \
 nice -n 10 "$node" ${folder}/dist/server/main.js </dev/null & pid=$!

@@ -86,7 +86,8 @@ install_kubo() {
 # share locks, so every county makes the others slower.
 install_node() {
   local arch sha file dir="$root/node-v$NODE_VERSION"
-  if ! "$dir/bin/node" --version >/dev/null 2>&1; then
+  # It gets this name once it is complete, and stays: a node may run from it.
+  if [ ! -x "$dir/bin/node" ]; then
     case "$(uname -m)" in
     arm64) arch=arm64 sha=$NODE_SHA256_ARM64 ;;
     x86_64) arch=x64 sha=$NODE_SHA256_X64 ;;
@@ -119,14 +120,21 @@ switch_node() {
   local supervisor="$root/bin/supervisor.mjs" old rest text from to path
   value() { plutil -extract "$1" raw -o - "$plist" 2>/dev/null; }
   ! value Program >/dev/null && ! value ProgramArguments.2 >/dev/null || return 0
+  path=$(value EnvironmentVariables.PATH) || return 0
   old=$(value ProgramArguments.0) || return 0
   rest=$(value ProgramArguments.1) || return 0
   if [ "$old" = /bin/bash ] && [ "$rest" = "$script" ]; then
+    # As install-macos.sh writes it, with any path to gh and to Node.js.
     text=$(cat "$script")
+    [[ $text == '#!/bin/bash
+# Gives the node the GitHub CLI'"'"'s login for its Atlas pull requests.
+if [ -z "${ATLAS_GITHUB_TOKEN:-}" ] && token=$("'*'" auth token --hostname github.com 2>/dev/null); then
+  export ATLAS_GITHUB_TOKEN="$token"
+fi
+exec "'*"\" \"$supervisor\"" ]] || return 0
     from=$(tail -n 1 "$script")
     old=${from#exec \"}
     old=${old%%\"*}
-    [ "$from" = "exec \"$old\" \"$supervisor\"" ] || return 0
   elif [ "$rest" != "$supervisor" ]; then
     return 0
   fi
@@ -148,7 +156,6 @@ exec \"$new\" \"$supervisor\""
     mv "$script.new" "$script"
   else
     cp -p "$plist" "$plist.new"
-    path=$(value EnvironmentVariables.PATH) || path=/usr/bin:/bin
     plutil -replace EnvironmentVariables.PATH -string "$root/node/bin:$path" "$plist.new"
     # Not -replace: in a list that inserts.
     plutil -remove ProgramArguments.0 "$plist.new"

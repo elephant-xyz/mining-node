@@ -2,7 +2,6 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  chmod,
   mkdtemp,
   mkdir,
   readFile,
@@ -310,22 +309,25 @@ for (const start of ["directly", "through the start script"])
         home,
         "Library/LaunchAgents/xyz.elephant.miner.node.plist",
       );
-      const PATH = join(home, "homebrew") + ":/usr/bin:/bin";
-      const agent = {
-        Label: "xyz.elephant.miner.node",
-        ProgramArguments: direct ? [old, supervisor] : ["/bin/bash", startNode],
-        EnvironmentVariables: { PATH, FILEBASE_TOKEN: "secret" },
-        KeepAlive: true,
-      };
-      const text = `#!/bin/bash\n# As installed, with ${old}\nexec "${old}" "${supervisor}"\n`;
-      const setUp = async () => {
-        execFileSync(
-          "/usr/bin/plutil",
-          ["-convert", "xml1", "-o", plist, "-"],
-          { input: JSON.stringify(agent) },
-        );
-        await chmod(plist, 0o600);
-        await writeFile(startNode, text, { mode: 0o700 });
+      await mkdir(join(home, "homebrew"));
+      await mkdir(join(root, "releases/test/src"), { recursive: true });
+      await writeFile(join(root, "releases/current"), "test");
+      await writeFile(join(root, "releases/test/src/app.ts"), "");
+      for (const path of [
+        join(root, "bin/restate-server"),
+        ...["launchctl", "ipfs", "curl", ...(direct ? [] : ["gh"])].map(
+          (name) => join(home, "homebrew", name),
+        ),
+      ])
+        await executable(path, script("exit 0"));
+      const setUp = async (probe: number) => {
+        await rm(join(home, "Library/LaunchAgents"), { recursive: true });
+        await executable(old, script(`[ "$1" != -e ] || exit ${probe}`));
+        execFileSync("/bin/bash", ["deploy/install-macos.sh"], {
+          env: { PATH: join(home, "homebrew") + ":/usr/bin:/bin", HOME: home },
+          stdio: "pipe",
+        });
+        return read();
       };
       const read = async () => ({
         agent: JSON.parse(
@@ -335,8 +337,10 @@ for (const start of ["directly", "through the start script"])
             { encoding: "utf8" },
           ),
         ),
-        text: await readFile(startNode, "utf8"),
+        text: direct ? "" : await readFile(startNode, "utf8"),
       });
+      const { agent, text } = await setUp(3);
+      const { PATH } = agent.EnvironmentVariables;
       const switched = {
         agent: direct
           ? {
@@ -348,37 +352,31 @@ for (const start of ["directly", "through the start script"])
               },
             }
           : agent,
-        text: direct
-          ? text
-          : text.replace(
-              `exec "${old}"`,
-              `export PATH="${join(root, "node/bin")}:$PATH"\nexec "${node}"`,
-            ),
+        text: text.replace(
+          `exec "${old}"`,
+          `export PATH="${join(root, "node/bin")}:$PATH"\nexec "${node}"`,
+        ),
       };
-      await setUp();
-      await mkdir(join(home, "homebrew"));
+      assert.notDeepEqual(switched, { agent, text });
 
       // One without the shared locks stays, wherever it is.
-      await executable(old, script("exit 3"));
       assert.equal(installer(home, "switch_node"), "");
       assert.deepEqual(await read(), { agent, text });
       assert.equal(await fetched(), "");
 
-      // One with them, and then one that is gone.
-      await executable(old, script("exit 0"));
-      for (let i = 0; i < 2; i++) {
+      // One with them, and one that is gone.
+      for (const gone of [false, true]) {
+        await setUp(0);
+        if (gone) await rm(old);
         assert.match(
           installer(home, "switch_node"),
           /launchctl bootout gui\/\d+\/xyz\.elephant\.miner\.node/,
         );
         assert.deepEqual(await read(), switched);
         assert.equal((await stat(plist)).mode & 0o777, 0o600);
-        assert.equal((await stat(startNode)).mode & 0o777, 0o700);
-        await setUp();
-        await rm(old, { force: true });
+        if (!direct) assert.equal((await stat(startNode)).mode & 0o777, 0o700);
       }
 
-      installer(home, "switch_node");
       await executable(
         node,
         script(`[ "$1" = --version ] && echo v${version} || exit 3`),
@@ -404,7 +402,10 @@ test(
     await mkdir(join(home, "own"));
     for (const path of [own, node])
       await executable(path, script('touch "$HOME/started"'));
-    await executable(startNode, script(`exec "${node}" "/custom/entry.js"`));
+    await executable(
+      startNode,
+      script(`readonly PATH\nexec "${node}" "${supervisor}"`),
+    );
     for (const agent of [
       { ProgramArguments: ["/bin/bash", own] },
       { ProgramArguments: [own] },
@@ -416,7 +417,10 @@ test(
       {},
     ]) {
       execFileSync("/usr/bin/plutil", ["-convert", "xml1", "-o", plist, "-"], {
-        input: JSON.stringify(agent),
+        input: JSON.stringify({
+          EnvironmentVariables: { PATH: "/usr/bin:/bin" },
+          ...agent,
+        }),
       });
       const before = await readFile(plist, "utf8");
       installer(home, "switch_node");

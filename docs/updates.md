@@ -79,7 +79,9 @@ A release does not contain Node.js. Up to December 2026 the installer took Homeb
 2. puts it into `bin/start-node.sh`, or into the node's launch agent if that starts Node.js directly: the path to run and, first in `PATH`, its folder,
 3. prints the command that restarts the node. Until then, or until the next login, the node runs on as before.
 
-Downloads, databases, settings and Restate data stay where they are. An agent that the installer did not write is left alone: change the path to Node.js there. Homebrew's Node.js stays installed. To go back, restore both in the same place and restart the node.
+Downloads, databases, settings and Restate data stay where they are. An agent that the installer did not write is left alone: change the path to Node.js there. Before the switch there is no `./node/bin/node`: in commands that name it, use `$(brew --prefix node@24)/bin/node`.
+
+Homebrew's Node.js stays installed. To go back, restore both in the same place and restart the node.
 
 ## Settings files
 
@@ -133,7 +135,7 @@ To restore a backup by hand:
 
 Releases that do not know `cars/<cid>.<hash>.car.zst` files miss the CAR in them. They try to download it and publish nothing for the group until that works. An automatic rollback cannot lead there from the first release that packs: it only happens before a release is accepted, and packing starts after that. To leave time to go back by hand, packing waits an hour when the supervisor first tries a release and `current` still names one that cannot read packed CARs. The next restart ends that wait. Without a readable `current`, packing waits an hour after every start.
 
-To go back by hand, stop the node first. Unpack everything with the release that packed it, in the folder with `data/` and `releases/` (`./node/bin/node` is `node` on an installation that still uses [Homebrew's Node.js](#nodejs)):
+To go back by hand, stop the node first. Unpack everything with the release that packed it, in the folder with `data/` and `releases/` ([without `./node/bin/node`](#nodejs) on an older installation):
 
 ```sh
 ./node/bin/node releases/<version>/src/pack-car.ts unpack data/publish-shared
