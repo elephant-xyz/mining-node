@@ -1710,9 +1710,7 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
       published: ["2026-01-01-0001.zip"],
     });
   await rm(join(uncompactedShared, "legacy-validated", "2026-01-01-0001.zip"));
-  const catalog = (await SharedPublisherCatalog.open(uncompactedShared, {
-    createIfMissing: false,
-  }))!;
+  const catalog = (await SharedPublisherCatalog.open(uncompactedShared))!;
   try {
     const builds = catalog.carBuilds(
       JSON.stringify(["elephant-xyz/atlas", "12031~mortgage", ["id"]]),
