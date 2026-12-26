@@ -1363,11 +1363,10 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   const storedPath = join(storageRoot, committed.archive.location);
   const storedBefore = await lstat(storedPath, { bigint: true });
 
-  // 1. Same-fs hardlink with dirExists: shares inode, nlink increments, unlink preserves stored copy.
+  // 1. Same-fs hardlink: shares inode, nlink increments, unlink preserves stored copy.
   const dest = join(groupDir, "slot-1.zip");
   const linked = await store.materialize(committed.archive, dest, {
     link: true,
-    dirExists: true,
   });
   assert.deepEqual(linked, {
     path: dest,
@@ -1385,7 +1384,7 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   assert.equal(storedAfterUnlink.nlink, 1n);
   assert.deepEqual(await readFile(storedPath), payload);
 
-  // 2. Creates parent directories when dirExists is omitted, and replaces existing destinations (including same-inode hardlinks) without leaving temp files.
+  // 2. Creates parent directories, and replaces existing destinations (including same-inode hardlinks) without leaving temp files.
   const nestedDir = join(root, "nested", "dir");
   const nestedDest = join(nestedDir, "slot-1.zip");
   await store.materialize(committed.archive, nestedDest, { link: true });
@@ -1396,7 +1395,6 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   // Overwriting an existing same-inode hardlink must not leave .materialize-* behind.
   await store.materialize(committed.archive, nestedDest, {
     link: true,
-    dirExists: true,
   });
   assert.deepEqual(await readFile(nestedDest), payload);
   assert.deepEqual(
@@ -1407,7 +1405,6 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   await writeFile(nestedDest + ".existing", "old-bytes");
   await store.materialize(committed.archive, nestedDest + ".existing", {
     link: true,
-    dirExists: true,
   });
   assert.deepEqual(await readFile(nestedDest + ".existing"), payload);
   assert.deepEqual(
@@ -1429,7 +1426,7 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
         bytes: payload.length,
       },
       missingDest,
-      { link: true, dirExists: true },
+      { link: true },
     ),
     (e: unknown) => e instanceof MissingArtifact,
   );
@@ -1442,7 +1439,6 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   await assert.rejects(
     store.materialize(committed.archive, sentinel, {
       link: true,
-      dirExists: true,
     }),
     /corrupt|size|mismatch/i,
   );
@@ -1451,7 +1447,6 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   await assert.rejects(
     store.materialize(committed.archive, sentinel, {
       link: true,
-      dirExists: true,
     }),
     /empty/i,
   );
@@ -1482,7 +1477,7 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
         bytes: payload.length,
       },
       sentinel,
-      { link: true, dirExists: true },
+      { link: true },
     ),
     /symlink/i,
   );
@@ -1503,7 +1498,6 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
     const fbDest = join(groupDir, `fallback-${code}.zip`);
     const fbMat = await fallbackStore.materialize(committed.archive, fbDest, {
       link: true,
-      dirExists: true,
     });
     assert.equal(linkAttempts, 1);
     assert.deepEqual(fbMat, {
@@ -1524,7 +1518,6 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
     await assert.rejects(
       fallbackStore.materialize(committed.archive, sentinel, {
         link: true,
-        dirExists: true,
       }),
       /corrupt|integrity/i,
     );
@@ -1539,7 +1532,7 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   const localMat = await store.materialize(
     { kind: "local", location: localSrc },
     localDest,
-    { link: true, dirExists: true },
+    { link: true },
   );
   assert.equal(localMat.bytes, "local-ref-bytes".length);
   assert.equal(localMat.sha256, sha256("local-ref-bytes"));

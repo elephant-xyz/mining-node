@@ -51,8 +51,6 @@ export type MaterializeOptions = {
    * Callers must treat the materialized path as read-only.
    */
   link?: boolean;
-  /** Skip per-file `mkdir(dirname(destPath), { recursive: true })` when the parent directory already exists. */
-  dirExists?: boolean;
 };
 
 const LINK_FALLBACK_CODES = new Set([
@@ -295,7 +293,6 @@ type StorageBackend = {
     key: string,
     destPath: string,
     expected: ArtifactIntegrity,
-    options?: { dirExists?: boolean },
   ): Promise<boolean>;
   deleteFile(
     key: string,
@@ -446,10 +443,9 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
       return path;
     },
 
-    async linkTo(key, destPath, expected, options) {
+    async linkTo(key, destPath, expected) {
       const target = await this.pathOf(key, expected);
-      if (!options?.dirExists)
-        await mkdir(dirname(destPath), { recursive: true });
+      await mkdir(dirname(destPath), { recursive: true });
       try {
         await linkFile(target, destPath);
         return true;
@@ -705,9 +701,7 @@ export function createArtifactStore(
     ) {
       assertArchiveRef(ref);
       if (options?.link && ref.kind === "storage") {
-        const linked = await backend.linkTo(ref.location, destPath, ref, {
-          dirExists: options.dirExists,
-        });
+        const linked = await backend.linkTo(ref.location, destPath, ref);
         if (linked)
           return { path: destPath, sha256: ref.sha256, bytes: ref.bytes };
       }

@@ -269,6 +269,11 @@ test("tells the parts of a build and an upload apart", () => {
     see(build, own, commands.get("12103~county"))[1],
     "Hashing 11,940 records",
   );
+  // The list is of the last build while the published file is made again.
+  assert.equal(
+    see(build, { ...own, outAt: at(8) }, commands.get("12103~county"))[1],
+    "Hashing the records",
+  );
   const tables = { ...own, tablesAt: at(12) };
   assert.deepEqual(see(build, tables), [
     "clearing",
