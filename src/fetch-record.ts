@@ -201,9 +201,7 @@ function readRequest(db: Pick<CountyDb, "select">, input: FetchInput) {
   const key = countyDbClient(db);
   let query = requestQueries.get(key);
   if (!query) requestQueries.set(key, (query = prepareRequest(db)));
-  const { plan, sourceId, runId, recordIndex } = input;
-  const { configCommit } = plan;
-  return query.get({ sourceId, configCommit, runId, recordIndex });
+  return query.get(archiveKey(input));
 }
 const archiveKey = (input: FetchInput) => ({
   fips: input.plan.fips,
