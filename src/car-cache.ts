@@ -159,7 +159,7 @@ async function commitValidatedCar(
   cli: Cli | "validated-build",
 ): Promise<void> {
   // Only the current build has just been validated, with the hash report
-  // and exported Atlas entry checked against the same root under this lock.
+  // checked against the same root under this lock.
   if (cli !== "validated-build") {
     const res = await validateCar(carsDir, stagedPath, cid, cli);
     if (!res.ok)
