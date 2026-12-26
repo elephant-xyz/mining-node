@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { eq } from "drizzle-orm";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
@@ -30,6 +31,7 @@ import {
   records,
   sources,
   steps,
+  county,
 } from "../src/county-schema.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import {
@@ -2145,23 +2147,45 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
   await env.repin(COMMIT_B, 2);
   await expectDone(3);
   await env.seedOutput({ runId: "b1", recordKey: "100", payload: "again b" });
-  // The publisher reads the list again from its start: half a count would look
-  // like lost work.
-  for (const step of [/^switch-pin$/, /^ingest-page:/]) {
+  // The publisher reads the list again from its start if one of its outputs was
+  // not taken: half a count would look like lost work.
+  const files = await readdir(env.root, { recursive: true });
+  const catalog = join(
+    env.root,
+    files.find((f) => f.endsWith("catalog.sqlite"))!,
+  );
+  const db = new DatabaseSync(catalog);
+  db.exec(`UPDATE slots SET staged_work_id = NULL WHERE slot_id =
+    (SELECT slot_id FROM slots WHERE staged_work_id IS NOT NULL LIMIT 1)`);
+  db.close();
+  const stopWhileReading = async (step: RegExp) => {
     await env.stopPublisherAfter(step);
     const reading = await env.beatOnce();
     assert.equal(reading.status, "RUNNING");
     assert.deepEqual(Object.keys(reading.stages!), ["prepare", "transform"]);
-  }
+  };
+  await stopWhileReading(/^switch-pin$/);
+  // The county leaves that version before the publisher knows that its catalog
+  // has started again. It must not go on from the old position later.
+  const setVersion = (configCommit: string) => {
+    const db = openCountyDb(env.root, "04021");
+    db.update(county).set({ configCommit }).run();
+    db.$client.close();
+  };
+  setVersion(COMMIT_A);
+  assert.equal((await env.runPublisher()).pinCursor, 0);
+  setVersion(COMMIT_B);
+  await stopWhileReading(/^ingest-page:/);
+  // Another version with the same list keeps the position, but not all is read.
+  await env.repin("c".repeat(40), 3);
+  await stopWhileReading(/^count-outputs$/);
   const repinned = await env.runPublisher();
   assert.equal(repinned.pending?.slotCount, 6);
   await expectDone(3);
 
   // A damaged catalog still leaves the rest of the status readable.
-  const files = await readdir(env.root, { recursive: true });
-  const catalog = files.find((f) => f.endsWith("catalog.sqlite"))!;
-  await rm(join(env.root, catalog + "-wal"), { force: true });
-  await writeFile(join(env.root, catalog), "damaged");
+  await rm(catalog + "-wal", { force: true });
+  await writeFile(catalog, "damaged");
   const damaged = await env.beatOnce();
   assert.equal(damaged.status, "BLOCKED");
   assert.deepEqual(Object.keys(damaged.stages!), ["prepare", "transform"]);

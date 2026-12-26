@@ -430,6 +430,25 @@ export function countOutputs(
   return (last ?? -1) + 1;
 }
 
+/** Compares the list with what the catalog has taken. */
+const checkTaken = (
+  db: CountyDb,
+  plan: CountyPlan,
+  group: string,
+  catalog: SharedPublisherCatalog,
+  cursor: number,
+) =>
+  catalog.checkTaken(
+    db.$client,
+    group,
+    plan.configCommit,
+    cursor,
+    (plan.publications[group] ?? []).map((id) => [
+      plan.transforms[id]?.dataset,
+      id,
+    ]),
+  );
+
 /**
  * Counts the outputs. A county database that lost some gives their positions
  * to other ones, which the cursor would skip for good. So every planned output
@@ -451,15 +470,12 @@ async function countKeptOutputs(
       `The county database has ${total} outputs of ${group}, but ${pinCursor} were already taken from it; restore its latest copy`,
     );
   if (!pinCursor) return total;
-  const { kept, lost } = await catalog.checkTaken(
-    listDb().$client,
+  const { kept, lost } = await checkTaken(
+    listDb(),
+    plan,
     group,
-    plan.configCommit,
+    catalog,
     pinCursor,
-    (plan.publications[group] ?? []).map((id) => [
-      plan.transforms[id]?.dataset,
-      id,
-    ]),
   );
   if (kept !== pinCursor)
     throw lostOutputs(
@@ -2007,13 +2023,40 @@ export function sharedPublisher(deps: {
       ctx.set("status", s);
     }
 
-    // Switch active pin in one place: resets stagedSlots + pinCursor so rollbacks A->B->A re-ingest cleanly.
+    // A change of the configuration moves the list: read none of it meanwhile.
+    const listDb = () => {
+      const db = deps.countyDbs.get(fips);
+      if (!isCurrentVersion(db, plan))
+        throw new AssignmentAborted("Configuration changed");
+      return db;
+    };
+
+    // Switch active pin in one place. Reading the list again takes long for a
+    // large group, so go on in it if the new version would take the same.
     if (s.activePin !== plan.configCommit) {
+      const { rereading } = s;
       if (s.activePin) s.rereading = true;
       ctx.set("status", s);
       const switched = await step("switch-pin", () =>
         openCatalog(expectedProgress(s), async (catalog) => {
-          const meta = await catalog.switchPin(plan.configCommit);
+          const { activePin, pinCursor } = catalog.readMeta();
+          let same = false;
+          // A switch that is done only has to be recorded, even if the county
+          // has another version by now.
+          if (pinCursor && activePin !== plan.configCommit) {
+            const { kept, lost, complete } = await checkTaken(
+              listDb(),
+              plan,
+              publicationGroup,
+              catalog,
+              pinCursor,
+            );
+            same = kept === pinCursor && lost === null && !!complete;
+            // The cursor must never survive a power cut that these outputs do not.
+            if (same) await syncCountyDb(listDb());
+            listDb();
+          }
+          const meta = await catalog.switchPin(plan.configCommit, same);
           return {
             ok: true as const,
             pinCursor: meta.pinCursor,
@@ -2031,6 +2074,8 @@ export function sharedPublisher(deps: {
       // The last result was about the previous version.
       s.stage = "ingesting";
       s.pinCursor = switched.pinCursor;
+      // Unless the switch before this one has not read all of it yet.
+      if (s.pinCursor && !rereading) delete s.rereading;
       s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
       s.counts.uploadedSlots = 0;
@@ -2041,14 +2086,6 @@ export function sharedPublisher(deps: {
     delete s.error;
     delete s.errorPin;
     ctx.set("status", s);
-
-    // A change of the configuration moves the list: read none of it meanwhile.
-    const listDb = () => {
-      const db = deps.countyDbs.get(fips);
-      if (!isCurrentVersion(db, plan))
-        throw new AssignmentAborted("Configuration changed");
-      return db;
-    };
 
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
     // Set inside the steps: a replayed one has not looked at the database.
