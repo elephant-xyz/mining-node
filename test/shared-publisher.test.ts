@@ -427,7 +427,7 @@ test("an adopted record is left out once its named newer version is published, a
   // If the group gets an identity, no old version is merged as a new one.
   const catalog = (await SharedPublisherCatalog.open(work))!;
   assert.equal(await catalog.changedInputs(), 0);
-  catalog.close();
+  await catalog.close();
   // A mistake can be corrected: the old ZIPs are still there.
   await name({ ...all, "old-3.zip": "o-rejected" });
   assert.deepEqual(await publish(), ["old-3", "parcel-1", "parcel-2"]);
@@ -2897,7 +2897,7 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   let maxActiveBuilds = 0;
   const gates: (() => void)[] = [];
   const waitForBuilds = async (count: number) => {
-    for (let i = 0; i < 100 && gates.length < count; i++) await wait(10);
+    for (let i = 0; i < 1000 && gates.length < count; i++) await wait(10);
     assert.equal(gates.length, count, `expected ${count} builds in flight`);
   };
   const releaseAll = () => {
@@ -3142,7 +3142,7 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   for (let n = 0; n < 300 && (built < groups.length || !deleting); n++) {
     h.advanceClock(60_000);
     await pass();
-    await wait(10);
+    await wait(50);
   }
   assert.equal(built, groups.length);
   assert.deepEqual(uploads, []);

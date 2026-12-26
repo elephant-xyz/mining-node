@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -354,13 +355,80 @@ function parseWork(row: WorkRow): CatalogWork {
   return work;
 }
 
+/**
+ * All that writes. On the main thread these methods hand their work to the one
+ * thread of the open catalog: each commit waits for the disk, and moving the
+ * log into the file takes seconds. Arguments and results are copied.
+ */
+const WRITES = [
+  "clearAttempts",
+  "clearReplaced",
+  "commitNewestCar",
+  "finishBuild",
+  "ingestPage",
+  "insertCid",
+  "recordBuild",
+  "recoverPendingOp",
+  "retiredZips",
+  "saveLegacyAdoption",
+  "startOp",
+  "startUpload",
+] as const;
+
+type WriteCall = { method: (typeof WRITES)[number]; args: unknown[] };
+type WriteReply = { result?: unknown; error?: Error; blocked?: boolean };
+
+function startWriter(work: string) {
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { catalogWriter: work },
+  });
+  const { promise: ended, reject } = Promise.withResolvers<never>();
+  ended.catch(() => {});
+  let cause: unknown;
+  worker.on("error", (e) => (cause = e));
+  worker.on("exit", () =>
+    reject(Error("The catalog thread stopped", { cause })),
+  );
+  return { worker, ended };
+}
+
+/**
+ * One caller at a time, as before: it holds the lock of the work directory and
+ * waits for each write, so the two connections never write at the same time.
+ */
 export class SharedPublisherCatalog {
+  private readonly work: string;
   private readonly db: DatabaseSync;
   private readonly newer: Record<string, string>;
+  private thread?: ReturnType<typeof startWriter>;
 
-  private constructor(db: DatabaseSync, newer: Record<string, string>) {
+  private constructor(
+    work: string,
+    db: DatabaseSync,
+    newer: Record<string, string>,
+  ) {
+    this.work = work;
     this.db = db;
     this.newer = newer;
+    if (isMainThread)
+      for (const method of WRITES)
+        Object.assign(this, {
+          [method]: (...args: unknown[]) => this.inThread({ method, args }),
+        });
+  }
+
+  private async inThread(call: WriteCall) {
+    const { worker, ended } = (this.thread ??= startWriter(this.work));
+    worker.ref();
+    worker.postMessage(call);
+    try {
+      const [reply] = await Promise.race([once(worker, "message"), ended]);
+      const { result, error, blocked } = reply as WriteReply;
+      if (error) throw blocked ? new Blocked(error.message) : error;
+      return result;
+    } finally {
+      worker.unref();
+    }
   }
 
   static async open(
@@ -461,19 +529,26 @@ export class SharedPublisherCatalog {
       wrapSqliteError(e);
     }
 
-    const catalog = new SharedPublisherCatalog(db, options?.newer ?? {});
+    const catalog = new SharedPublisherCatalog(work, db, options?.newer ?? {});
     try {
-      if (createIfMissing) await catalog.recoverPendingOp();
+      if (createIfMissing && catalog.rawMeta().op_json)
+        await catalog.recoverPendingOp();
       if (expected) catalog.verifyExpectedProgress(expected);
     } catch (e) {
-      catalog.close();
+      await catalog.close();
       wrapSqliteError(e);
     }
     return catalog;
   }
 
-  close() {
+  /** The thread closes last, as that moves the log into the file. */
+  async close() {
     this.db.close();
+    if (!this.thread) return;
+    const { worker, ended } = this.thread;
+    worker.ref();
+    worker.postMessage(null);
+    await ended.catch(() => {});
   }
 
   // A successful identity-aware build is the proof needed to compact its
@@ -507,31 +582,14 @@ export class SharedPublisherCatalog {
         "CAR identity or Atlas destination changed. Restore the original publication settings.",
       );
     return {
-      // Outputs replaced in a CAR may only go if the CAR before had them.
-      record: (
+      record: async (
         cid: string,
         snapshot: string,
         accounted: boolean,
         baseChecked = true,
       ) => {
         if (!scope) throw new Blocked("Missing CAR identity");
-        this.tx(() => {
-          this.db
-            .prepare(
-              `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
-               ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
-            )
-            .run(cid, snapshot, scope, Number(accounted));
-          // Once there is a newest CAR, it lists what may go.
-          if (!baseChecked || this.newestCar()) return;
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO replaced_works
-               SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
-               WHERE ${REPLACED}`,
-            )
-            .run(cid);
-        });
+        await this.recordBuild(cid, snapshot, scope, accounted, baseChecked);
       },
       // A full build holds exactly its input snapshot. A build with record
       // keys can also hold records of the CAR it started from.
@@ -556,18 +614,48 @@ export class SharedPublisherCatalog {
             )
             .get(last.cid, last.snapshotHash),
         ),
-      finish: (last: CatalogLastMeta) =>
-        this.db
-          .prepare(
-            "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
-          )
-          .run(last.cid, last.snapshotHash),
+      finish: (last: CatalogLastMeta) => this.finishBuild(last),
       attempts: () =>
         this.db
           .prepare("SELECT cid FROM attempts")
           .all()
           .map((r) => String(r.cid)),
     };
+  }
+
+  private async recordBuild(
+    cid: string,
+    snapshot: string,
+    scope: string,
+    accounted: boolean,
+    baseChecked: boolean,
+  ) {
+    this.tx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
+           ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
+        )
+        .run(cid, snapshot, scope, Number(accounted));
+      // Outputs replaced in a CAR may only go if the CAR before had them.
+      // Once there is a newest CAR, it lists what may go.
+      if (!baseChecked || this.newestCar()) return;
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO replaced_works
+           SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
+           WHERE ${REPLACED}`,
+        )
+        .run(cid);
+    });
+  }
+
+  private async finishBuild(last: CatalogLastMeta) {
+    this.db
+      .prepare(
+        "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
+      )
+      .run(last.cid, last.snapshotHash);
   }
 
   newestCar(): NewestCar | null {
@@ -710,7 +798,7 @@ export class SharedPublisherCatalog {
   }
 
   /** From now until its proposal the newest CAR goes out as it is. */
-  startUpload(cid: string) {
+  async startUpload(cid: string) {
     this.db
       .prepare("UPDATE newest_car SET upload_started = 1 WHERE cid = ?")
       .run(cid);
@@ -726,33 +814,37 @@ export class SharedPublisherCatalog {
     retireLegacy: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
     concurrency = 1,
   ) {
-    const page = this.db.prepare(
-      `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
+    const page = `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
        LEFT JOIN works w ON w.work_id = c.id
        LEFT JOIN legacy_records l
          ON l.name = CASE WHEN c.id LIKE 'legacy/%' THEN substr(c.id, 8) END
-       WHERE c.has_zip = 1 LIMIT ?`,
-    );
-    const done = this.db.prepare(
-      "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
-    );
+       WHERE c.has_zip = 1 LIMIT ?`;
     while (true) {
-      const rows = page.all(RETIRE_CHUNK_SIZE) as (WorkRow & {
-        id: string;
-        name: string | null;
-        sha256: string;
-        bytes: number;
-      })[];
+      const rows = await rowsAside<
+        WorkRow & {
+          id: string;
+          name: string | null;
+          sha256: string;
+          bytes: number;
+        }
+      >(this.db, page, [RETIRE_CHUNK_SIZE]);
       if (!rows.length) return;
       await runBounded(rows, concurrency, async (row) => {
         if (row.name) await retireLegacy(row.name, row);
         else if (row.work_id) await retireWork(parseWork(row));
       });
-      this.tx(() => {
-        for (const { id } of rows) done.run(id);
-        this.pruneWorkIds(rows.map((row) => row.id));
-      });
+      await this.retiredZips(rows.map((row) => row.id));
     }
+  }
+
+  private async retiredZips(ids: readonly string[]) {
+    const done = this.db.prepare(
+      "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
+    );
+    this.tx(() => {
+      for (const id of ids) done.run(id);
+      this.pruneWorkIds(ids);
+    });
   }
 
   private tx<T>(fn: () => T): T {
@@ -779,8 +871,8 @@ export class SharedPublisherCatalog {
 
   /**
    * Reads each page in a thread of its own: from a busy disk that takes long,
-   * and the downloads wait for the main thread. Only this connection sees what
-   * its open transaction has changed.
+   * and the downloads wait for the main thread. The thread that writes reads
+   * them itself: only its connection sees what its transaction has changed.
    */
   private async forEachKeysetChunk<Row>(
     sql: string,
@@ -793,9 +885,9 @@ export class SharedPublisherCatalog {
     let after = startAfter;
     while (true) {
       const page = [...params, after, chunkSize];
-      const rows = this.db.isTransaction
-        ? (this.db.prepare(sql).all(...page) as Row[])
-        : await rowsAside<Row>(this.db, sql, page);
+      const rows = isMainThread
+        ? await rowsAside<Row>(this.db, sql, page)
+        : (this.db.prepare(sql).all(...page) as Row[]);
       if (!rows.length) break;
       const lastKey = keyOf(rows[rows.length - 1]);
       await onChunk(rows, lastKey);
@@ -987,7 +1079,11 @@ export class SharedPublisherCatalog {
     );
   }
 
-  insertCid(cid: string) {
+  async insertCid(cid: string) {
+    this.addCid(cid);
+  }
+
+  private addCid(cid: string) {
     this.db.prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)").run(cid);
   }
 
@@ -1026,6 +1122,10 @@ export class SharedPublisherCatalog {
       [cid],
     );
     // No proposal is open here, so the other CARs were never merged.
+    if (this.hasRow("SELECT 1 FROM replaced_works")) await this.clearReplaced();
+  }
+
+  private async clearReplaced() {
     this.db.exec("DELETE FROM replaced_works");
   }
 
@@ -1260,7 +1360,7 @@ export class SharedPublisherCatalog {
             "UPDATE legacy_records SET is_published = is_pending, is_pending = 0;",
           );
           if (pending) {
-            this.insertCid(pending.cid);
+            this.addCid(pending.cid);
             const last: CatalogLastMeta = {
               pr: op.pr ?? pending.pr,
               cid: pending.cid,
@@ -1321,7 +1421,7 @@ export class SharedPublisherCatalog {
                  is_pending = 0`,
               )
               .run(op.cid);
-            this.insertCid(attempt.cid);
+            this.addCid(attempt.cid);
             const last: CatalogLastMeta = {
               pr: op.pr,
               cid: attempt.cid,
@@ -1461,7 +1561,7 @@ export class SharedPublisherCatalog {
                  END`,
               )
               .run(op.cid);
-            this.insertCid(attempt.cid);
+            this.addCid(attempt.cid);
             const pending: CatalogPendingMeta = {
               pr: op.pr,
               cid: attempt.cid,
@@ -1528,7 +1628,7 @@ export class SharedPublisherCatalog {
           this.db.exec(
             "UPDATE legacy_records SET is_published = 1, is_pending = 0;",
           );
-          this.insertCid(op.cid);
+          this.addCid(op.cid);
           const last: CatalogLastMeta = {
             pr: op.pr,
             cid: op.cid,
@@ -1580,7 +1680,7 @@ export class SharedPublisherCatalog {
     };
   }
 
-  saveLegacyAdoption(input: {
+  async saveLegacyAdoption(input: {
     adoption: CatalogLegacyAdoption;
     legacyRecords?: Record<string, CatalogLegacyRecord>;
     publishedLegacyNames?: readonly string[];
@@ -1608,8 +1708,7 @@ export class SharedPublisherCatalog {
           );
         }
       }
-      if (input.cids)
-        for (const cid of input.cids) if (cid) this.insertCid(cid);
+      if (input.cids) for (const cid of input.cids) if (cid) this.addCid(cid);
       this.db
         .prepare(
           `UPDATE meta
@@ -1633,15 +1732,15 @@ export class SharedPublisherCatalog {
     return this.readMeta();
   }
 
-  ingestPage(input: {
+  async ingestPage(input: {
     pageOffset: number;
     pageLength: number;
     items: readonly { idx: number; slot: CatalogWork }[];
-  }): {
+  }): Promise<{
     nextCursor: number;
     ingestedWorks: number;
     activeSlots: number;
-  } {
+  }> {
     return this.tx(() => {
       const meta = this.rawMeta();
       const already = meta.pin_cursor;
@@ -2033,7 +2132,28 @@ if (!isMainThread && workerData?.countMined) {
   try {
     counts = await catalog?.minedCounts();
   } finally {
-    catalog?.close();
+    await catalog?.close();
   }
   parentPort!.postMessage(counts);
+}
+
+if (!isMainThread && workerData?.catalogWriter) {
+  let catalog: SharedPublisherCatalog | undefined;
+  parentPort!.on("message", async (call: WriteCall | null) => {
+    if (!call) {
+      await catalog?.close();
+      return parentPort!.close();
+    }
+    let reply: WriteReply;
+    try {
+      catalog ??= (await SharedPublisherCatalog.open(
+        workerData.catalogWriter,
+      ))!;
+      const write = catalog[call.method] as (...args: unknown[]) => unknown;
+      reply = { result: await Reflect.apply(write, catalog, call.args) };
+    } catch (e) {
+      reply = { error: e as Error, blocked: e instanceof Blocked };
+    }
+    parentPort!.postMessage(reply);
+  });
 }
