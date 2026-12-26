@@ -18,8 +18,9 @@ import type {
   SharedPublisherCatalog,
 } from "./shared-publisher-catalog.ts";
 
-// A busy thread answers each file operation late, so many wait at once.
-export const MATERIALIZE_CONCURRENCY = 128;
+// More are no faster, as links and deletions on one disk wait for each other.
+// They only make those of all other work wait as well.
+export const MATERIALIZE_CONCURRENCY = 8;
 
 /** Copied to the catalog's thread. */
 export type PublicationZips = {

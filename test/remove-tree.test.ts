@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { removeTree } from "../src/remove-tree.ts";
+import { removeTree, removeTreeNow } from "../src/remove-tree.ts";
 import { tmpRoot } from "./shared-input-harness.ts";
 
 test("removeTree deletes folders, a missing one too, and never what a link points to", async (t) => {
@@ -43,4 +44,30 @@ test("a folder that is not there does not wait for the deletion of others", asyn
     removeTree(join(root, "missing")).then(() => order.push("missing")),
   ]);
   assert.deepEqual(order, ["missing", "dir"]);
+});
+
+test("a slow deletion runs in bursts, unless it may not pause", async (t) => {
+  const root = await tmpRoot(t, "remove-tree-");
+  const dir = join(root, "dir");
+  await mkdir(dir);
+  const signals: unknown[] = [];
+  t.mock.method(ChildProcess.prototype, "kill", (signal: NodeJS.Signals) => {
+    signals.push(signal);
+    return true;
+  });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let mayPause = true;
+  const removed = removeTreeNow(dir, () => mayPause);
+  const ticks = (n: number) => {
+    signals.length = 0;
+    for (let i = 0; i < n; i++) t.mock.timers.tick(100);
+    return [...signals];
+  };
+  assert.deepEqual(ticks(3), ["SIGSTOP", "SIGCONT", "SIGSTOP"]);
+  mayPause = false;
+  assert.deepEqual(ticks(3), ["SIGCONT"]);
+  await removed;
+  assert.equal(existsSync(dir), false);
+  mayPause = true;
+  assert.deepEqual(ticks(3), []);
 });
