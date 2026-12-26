@@ -119,6 +119,7 @@ import {
   ownerMarker,
   sharedPublisher,
   sharedPublisherKey,
+  type PublishersAtWork,
   type SharedCompactCompletion,
   type SharedPublishCompletion,
 } from "./shared-publisher.ts";
@@ -198,8 +199,11 @@ export function services(
   const uploadLanes = createUploadLanes();
   // The single-group publishers build and upload in one step. Their upload
   // gives the place among the builds to the next publisher.
+  const stepUploads = createTransformLimiter(null);
   const limitStepUpload: LimitUpload = (...args) =>
-    publishLimiter.outside(() => uploadLanes.run(...args));
+    stepUploads.run(() =>
+      publishLimiter.outside(() => uploadLanes.run(...args)),
+    );
   // Each one reads many ZIPs at once, so as few run together as builds do.
   const deletions = createTransformLimiter(
     resolvePublishConcurrency(initial.publishConcurrency),
@@ -334,7 +338,8 @@ export function services(
   let onHold = false;
   // A staged release waits: first for the publishers, then for the downloads.
   let updating: "publishers" | "downloads" | undefined;
-  const publishersAtWork = new Set<string>();
+  const publishersAtWork: PublishersAtWork = new Map();
+  const mayBeCut = (until: number) => until > Date.now();
   const gate = (c: County) =>
     localPacer.gate({ ...c, leaseMs: permitMs(c.prepare?.timeoutMs) }, () =>
       verify(c),
@@ -752,7 +757,7 @@ export function services(
     const at = performance.now();
     if (!options?.admin || at - lookedForPublishers < LOST_AFTER_MS / 2) return;
     lookedForPublishers = at;
-    const atWork = [...publishersAtWork];
+    const atWork = [...publishersAtWork.keys()];
     try {
       const res = await fetch(options.admin + "/query", {
         method: "POST",
@@ -1292,6 +1297,7 @@ export function services(
           _publishLimit: publishLimit,
           _compact: compactEnabled,
           _publishers: live,
+          _mayBeCut: cuttable = [],
           ...cfg
         } = await ctx.run(
           "read-config",
@@ -1301,6 +1307,7 @@ export function services(
               _publishLimit?: number | null;
               _compact?: true;
               _publishers?: string[];
+              _mayBeCut?: string[];
             }
           > => {
             const loaded = await loadConfig();
@@ -1318,6 +1325,9 @@ export function services(
                   : builds + deletions.size() + uploadLanes.pending(),
               _compact: true,
               _publishers: await livePublishers(),
+              _mayBeCut: [...publishersAtWork]
+                .filter(([, until]) => mayBeCut(until))
+                .map(([key]) => "busy:cli:publish:" + key),
             };
           },
         );
@@ -1359,9 +1369,9 @@ export function services(
               let publishing = await ctx.run(
                 "publishing",
                 async () =>
-                  publishersAtWork.size > 0 ||
+                  ![...publishersAtWork.values()].every(mayBeCut) ||
                   publishLimiter.size() > 0 ||
-                  uploadLanes.pending() > 0,
+                  stepUploads.size() > 0,
               );
               let busy = false;
               for (const key of await ctx.stateKeys()) {
@@ -1378,7 +1388,8 @@ export function services(
                 // One that has begun is at work, see above. One that still
                 // waits in Restate goes on after the update.
                 else if (key.startsWith("busy:cli:compact:")) continue;
-                else if (isPublishMark(key)) publishing = true;
+                else if (isPublishMark(key))
+                  publishing ||= !cuttable.includes(key);
                 else if ((await ctx.get(key)) !== "migrating") busy = true;
               }
               if (!publishing || now - update.since >= UPDATE_WAIT_MS) {

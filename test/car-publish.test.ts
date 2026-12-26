@@ -33,6 +33,7 @@ import type {
   SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
+import { platformCheckId, platformFeed } from "../src/updates.ts";
 import {
   moveRowsNext,
   addUnplanned,
@@ -124,17 +125,22 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
   await assert.rejects(build(), /hash report/);
 });
 
-async function makePublisher(t: TestContext, ranked = false, group = "County") {
+async function makePublisher(
+  t: TestContext,
+  ranked = false,
+  group = "County",
+  groups = [group],
+) {
   const root = await tmpRoot(t, "base-pub-");
   const gKey = group.toLowerCase();
   const dir = join(root, "publish-shared", "04021", gKey);
   const list = join(root, "list.csv");
   await writeFile(list, "parcel_id\n100\n");
   const report = {
-    ...pinalPlanReport(COMMIT_A, [group]),
-    publication_identities: { [group]: ["parcel_identifier"] } as
-      | Record<string, string[]>
-      | undefined,
+    ...pinalPlanReport(COMMIT_A, groups),
+    publication_identities: Object.fromEntries(
+      groups.map((g) => [g, ["parcel_identifier"]]),
+    ) as Record<string, string[]> | undefined,
   };
   if (ranked) {
     report.transforms.summary = { dataset: "parcels" };
@@ -295,7 +301,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
   const { cfg, h, runtime, ownerFile } = await setupSharedNode(
     root,
     "pinal",
-    pinalCountyCfg(list, undefined, { dataGroups: [group] }),
+    pinalCountyCfg(list, undefined, { dataGroups: groups }),
     client,
     hooks,
     atlas.atlas,
@@ -2664,6 +2670,120 @@ for (const at of ["beforeRun", "afterRun"] as const)
     assert.equal(await p.car(), "100=one");
     assert.deepEqual(p.inputs, [["100=one"]]);
   });
+
+/** Stages a release, and says whether the node now stops for it. */
+async function stageUpdate(
+  t: TestContext,
+  { root, h }: Awaited<ReturnType<typeof makePublisher>>,
+) {
+  const { send } = process;
+  process.send = () => true;
+  process.env.MINING_RELEASES = join(root, "releases");
+  t.after(() => {
+    process.send = send;
+    delete process.env.MINING_RELEASES;
+  });
+  h.stores.set(
+    "NodeUpdater::studio",
+    new Map([
+      [
+        "platform",
+        {
+          result: "staged",
+          version: "9.9.9",
+          checkedAt: Date.now(),
+          checkId: platformCheckId(platformFeed()!),
+        },
+      ],
+    ]),
+  );
+  const fleet = h.stores.get("HarvestFleet::studio")!;
+  return async () => {
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    return Boolean((fleet.get("status") as { draining?: boolean }).draining);
+  };
+}
+
+test("an update cuts an upload in its first half hour only, and no build", async (t) => {
+  const p = await makePublisher(t);
+  const stops = await stageUpdate(t, p);
+  const { now } = Date;
+  let later = 0;
+  t.mock.method(Date, "now", () => now() + later);
+  p.h.stores
+    .get("HarvestFleet::studio")!
+    .set("busy:cli:publish:04021~county", Date.parse("2026-12-20"));
+  const seen: [string, boolean][] = [];
+  p.faults.before = async (command) => {
+    if (!["hash", "upload"].includes(command)) return;
+    seen.push([command, await stops()]);
+    if (seen.length !== 2) return;
+    later = 30 * 60_000 - 1000;
+    assert.equal(await stops(), true);
+    later += 1000;
+    assert.equal(await stops(), false);
+    later = 0;
+  };
+  await p.seed("100", "100=one");
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
+  // The tables follow the CAR, which would have to go again.
+  assert.deepEqual(seen, [
+    ["hash", false],
+    ["upload", true],
+    ["upload", false],
+  ]);
+});
+
+test("an update cuts the upload of a CAR once, and the same CAR goes out after it", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=one");
+  const resume = await crashedPass(p, "afterRun", "upload-artifacts");
+  const [built] = await carNames(p.dir);
+  const stops = await stageUpdate(t, p);
+  const seen: boolean[] = [];
+  p.faults.before = async (command) => {
+    if (command === "upload") seen.push(await stops());
+  };
+  const s = await resume();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.pending!.cid, built);
+  assert.deepEqual(p.inputs, [["100=one"]]);
+  assert.deepEqual(seen, [false, false]);
+});
+
+test("an update does not wait for an upload that has not begun", async (t) => {
+  const p = await makePublisher(t, false, "County", ["County", "Tax"]);
+  await p.seed("100", "100=one");
+  await seedValidatedOutput({
+    root: p.root,
+    recordKey: "100",
+    payload: "100=tax",
+    runId: "tax",
+    transformId: "taxes",
+    datasetId: "parcels",
+    publicationGroup: "Tax",
+    configCommit: COMMIT_A,
+    generation: p.cfg.counties.pinal.generation,
+  });
+  const stops = await stageUpdate(t, p);
+  const queued = Promise.withResolvers<void>();
+  const seen: boolean[] = [];
+  let tax: Promise<SharedPublisherStatus> | undefined;
+  p.hooks.beforeRun = (_service, key, name) => {
+    if (key === "04021~tax" && name === "upload-artifacts") queued.resolve();
+  };
+  p.faults.before = async (command) => {
+    if (command !== "upload" || tax) return;
+    tax = p.h.invoke("SharedPublisher", "04021~tax", "run", {});
+    await queued.promise;
+    await setTimeout(50);
+    seen.push(await stops());
+  };
+  assert.equal((await p.run()).stage, "published");
+  assert.equal((await tax!).stage, "published");
+  assert.deepEqual(seen, [true]);
+});
 
 test("a restarted upload does not wait for a place among the builds", async (t) => {
   const p = await makePublisher(t);
