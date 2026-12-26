@@ -637,7 +637,13 @@ test("a site is held after five refusals in a row, then gets one request after e
   const target = {
     county: "a",
     site: "portal",
-    pacing: { minGapMs: 0, concurrency: 3, clearChallenge: 0, fixedGap: true },
+    pacing: {
+      minGapMs: 0,
+      concurrency: 3,
+      clearChallenge: 0,
+      fixedGap: true,
+      group: { name: "vendor" },
+    },
   };
   const a = local.gate(target, async () => {});
   const b = local.gate({ ...target, county: "b" }, async () => {});
@@ -657,6 +663,9 @@ test("a site is held after five refusals in a row, then gets one request after e
   assert.equal(held(), 15);
   await b.release(underWay[0], "refused");
   await assert.rejects(() => a.acquire(), /Site paused/);
+  // Another site of the provider goes on.
+  const sibling = local.gate({ ...target, site: "sibling" }, async () => {});
+  await sibling.release(await sibling.acquire(), 200);
 
   skipped += next - Date.now();
   // An answer to a request from before the hold is no news after it either.

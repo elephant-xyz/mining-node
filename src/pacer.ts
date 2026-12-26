@@ -656,7 +656,8 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
           const until = cooldown(status, now, retryAfter);
           report(entry.state, id, status, now, retryAfter);
           if (until > now) {
-            if (group) {
+            // What the CLI met says nothing about the provider's other sites.
+            if (group && answer !== "refused") {
               const provider = providers.get(group);
               if (provider) provider.next = Math.max(provider.next, until);
               const pending = (entry.pendingGroups ??= new Map());

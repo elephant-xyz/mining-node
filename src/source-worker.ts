@@ -70,8 +70,8 @@ type Retry = {
   run: string;
   due: number;
   attempt: number;
-  /** The site stopped its last turn, so the other days go first. */
-  held?: boolean;
+  /** When the site last stopped its turn: the other days go first. */
+  heldAt?: number;
 };
 
 export type SourceWorkerStatus = {
@@ -116,12 +116,16 @@ export type SourceProgress = SourceWorkerStatus & {
   relisting?: boolean;
 };
 
-/** Puts the newest day first, and days before `through` aside. */
+/**
+ * Puts the day the site stopped longest ago first, then the newest, and days
+ * before `through` aside.
+ */
 function sortRetries(p: SourceProgress, through = ""): SourceProgress {
   const old = (r: Retry) => r.date < through && r.run.includes("-backfill-");
   // An older release that replays a turn saves the two apart.
-  const all = [...(p.retries ?? []), ...(p.parked ?? [])].sort((a, b) =>
-    b.date.localeCompare(a.date),
+  const all = [...(p.retries ?? []), ...(p.parked ?? [])].sort(
+    (a, b) =>
+      (a.heldAt ?? 0) - (b.heldAt ?? 0) || b.date.localeCompare(a.date),
   );
   const parked = all.filter(old);
   const retries = all.filter((r) => !old(r));
@@ -800,7 +804,7 @@ export function sourceWorker(
         delete s.proxyFailures;
         delete s.proxyRoute;
         if (run.stopped) {
-          if (retry) retry.held = true;
+          if (retry) retry.heldAt = end;
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
@@ -992,10 +996,8 @@ export function sourceWorker(
       );
       s.retries = retries;
       const fresh = recent?.to ?? history();
-      const failed =
-        !fresh || !s.retried ? retries.filter((r) => r.due <= now) : [];
-      if (failed.every((r) => r.held)) for (const r of failed) delete r.held;
-      const retry = failed.find((r) => !r.held);
+      const retry =
+        !fresh || !s.retried ? retries.find((r) => r.due <= now) : undefined;
       const date = retry?.date ?? fresh;
       if (!date) return await endTurn(!retries.length);
       isRetry = !!retry;
