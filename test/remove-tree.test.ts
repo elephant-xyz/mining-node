@@ -50,16 +50,11 @@ test("a slow deletion runs in bursts, unless it may not pause", async (t) => {
   const root = await tmpRoot(t, "remove-tree-");
   const dir = join(root, "dir");
   await mkdir(dir);
-  const { kill } = ChildProcess.prototype;
   const signals: unknown[] = [];
-  t.mock.method(
-    ChildProcess.prototype,
-    "kill",
-    function (this: ChildProcess, signal?: NodeJS.Signals) {
-      signals.push(signal);
-      return kill.call(this, signal);
-    },
-  );
+  t.mock.method(ChildProcess.prototype, "kill", (signal: NodeJS.Signals) => {
+    signals.push(signal);
+    return true;
+  });
   t.mock.timers.enable({ apis: ["setInterval"] });
   let mayPause = true;
   const removed = removeTreeNow(dir, () => mayPause);
