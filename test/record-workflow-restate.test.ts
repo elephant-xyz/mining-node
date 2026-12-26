@@ -124,7 +124,7 @@ async function pinalNode(
     ingress,
     db,
     kill,
-    start() {
+    async start() {
       app = spawn(process.execPath, [resolve("src/app.ts")], {
         cwd: root,
         stdio: "inherit",
@@ -136,6 +136,20 @@ async function pinalNode(
           MINING_WORKER_PORT: String(port + 3),
         },
       });
+      // A pass waits only a second until the county has its plan, and the next
+      // one comes five minutes later.
+      const ask = (handler: string, body?: string) =>
+        fetch(`${ingress}/HarvestFleet/studio/${handler}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        });
+      for (const end = Date.now() + 60_000; Date.now() < end; await wait(100)) {
+        const pinned = await ask("pinnedPlan", '"pinal"');
+        if (pinned.ok && (await pinned.json())) return;
+        await ask("reconcile");
+      }
+      assert.fail("the county got no plan");
     },
     seed: (rows: string[], firstIndex = 1) =>
       seedRecords(data, db, plan, rows, { firstIndex }),
@@ -157,13 +171,13 @@ test(
   async (t) => {
     const n = await pinalNode(t);
     const ids = await n.seed(rows("P", 60));
-    n.start();
+    await n.start();
 
     await until("the first outputs", () => n.outputs("Tax").length >= 15);
     await n.kill();
     const beforeRestart = n.outputs("Tax").length;
     assert.ok(beforeRestart < 60);
-    n.start();
+    await n.start();
     await until(
       "all inputs to be deleted",
       () =>
@@ -252,7 +266,7 @@ test(
         .all().length;
     const gone = () =>
       ids.filter((id) => !existsSync(join(n.data, n.record(id).location)));
-    n.start();
+    await n.start();
     // The database hears of them only once the whole batch is gone.
     await until("the first deletions", () => gone().length > 0, 90);
     await n.kill();
@@ -265,7 +279,7 @@ test(
         assert.ok(made && existsSync(join(n.data, made.location)), id);
       }
 
-    n.start();
+    await n.start();
     await until("all ZIPs to be deleted", () => deleted() === total, 90);
     for (const group of Object.values(PINAL_GROUPS))
       assert.deepEqual(
