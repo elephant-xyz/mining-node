@@ -708,12 +708,7 @@ export class SharedPublisherCatalog {
     baseChecked: boolean,
   ) {
     this.tx(() => {
-      this.db
-        .prepare(
-          `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
-           ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
-        )
-        .run(cid, snapshot, scope, Number(accounted));
+      this.addBuild(cid, snapshot, scope, accounted);
       // Outputs replaced in a CAR may only go if the CAR before had them.
       // Once there is a newest CAR, it lists what may go.
       if (!baseChecked || this.newestCar()) return;
@@ -725,6 +720,20 @@ export class SharedPublisherCatalog {
         )
         .run(cid);
     });
+  }
+
+  private addBuild(
+    cid: string,
+    snapshot: string,
+    scope: string,
+    accounted: boolean,
+  ) {
+    this.db
+      .prepare(
+        `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
+         ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
+      )
+      .run(cid, snapshot, scope, Number(accounted));
   }
 
   private async finishBuild(last: CatalogLastMeta) {
@@ -845,7 +854,8 @@ export class SharedPublisherCatalog {
    * Makes a checked CAR on disk the original of all current records, except
    * the `missing` ones. From then on their ZIPs may go, and only this lists
    * what the CAR contains. The ZIPs of the `unproven` ones stay, as the CAR may
-   * lack them. Returns the number of records in its attempt.
+   * lack them. A catalog that knows the `build` has thus had its CAR as the
+   * newest. Returns the number of records in its attempt.
    */
   async commitNewestCar(
     car: Omit<NewestCar, "uploadStarted">,
@@ -855,6 +865,7 @@ export class SharedPublisherCatalog {
     createdAt: number,
     missing: ReadonlySet<string> = new Set(),
     unproven: ReadonlySet<string> = new Set(),
+    build?: { snapshotHash: string; scope: string; accounted: boolean },
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
     const before = inherit && this.readAttempt(inherit);
@@ -939,6 +950,13 @@ export class SharedPublisherCatalog {
         )
         .run(car.cid, car.records, car.atlasCid);
       this.db.exec("DELETE FROM replaced_works");
+      if (build)
+        this.addBuild(
+          car.cid,
+          build.snapshotHash,
+          build.scope,
+          build.accounted,
+        );
       this.db.exec(`UPDATE meta SET schema_version = ${NEWEST_CAR_VERSION}`);
       this.setOp(attempt);
       this.db.exec("COMMIT");

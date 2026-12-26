@@ -3717,30 +3717,41 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   assert.equal(m3Merged.pending, undefined);
   assert.equal(m3Merged.last?.cid, m3.pending!.cid);
 
-  // Stale catalog backup restored after ingesting B (before commitNewestCar) fails closed and keeps cars/B.car and out/.
-  const pBack = await makePublisher(t);
-  await pBack.seed("100", "100=one");
-  const b1 = await pBack.run();
-  pBack.atlas.setPrStatus(b1.pending!.pr, "merged");
-  await pBack.compact();
-  await pBack.seed("200", "200=two");
-  let backup!: Buffer;
-  pBack.hooks.beforeRun = async (_svc, _key, name) => {
-    if (name === "build-snapshot")
-      backup = await readFile(join(pBack.dir, "catalog.sqlite"));
-  };
-  pBack.network.offline = true;
-  const b2Failed = await pBack.run();
-  delete pBack.hooks.beforeRun;
-  assert.equal(b2Failed.stage, "failed");
-  assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
-  await writeFile(join(pBack.dir, "catalog.sqlite"), backup);
-  pBack.network.offline = false;
-  const b2Blocked = await pBack.run();
-  assert.equal(b2Blocked.stage, "blocked");
-  assert.match(b2Blocked.error!, /latest build CAR/);
-  assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
-  assert.ok(existsSync(join(pBack.dir, "out", "pinal-county.car")));
+  // A stale catalog backup from after ingesting B, also from just before commitNewestCar, fails closed and keeps cars/B.car and out/.
+  for (const late of [false, true]) {
+    const pBack = await makePublisher(t);
+    await pBack.seed("100", "100=one");
+    const b1 = await pBack.run();
+    pBack.atlas.setPrStatus(b1.pending!.pr, "merged");
+    await pBack.compact();
+    await pBack.seed("200", "200=two");
+    const file = join(pBack.dir, "catalog.sqlite");
+    let backup!: Buffer;
+    if (late) {
+      const db = new DatabaseSync(file);
+      db.exec(`CREATE TRIGGER crash BEFORE UPDATE OF schema_version ON meta
+        BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+      assert.match((await pBack.run()).error!, /crash/);
+      db.exec("DROP TRIGGER crash");
+      db.close();
+      backup = await readFile(file);
+    } else
+      pBack.hooks.beforeRun = async (_svc, _key, name) => {
+        if (name === "build-snapshot") backup = await readFile(file);
+      };
+    pBack.network.offline = true;
+    const b2Failed = await pBack.run();
+    delete pBack.hooks.beforeRun;
+    assert.equal(b2Failed.stage, "failed");
+    assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
+    await writeFile(file, backup);
+    pBack.network.offline = false;
+    const b2Blocked = await pBack.run();
+    assert.equal(b2Blocked.stage, "blocked");
+    assert.match(b2Blocked.error!, /latest build CAR/);
+    assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
+    assert.ok(existsSync(join(pBack.dir, "out", "pinal-county.car")));
+  }
 
   // Foreign-CID resolution clears pending and replays idempotently after pending_json is gone.
   const pFor = await makePublisher(t);

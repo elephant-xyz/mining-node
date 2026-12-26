@@ -1162,8 +1162,8 @@ export function sharedPublisher(deps: {
         s.lastBuild.cid !== newest.cid &&
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
-        // A build this catalog knows was followed by the newest CAR. Its
-        // attempt goes when an older proposal ends.
+        // Only a catalog from before that build does not know it. A later one
+        // drops just its attempt, when an older proposal ends.
         builds.isFull(s.lastBuild.cid) &&
         (await catalog.changedInputs()) > 0 &&
         (await isCached(s.lastBuild.cid))
@@ -2369,9 +2369,9 @@ export function sharedPublisher(deps: {
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
-          const builds = catalog.carBuilds(
-            identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
-          );
+          const scope =
+            identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]);
+          const builds = catalog.carBuilds(scope);
           let { base } = pre;
           const { cleanup, storage, recovery } = pre;
           const page = await atlasPage(
@@ -2851,13 +2851,13 @@ export function sharedPublisher(deps: {
             await cacheCandidate(work, base.path, baseCid, pinned);
           if (identity && !effectiveDryRun && !resend) {
             await cacheCandidate(work, car, cid, "validated-build");
-            await builds.record(
-              cid,
-              summary.snapshotHash,
-              // After a recheck, only the newest CAR says which ZIPs may go.
-              !left.size && (!unchecked || (!!recheck && !adopt)),
-              !unchecked,
-            );
+            if (!adopt)
+              await builds.record(
+                cid,
+                summary.snapshotHash,
+                !unchecked || !!recheck,
+                !unchecked,
+              );
           }
           // Takes longer than the build itself and needs hardly any CPU.
           await outside(async () => {
@@ -2890,6 +2890,14 @@ export function sharedPublisher(deps: {
                   now,
                   left,
                   unproven,
+                  scope
+                    ? {
+                        snapshotHash: summary.snapshotHash,
+                        scope,
+                        // After a recheck, only the newest CAR says which ZIPs may go.
+                        accounted: !left.size && !unchecked,
+                      }
+                    : undefined,
                 );
                 summary = { ...summary, totalRecords };
               }
