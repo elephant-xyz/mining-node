@@ -151,7 +151,7 @@ export type ExpectedCatalogProgress = {
 type SlotColumn = "published_work_id" | "pending_work_id" | "staged_work_id";
 
 type CatalogOp =
-  | { kind: "switch-pin"; targetPin: string }
+  | { kind: "switch-pin"; targetPin: string; keepCursor?: boolean }
   | { kind: "clear-pending" }
   | {
       kind: "promote-pending";
@@ -1141,7 +1141,8 @@ export class SharedPublisherCatalog {
   /**
    * Compares the first `cursor` outputs of a list with what was taken from it.
    * Each one of `producers` must be the output taken last for its slot, or have
-   * a later one. Returns how many there are, and the first that was not taken.
+   * a later one. Returns how many there are, the first that was not taken, and
+   * if all that was taken is among them.
    */
   async checkTaken(
     county: DatabaseSync,
@@ -1151,12 +1152,21 @@ export class SharedPublisherCatalog {
     producers: [datasetId: string, transformId: string][],
   ) {
     // Without the hint SQLite reads the rest of the list for every output.
-    const [row] = await rowsAside<{ kept: number; lost: number | null }>(
+    const [row] = await rowsAside<{
+      kept: number;
+      lost: number | null;
+      complete: number;
+    }>(
       this.db,
-      `SELECT COUNT(*) AS kept, MIN(CASE
+      `WITH planned AS MATERIALIZED
+         (SELECT value ->> 0 AS dataset, value ->> 1 AS transform FROM json_each(?))
+       SELECT COUNT(*) AS kept,
+         COUNT(CASE WHEN s.staged_work_id = p.work_id
+           AND (p.dataset_id, p.transform_id) IN planned THEN 1 END)
+           = (SELECT COUNT(staged_work_id) FROM slots) AS complete,
+         MIN(CASE
          WHEN s.staged_work_id IS NOT p.work_id
-           AND (p.dataset_id, p.transform_id) IN
-             (SELECT value ->> 0, value ->> 1 FROM json_each(?))
+           AND (p.dataset_id, p.transform_id) IN planned
            AND NOT EXISTS (
              SELECT 1 FROM other.publications l INDEXED BY publications_slot
              WHERE l.slot_id = p.slot_id
@@ -1482,13 +1492,14 @@ export class SharedPublisherCatalog {
   private async runOp(op: CatalogOp): Promise<void> {
     switch (op.kind) {
       case "switch-pin": {
-        await this.clearColumnWhere("staged_work_id");
+        if (!op.keepCursor) await this.clearColumnWhere("staged_work_id");
         this.tx(() => {
           this.db
             .prepare(
-              "UPDATE meta SET active_pin = ?, pin_cursor = 0, op_json = NULL WHERE id = 1",
+              `UPDATE meta SET active_pin = ?, op_json = NULL,
+                 pin_cursor = iif(?, pin_cursor, 0) WHERE id = 1`,
             )
-            .run(op.targetPin);
+            .run(op.targetPin, Number(op.keepCursor ?? false));
           this.syncActiveSlotsCount();
         });
         return;
@@ -1922,10 +1933,11 @@ export class SharedPublisherCatalog {
     });
   }
 
-  async switchPin(targetPin: string): Promise<CatalogMeta> {
+  /** Forgets what was taken, unless the new list starts with the same outputs. */
+  async switchPin(targetPin: string, keepCursor = false): Promise<CatalogMeta> {
     const current = this.readMeta();
     if (current.activePin === targetPin) return current;
-    await this.startOp({ kind: "switch-pin", targetPin });
+    await this.startOp({ kind: "switch-pin", targetPin, keepCursor });
     return this.readMeta();
   }
 

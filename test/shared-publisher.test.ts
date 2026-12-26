@@ -1409,8 +1409,13 @@ test("preserves unsuperseded open pending and published records across repins wh
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
 
   // Before B produces anything (or while B records are missing/failing), open PR #1 stays unchanged.
+  let reads = 0;
+  beforeReads(t, () => reads++);
   const idleRepin = await tick(h, pubKey, 3600000);
   assert.equal(idleRepin.stage, "unchanged");
+  // B has the same list, so there is nothing to read again.
+  assert.equal(reads, 0);
+  assert.equal(idleRepin.pinCursor, 2);
   assert.equal(idleRepin.counts.uploadedSlots, 0);
   assert.equal(idleRepin.pending?.pr, pr1Status.pending!.pr);
   assert.equal(atlasObj.proposals.length, 1);
