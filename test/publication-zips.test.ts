@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -263,3 +266,15 @@ test("an adopted ZIP with a newer version on Atlas is not gathered", async (t) =
   assert.equal((await gatherWith(next)).added, 1);
   assert.deepEqual(await listed(), [[slotId + ".zip", zipOf(0)]]);
 });
+
+test(
+  "a list that does not fit on the disk leaves nothing behind",
+  { skip: !existsSync("/dev/full") },
+  async (t) => {
+    const { gather, work } = await publication(t, 1);
+    const list = join(work, "full.tsv");
+    await symlink("/dev/full", list);
+    await assert.rejects(gather({ list }), /ENOSPC/);
+    await assert.rejects(lstat(list), /ENOENT/);
+  },
+);
