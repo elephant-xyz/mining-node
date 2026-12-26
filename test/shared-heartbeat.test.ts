@@ -64,6 +64,7 @@ import {
   type TransformWorkerStatus,
 } from "../src/dataset-dispatch.ts";
 import {
+  moveRowsNext,
   appliedSettings,
   cliFlag,
   COMMIT_A,
@@ -1869,6 +1870,7 @@ async function setupRealPublisherHeartbeat(
   };
 
   async function repin(commit: string, nextGen: number) {
+    moveRowsNext(root, "04021");
     await h.invoke("HarvestFleet", "studio", "sourceDone", {
       name: "pinal",
       sourceId: "assessor",

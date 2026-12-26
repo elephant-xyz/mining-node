@@ -26,7 +26,7 @@ import {
   syncCountyDb,
   type CountyDb,
 } from "./county-db.ts";
-import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { pinnedCli, scriptsOf, type CountyPlan } from "./county-plan.ts";
 import { datasets, records, steps } from "./county-schema.ts";
 import { deleteInput, releaseInput } from "./input-cleanup.ts";
 import {
@@ -82,6 +82,8 @@ export type AssemblyJobState = {
   runId?: string;
   /** The version that joined, when a newer one stores and deletes the rest. */
   joinedBy?: string;
+  /** The version of the scripts that made the files. */
+  madeBy?: string;
   phase?: AssemblyJobPhase;
   attempts: number;
   sourceIdx: number;
@@ -135,7 +137,7 @@ export function validateAssemblyReport(
   checkNoReportError(report, "prepare assemble");
   eq("assembly report command", report.command, "prepare");
   eq("assembly report operation", report.operation, "assemble");
-  eq("assembly report config_commit", report.config_commit, plan.configCommit);
+  eq("assembly report config_commit", report.config_commit, scriptsOf(plan));
   const input = asRecord(report.input, "assembly report input");
   eq("assembly report dataset", input.dataset, meta.datasetId);
   assertCanonicalReportCounty(
@@ -147,7 +149,7 @@ export function validateAssemblyReport(
   const script = asRecord(report.script, "assembly report script");
   eq("assembly report assembler", script.assembler, meta.assemble);
   eq("assembly script step", script.step, "assemble");
-  eq("assembly script commit", script.commit, plan.configCommit);
+  eq("assembly script commit", script.commit, scriptsOf(plan));
   assertCanonicalReportCounty(
     script.state,
     script.county,
@@ -744,7 +746,7 @@ export function datasetAssembler(deps: {
               "check-migrated",
               async () =>
                 countyMigrated(deps.root, plan.fips) &&
-                isCurrentVersion(deps.countyDb(plan.fips), plan.configCommit),
+                isCurrentVersion(deps.countyDb(plan.fips), plan),
             ))
           )
             return;
@@ -929,6 +931,19 @@ export function datasetAssembler(deps: {
           const failStageOrAssemble = (error: string) =>
             job!.rebuildAttempts ? retryRebuild(error) : failAttempt(error);
 
+          const writeManifest = () =>
+            writeAssemblyManifestFromPages(
+              pagesDir,
+              manifestPath,
+              scriptsOf(plan),
+              sources,
+              snapshotCounts,
+            );
+          /** Other scripts cannot make the same files again. */
+          const madeByOthers =
+            job.joinedBy !== undefined ||
+            (job.madeBy ?? plan.configCommit) !== scriptsOf(plan);
+
           if (job.phase === "stage") {
             if (job.sourceIdx < sources.length) {
               const sourceId = sources[job.sourceIdx];
@@ -998,14 +1013,7 @@ export function datasetAssembler(deps: {
               ctx,
               "write-manifest",
               verifyOwner,
-              () =>
-                writeAssemblyManifestFromPages(
-                  pagesDir,
-                  manifestPath,
-                  plan.configCommit,
-                  sources,
-                  snapshotCounts,
-                ),
+              writeManifest,
             );
             if (manifestRes.outcome === "aborted") return;
             if (manifestRes.outcome === "failed")
@@ -1043,13 +1051,15 @@ export function datasetAssembler(deps: {
                     return made;
                   await removeTree(outDir);
                 }
+                // Again, as other scripts may run now than when it was read.
+                await writeManifest();
                 // A CLI that outlived a killed node may still write to its own.
                 for (const name of names)
                   if (name.startsWith(".assemble-"))
                     await removeTree(join(runDir, name)).catch(() => {});
 
                 const { cli } = await deps.resolve();
-                const pinned = pinnedCli(cli, plan.configCommit);
+                const pinned = pinnedCli(cli, scriptsOf(plan));
                 const { params: asmParams, timeoutMs } = resolveAssemblyConfig(
                   c,
                   datasetId,
@@ -1103,7 +1113,7 @@ export function datasetAssembler(deps: {
               (asmRes.value.count !== job.declaredCount ||
                 asmRes.value.indexSha256 !== job.indexSha256)
             )
-              return void (await failClosed(
+              return void (await (madeByOthers ? failAttempt : failClosed)(
                 `Assembly rebuild diverged from original run ${runId}: count ${asmRes.value.count}/${job.declaredCount}, index ${asmRes.value.indexSha256.slice(0, 12)}/${job.indexSha256?.slice(0, 12) ?? "missing"}`,
               ));
             job.declaredCount = asmRes.value.count;
@@ -1111,6 +1121,7 @@ export function datasetAssembler(deps: {
             job.indexBytes = asmRes.value.indexBytes;
             job.pageRoot = asmRes.value.pageRoot;
             job.phase = "commit";
+            job.madeBy = scriptsOf(plan);
             return void (await next());
           }
 
@@ -1322,7 +1333,7 @@ export function datasetAssembler(deps: {
                 try {
                   db.transaction(
                     (tx) => {
-                      if (!isCurrentVersion(tx, plan.configCommit))
+                      if (!isCurrentVersion(tx, plan))
                         throw new AssignmentAborted("Configuration changed");
                       // Read again: the county may have got more of them.
                       const { transforms } = tx
@@ -1425,9 +1436,8 @@ export function datasetAssembler(deps: {
                 job.scratchFailed = true;
                 return void (await retryPage(err));
               }
-              // Another version cannot make the same files again. A new run
-              // skips the parcels that are stored.
-              return void (await (job.joinedBy
+              // A new run skips the parcels that are stored.
+              return void (await (madeByOthers
                 ? failAttempt(err)
                 : retryRebuild(err)));
             }

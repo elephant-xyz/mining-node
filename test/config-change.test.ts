@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { and, asc, eq, getTableName, inArray, max } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
-import { adoptConfig, neverAdopted } from "../src/config-change.ts";
+import { adoptConfig, neverAdopted, switchPlan } from "../src/config-change.ts";
 import {
   isCurrentVersion,
   openCountyDb,
@@ -1004,17 +1004,21 @@ function crashesAfter(
   db: CountyDb,
   next: CountyPlan,
   before: CountyPlan,
+  change: (
+    ...args: Parameters<typeof adoptConfig>
+  ) => Promise<unknown> = adoptConfig,
 ) {
   let left = writes;
   const crashing = new Proxy(db, {
     get(target, name) {
       const value = Reflect.get(target, name);
-      if (!["transaction", "update"].includes(String(name))) return value;
+      if (!["transaction", "update", "insert"].includes(String(name)))
+        return value;
       if (!left--) throw Error("crash");
       return value.bind(target);
     },
   });
-  return adoptConfig(crashing, next, before, 1).then(
+  return change(crashing, next, before, 1).then(
     () => false,
     (e) => {
       assert.equal(e.message, "crash");
@@ -1080,11 +1084,55 @@ test("a switch cut short between any two writes ends the same when it runs again
   }
 });
 
+test("new scripts cut short between any two writes end the same when they run again, or when the rows move after all", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 5000 });
+  const first = everything(A);
+  const partlyFailed = async () => {
+    const db = await openTestCounty(t);
+    halfway(db);
+    joinedCounty(db, ["deed-1"], { status: "failed", job: freshJob }, first);
+    addRecord(db, first, "assessor", "6", { steps: { county: "blocked" } });
+    await adoptConfig(db, first);
+    db.update(datasets).set({ status: "failed", lastError: "x" }).run();
+    db.update(steps)
+      .set({ status: "rejected" })
+      .where(eq(steps.transformId, "tax"))
+      .run();
+    return db;
+  };
+  const whole = await partlyFailed();
+  const next = await switchPlan(whole, everything(B), first);
+  assert.deepEqual(versionsIn({ plan: next }), [A, B]);
+  const moved = await partlyFailed();
+  await adoptConfig(moved, everything(C), first);
+  const isMarker = (row: string) => row.includes("scripts:");
+  const withoutMarkers = (db: CountyDb) =>
+    allRows(db).map((rows) => rows.filter((row) => !isMarker(row)));
+
+  for (let writes = 0; ; writes++) {
+    const db = await partlyFailed();
+    const args = [writes, db, everything(B), first] as const;
+    if (!(await crashesAfter(...args, switchPlan))) {
+      assert.equal(writes, 3);
+      break;
+    }
+    assert.equal(isCurrentVersion(db, first), writes === 0);
+    await switchPlan(db, everything(B), first);
+    assert.deepEqual(allRows(db), allRows(whole), `after ${writes} writes`);
+
+    // The release before knows nothing of this, and moves the rows.
+    const back = await partlyFailed();
+    await crashesAfter(writes, back, everything(B), first, switchPlan);
+    await adoptConfig(back, everything(C), first);
+    assert.deepEqual(withoutMarkers(back), withoutMarkers(moved));
+  }
+});
+
 test("work of the old version is refused before the first row moves", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
   const switched = adoptConfig(db, under(B), sacramento, 1);
-  assert.equal(isCurrentVersion(db, A), false);
+  assert.equal(isCurrentVersion(db, sacramento), false);
   await switched;
 });
 
@@ -1201,6 +1249,7 @@ async function nodeWithNewConfig(t: TestContext, pinnedPlan = sacramento) {
       county: status.counties.sacramento,
       started,
       pinned: pinned?.plan.configCommit,
+      plan: pinned?.plan,
     };
   };
   return {
@@ -1227,6 +1276,92 @@ test("the fleet moves a county's work before it starts anything with the new pla
       ["permits", B],
       ["permits_current", B],
     ],
+  );
+});
+
+const A_DAY = 86_400_001;
+const versionsIn = ({ plan }: { plan?: CountyPlan }) => [
+  plan?.configCommit,
+  plan?.scriptsCommit,
+];
+
+/** The county of `nodeWithNewConfig`, whose rows are all under version A. */
+async function settledNode(t: TestContext) {
+  const node = await nodeWithNewConfig(t);
+  halfway(node.db);
+  addRecord(node.db, sacramento, "assessor", "6", {
+    steps: { county: "blocked", tax: "rejected" },
+  });
+  addRecord(node.db, sacramento, "assessor", "7", { steps: { tax: "failed" } });
+  node.db.update(county).set({ configCommit: A }).run();
+  return node;
+}
+
+test("new scripts leave every row where it is and give failed work another try", async (t) => {
+  const { db, pass, plan } = await settledNode(t);
+  const before = workUnder(db, A);
+  plan(under(B));
+
+  const { started, pinned } = await pass();
+
+  const withNewScripts = { ...sacramento, scriptsCommit: B };
+  assert.deepEqual(started.map(versionsIn), [
+    [A, B],
+    [A, B],
+  ]);
+  assert.equal(pinned, A);
+  const after = workUnder(db, A);
+  assert.deepEqual({ ...after, steps: [] }, { ...before, steps: [] });
+  assert.equal(after.steps.length, before.steps.length);
+  assert.deepEqual(statuses(db, A), {
+    county: { 1: "completed", 2: "completed", 6: "ready", 7: "completed" },
+    tax: { 1: "completed", 2: "ready", 6: "ready", 7: "failed" },
+    permits: { 3: "completed" },
+  });
+  for (const step of after.steps)
+    assert.deepEqual([step.lastError, step.nextRetryAt], [null, null]);
+
+  // Work that still runs the old scripts is refused, also by the next change.
+  assert.equal(isCurrentVersion(db, sacramento), false);
+  assert.equal(isCurrentVersion(db, withNewScripts), true);
+});
+
+test("rows move once the plan changes, and keep the version that made them", async (t) => {
+  const { db, pass, plan, configure, tick } = await settledNode(t);
+  plan(under(B));
+  await pass();
+  db.update(steps)
+    .set({ status: "completed", madeCommit: B })
+    .where(eq(steps.status, "ready"))
+    .run();
+
+  configure(3);
+  tick(A_DAY); // Until then its sources are busy.
+  plan(withPermits(C));
+  const { pinned } = await pass();
+
+  assert.equal(pinned, C);
+  assert.equal(isCurrentVersion(db, withPermits(C)), true);
+  assert.equal(workUnder(db, A).records.length, 0);
+  const made = db.select().from(steps).where(eq(steps.configCommit, C)).all();
+  assert.deepEqual(
+    [A, B, null].map((by) => made.filter((s) => s.madeCommit === by).length),
+    [5, 3, 1],
+  );
+});
+
+test("going back to the scripts of the rows' own version works as well", async (t) => {
+  const { db, pass, plan, configure, tick } = await settledNode(t);
+  plan(under(B));
+  await pass();
+  configure(3);
+  tick(A_DAY);
+  plan(sacramento);
+  assert.deepEqual(versionsIn(await pass()), [A, undefined]);
+  assert.equal(isCurrentVersion(db, sacramento), true);
+  assert.equal(
+    isCurrentVersion(db, { ...sacramento, scriptsCommit: B }),
+    false,
   );
 });
 

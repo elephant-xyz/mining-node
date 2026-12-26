@@ -38,6 +38,7 @@ import {
   isTransientPlanError,
   pinnedCli,
   planCounty,
+  scriptsOf,
   planFingerprint,
   sourceWorkerKey,
   validatePlannedCounty,
@@ -1001,7 +1002,7 @@ export function services(
       client.drain(
         msg,
         r.rpc.sendOpts({
-          idempotencyKey: `${msg.plan.configCommit}:${msg.c.generation}:${Math.floor(now / 10_000)}`,
+          idempotencyKey: `${scriptsOf(msg.plan)}:${msg.c.generation}:${Math.floor(now / 10_000)}`,
         }),
       );
   };
@@ -1580,7 +1581,13 @@ export function services(
               const next = adopting.plan;
               const switched = await ctx.run("switch:" + name, async () => {
                 try {
-                  return { done: await switchConfig(next, existing?.plan) };
+                  const plan = await switchConfig(next, existing?.plan);
+                  if (!plan) return { done: false };
+                  // After a rollback to a release that only knows "done", it
+                  // has to switch again if the rows stayed where they were.
+                  return plan.configCommit === next.configCommit
+                    ? { done: true }
+                    : { done: false, plan };
                 } catch (e) {
                   return { error: e instanceof Error ? e.message : String(e) };
                 }
@@ -1589,11 +1596,11 @@ export function services(
                 tryLater("config error: " + switched.error.slice(0, 200));
                 continue;
               }
-              if (!switched.done) {
+              if (!switched.done && !switched.plan) {
                 counties[name] = "switching to the new configuration";
                 continue;
               }
-              plan = next;
+              plan = switched.plan ?? next;
               ctx.clear("adopting:" + name);
               ctx.set("plan:" + name, { plan, fingerprint });
               ctx.clear("planFailure:" + name);
@@ -1887,10 +1894,10 @@ export function services(
                       plan.state,
                       plan.scriptCounty,
                     );
-                    if (!tree || tree.headSha === plan.configCommit)
-                      return null;
+                    const scripts = scriptsOf(plan);
+                    if (!tree || tree.headSha === scripts) return null;
                     const pinnedTreeSha = await cliConfigs.countyTreeAtCommit(
-                      plan.configCommit,
+                      scripts,
                       plan.state,
                       plan.scriptCounty,
                     );

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { CliTransportError, shortReport } from "./cli-serve.ts";
 import {
   FULL_COMMIT_SHA,
+  scriptsOf,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
@@ -276,7 +277,7 @@ function validateTransformProvenance(
   strictManifest = false,
 ): { scriptPath: string; scriptSha256: string } {
   const script = asRecord(rawScript, "transform report script");
-  eq("transform provenance commit", script.commit, plan.configCommit);
+  eq("transform provenance commit", script.commit, scriptsOf(plan));
   eq("transform provenance id", script.transform, transformId);
   eq("transform provenance dataset", script.dataset, datasetId);
   eq("transform provenance data_group", script.data_group, publicationGroup);

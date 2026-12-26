@@ -34,6 +34,7 @@ import {
 } from "../src/shared-publisher.ts";
 import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
 import {
+  moveRowsNext,
   addUnplanned,
   cliFlag,
   COMMIT_A,
@@ -1180,6 +1181,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     again: false,
   });
 
+  moveRowsNext(root, "04021");
   activePlanReport = pinalPlanReport(COMMIT_B);
   cfg = cfgAt(2);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
@@ -1237,6 +1239,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     sourceId: "assessor",
     again: false,
   });
+  moveRowsNext(root, "04021");
   activePlanReport = pinalPlanReport(COMMIT_A);
   cfg = cfgAt(3);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 3);
@@ -1354,6 +1357,7 @@ test("preserves unsuperseded open pending and published records across repins wh
     sourceId: "assessor",
     again: false,
   });
+  moveRowsNext(root, "04021");
   activePlanReport = pinalPlanReport(COMMIT_B);
   cfg = cfgAt(2);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
@@ -1853,6 +1857,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
       sourceId: "assessor",
       again: false,
     });
+    moveRowsNext(root, "04021");
     activePlanReport = pinalPlanReport(COMMIT_B);
     cfg = cfgAt(2);
     await writeOwner(
@@ -1948,6 +1953,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
       sourceId: "assessor",
       again: false,
     });
+    moveRowsNext(root, "04021");
     activePlanReport = pinalPlanReport(COMMIT_B);
     cfg = cfgAt(2);
     await writeOwner(
@@ -2103,6 +2109,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
       sourceId: "assessor",
       again: false,
     });
+    moveRowsNext(root, "04021");
     activePlanReport = pinalPlanReport(COMMIT_B);
     cfg = cfgAt(2);
     await writeOwner(

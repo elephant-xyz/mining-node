@@ -101,7 +101,7 @@ export const records = sqliteTable(
     registeredAt: integer("registered_at").notNull(),
     /** Finished workflow runs, so a retry gets a fresh workflow key. */
     runs: integer().notNull().default(0),
-    /** Config version of the latest download, if there was more than one. */
+    /** Config version of the latest download, if its place names another. */
     fetchedCommit: text("fetched_commit"),
     cleanupPhase:
       text("cleanup_phase").$type<
@@ -155,7 +155,7 @@ export const steps = sqliteTable(
     reprocessedAt: integer("reprocessed_at"),
     updatedAt: integer("updated_at").notNull(),
     completedAt: integer("completed_at"),
-    /** Config version that finished this step, once the county has moved on. */
+    /** Config version that finished this step, if not `configCommit`. */
     madeCommit: text("made_commit"),
   },
   (t) => [

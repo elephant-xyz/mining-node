@@ -90,7 +90,10 @@ export type PlannedTransform = z.infer<typeof transformSchema>;
 
 export type CountyPlan = {
   version: 1;
+  /** The version the county's rows are under. */
   configCommit: string;
+  /** The version of the scripts, if the rows stayed under an older one. */
+  scriptsCommit?: string;
   state: string;
   county: string;
   scriptCounty: string;
@@ -114,6 +117,13 @@ const hasDuplicates = (items: readonly string[]) =>
 
 export const sourceWorkerKey = (county: string, sourceId: string) =>
   `${county}~${sourceId}`;
+
+/** The config version that runs, and that made what comes out. */
+export const scriptsOf = ({
+  configCommit,
+  scriptsCommit,
+}: Pick<CountyPlan, "configCommit" | "scriptsCommit">) =>
+  scriptsCommit ?? configCommit;
 
 export function pinnedCli(cli: Cli, configCommit: string): Cli {
   if (!FULL_COMMIT_SHA.test(configCommit))

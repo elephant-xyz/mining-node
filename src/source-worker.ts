@@ -437,7 +437,7 @@ export function sourceWorker(
           async () =>
             countyMigrated(deps.root, plan.fips) &&
             // Nor may a call do anything that carries an old plan.
-            isCurrentVersion(deps.db(plan.fips), configCommit),
+            isCurrentVersion(deps.db(plan.fips), plan),
         ))
       )
         return;

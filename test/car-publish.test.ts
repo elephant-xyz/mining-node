@@ -29,6 +29,7 @@ import type {
 } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
 import {
+  moveRowsNext,
   addUnplanned,
   carText,
   cliFlag,
@@ -297,7 +298,9 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     atlas.atlas,
   );
   t.after(() => runtime.close());
-  const repin = async (commit: string, fields?: string[]) => {
+  let listedUnder = COMMIT_A;
+  /** Another version of the configuration, which only changes scripts. */
+  const newScripts = async (commit: string, fields?: string[]) => {
     await h.invoke("HarvestFleet", "studio", "sourceDone", {
       name: "pinal",
       sourceId: "assessor",
@@ -308,6 +311,12 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     const generation = ++cfg.counties.pinal.generation;
     await writeOwner(ownerFile, "studio", generation);
     await h.invoke("HarvestFleet", "studio", "reconcile");
+  };
+  /** One that the county's rows move to. */
+  const repin = async (commit: string, fields?: string[]) => {
+    moveRowsNext(root, "04021");
+    listedUnder = commit;
+    await newScripts(commit, fields);
   };
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const key = "04021~" + gKey;
@@ -335,6 +344,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
       ...(transformId ? { transformId } : {}),
       publicationGroup: group,
       configCommit: report.config_commit,
+      listedUnder,
       generation: cfg.counties.pinal.generation,
     });
     return join(root, archive.location);
@@ -357,6 +367,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     network,
     uploads,
     repin,
+    newScripts,
     validations,
     faults,
     runtime,
@@ -571,6 +582,25 @@ test("a new manifest revision with the same key can extend the previous CAR with
     await readFile(join(dir, "out", "pinal-county.car"), "utf8"),
     "100=first,200=second",
   );
+});
+
+test("new scripts go on with the same list of outputs, and make the next CAR", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=first");
+  const first = await p.run();
+  p.atlas.setPrStatus(first.pending!.pr, "merged");
+  await p.run();
+  await p.newScripts(COMMIT_B, ["parcel_identifier"]);
+  assert.equal((await p.run()).stage, "unchanged");
+  await p.seed("100", "100=second");
+  await p.seed("200", "200=new");
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(next.activePin, COMMIT_A, "the version of the rows");
+  assert.deepEqual(p.inputs, [["100=first"], ["100=second", "200=new"]]);
+  assert.equal(await p.car(), "100=second,200=new");
+  assert.match(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_B));
+  assert.doesNotMatch(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_A));
 });
 
 test("rolling back a pin cannot replay a retired change over a newer confirmed CAR", async (t) => {

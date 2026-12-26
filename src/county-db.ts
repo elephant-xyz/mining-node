@@ -15,11 +15,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
-import type { Query } from "drizzle-orm";
+import { and, eq, sql, type Query, type SQLWrapper } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { migrations } from "./county-migrations.ts";
-import { county } from "./county-schema.ts";
+import { scriptsOf, type CountyPlan } from "./county-plan.ts";
+import { county, sources } from "./county-schema.ts";
 import { availableBytesAt, type DiskProbe } from "./disk-pressure.ts";
 import { assertFips } from "./input-state.ts";
 
@@ -143,26 +144,65 @@ export function countyDbClient(db: object): object {
 }
 
 type CurrentVersionQuery = {
-  get: () => { now: string | null } | undefined;
+  get: () => { now: string | null; scripts: string | null } | undefined;
 };
 const currentVersionQueries = new WeakMap<object, CurrentVersionQuery>();
 
 /**
+ * Says which scripts a county runs whose rows stayed under an older version. No
+ * source has this id, and no version this name. A row and not a new column:
+ * that would copy every county's database once more before the update.
+ */
+const scriptsRow = (configCommit: SQLWrapper | string) =>
+  and(
+    eq(sources.sourceId, ""),
+    eq(sources.configCommit, sql`'scripts:' || ${configCommit}`),
+  );
+
+/** From here on, work with other scripts is refused. */
+export function setScripts(db: CountyDb, plan: CountyPlan) {
+  db.transaction((tx) => {
+    tx.delete(sources).where(eq(sources.sourceId, "")).run();
+    if (plan.scriptsCommit)
+      tx.insert(sources)
+        .values({
+          sourceId: "",
+          configCommit: "scripts:" + plan.configCommit,
+          progress: { configCommit: plan.scriptsCommit },
+        })
+        .run();
+  });
+}
+
+/**
  * False for work that still carries a configuration the county has left. Ask in
- * the transaction that writes, so nothing is stored under the old version.
+ * the transaction that writes, so nothing is stored under the old version. The
+ * publisher only names the version of the rows: it reads what is there.
  */
 export function isCurrentVersion(
   db: Pick<CountyDb, "select">,
-  configCommit: string,
+  version: string | Pick<CountyPlan, "configCommit" | "scriptsCommit">,
 ): boolean {
   const key = countyDbClient(db);
   let stmt = currentVersionQueries.get(key);
   if (!stmt) {
-    stmt = db.select({ now: county.configCommit }).from(county).prepare();
+    stmt = db
+      .select({
+        now: county.configCommit,
+        scripts: sql<string | null>`${sources.progress} ->> 'configCommit'`,
+      })
+      .from(county)
+      .leftJoin(sources, scriptsRow(county.configCommit))
+      .prepare();
     currentVersionQueries.set(key, stmt);
   }
   const row = stmt.get();
-  return !row?.now || row.now === configCommit;
+  if (!row?.now) return true;
+  if (typeof version === "string") return row.now === version;
+  return (
+    row.now === version.configCommit &&
+    (row.scripts ?? row.now) === scriptsOf(version)
+  );
 }
 
 /**

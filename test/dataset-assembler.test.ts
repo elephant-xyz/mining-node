@@ -19,7 +19,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
-import { adoptConfig } from "../src/config-change.ts";
+import { switchPlan } from "../src/config-change.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { county, datasets, records, steps } from "../src/county-schema.ts";
@@ -268,8 +268,9 @@ async function setup(
     /** What the fleet does when the county gets another configuration. */
     async adopt(next: CountyPlan) {
       const own = openCountyDb(root, plan.fips);
-      await adoptConfig(own, next, current).finally(() => own.$client.close());
-      current = next;
+      current = await switchPlan(own, next, current).finally(() =>
+        own.$client.close(),
+      );
     },
     /** Lets the planned wait pass, which must be this long, and goes on. */
     async retryAfter(ms: number) {
@@ -1322,6 +1323,140 @@ test("a join that stopped for good goes on after a configuration change", async 
   await s.run();
   await s.drain();
   assertJoinedOnce(s, 60);
+});
+
+/** The next version changes nothing but the join script. */
+const newScripts = hillsboroughPlan(COMMIT_B);
+const joinOfScripts: Cli = async (args) => {
+  const report = await joinByParcel(args);
+  const inputs = await readFile(cliFlag(args, "--inputs"), "utf8");
+  if (JSON.parse(inputs).config_commit !== COMMIT_A)
+    await editIndex(args, (line) => ({
+      ...line,
+      sources: line.sources.toReversed(),
+    }));
+  return report;
+};
+function assertGoneOn(s: Setup, count: number, joins: number) {
+  const { status, configCommit, job } = s.dataset();
+  assert.deepEqual(
+    [status, configCommit, job?.phase],
+    ["completed", COMMIT_A, "done"],
+  );
+  assert.deepEqual(
+    s
+      .joined()
+      .map((r) => r.recordKey)
+      .sort(),
+    parcels(count),
+  );
+  for (const record of s.joined()) assert.ok(zipOf(s, record));
+  assert.equal(s.deleted().length, count, "the permits, once each");
+  assert.equal(s.node.joins, joins);
+}
+
+for (const [phase, half, madeBy] of [
+  ["stage", (job) => job.sourceOffset === 25, COMMIT_B],
+  ["assemble", () => true, COMMIT_B],
+  ["commit", (job) => job.committedRecords === 25, COMMIT_A],
+  ["ack", (job) => job.ackOffset === 25, COMMIT_A],
+] as [string, (job: AssemblyJobState) => boolean, string][])
+  test(`new scripts during ${phase} do not start the join again`, async (t) => {
+    const s = await setup(t, { cli: joinOfScripts });
+    await s.adopt(s.plan);
+    await s.start(60);
+    const reached = () => {
+      const { job } = s.dataset();
+      return job?.phase === phase && half(job);
+    };
+    while (!reached()) await s.run();
+    s.h.sent.length = 0;
+    const before = [s.dataset(), s.joined()];
+
+    await s.adopt(newScripts);
+    // A call that was still queued with the old scripts.
+    await s.runWith(s.plan);
+    assert.deepEqual([s.dataset(), s.joined()], before);
+
+    await s.run();
+    await s.drain();
+    assertGoneOn(s, 60, 1);
+    assert.equal(s.dataset().attempts, 1);
+    assert.equal(s.dataset().job?.madeBy, madeBy);
+  });
+
+test("a join that ends after the scripts changed is stored", async (t) => {
+  const s: Setup = await setup(t, {
+    cli: async (args) => {
+      await s.adopt(newScripts);
+      return joinOfScripts(args);
+    },
+  });
+  await s.adopt(s.plan);
+  await s.start(60);
+  await s.drain();
+  assert.equal(s.dataset().job?.phase, "commit");
+  await s.run();
+  await s.drain();
+  assertGoneOn(s, 60, 1);
+});
+
+test("new scripts join again what lost its files, except for the parcels stored", async (t) => {
+  const s = await setup(t, { cli: joinOfScripts });
+  await s.adopt(s.plan);
+  await s.start(60);
+  while (s.dataset().job?.committedRecords !== 25) await s.run();
+  const stored = s.joined();
+  s.h.sent.length = 0;
+  await s.adopt(newScripts);
+  await rm(join(s.root, "assembly-work"), { recursive: true });
+
+  await s.run();
+  await s.drain();
+  await s.retryAfter(1000); // still missing
+  await s.retryAfter(1000); // the new scripts join
+  assertGoneOn(s, 60, 2);
+  assert.deepEqual(s.joined().slice(0, 25), stored);
+});
+
+test("a rebuild that new scripts take over is made again as a new run", async (t) => {
+  const s = await setup(t, {
+    cli: joinOfScripts,
+    hooks: beforeCommit(2, () =>
+      rm(join(s.root, "assembly-work"), { recursive: true }),
+    ),
+  });
+  await s.adopt(s.plan);
+  await s.start(60);
+  while (!s.dataset().job?.rebuildAttempts) {
+    s.h.advanceClock(1000);
+    await s.run();
+  }
+  s.h.sent.length = 0;
+  await s.adopt(newScripts);
+  s.h.advanceClock(1000);
+  await s.run();
+  await s.drain();
+  await s.retryAfter(1000);
+  assertGoneOn(s, 60, 3);
+});
+
+test("a join that stopped for good starts again with new scripts", async (t) => {
+  const s = await setup(t, { cli: joinOfScripts });
+  await s.adopt(s.plan);
+  await s.start(60);
+  while (s.dataset().job?.committedRecords !== 25) await s.run();
+  s.h.sent.length = 0;
+  const { job } = s.dataset();
+  s.db
+    .update(datasets)
+    .set({ status: "failed", job: { ...job!, phase: "failed" } })
+    .run();
+
+  await s.adopt(newScripts);
+  await s.run();
+  await s.drain();
+  assertGoneOn(s, 60, 2);
 });
 
 test("a transform added without a new version reaches the parcels stored before and after", async (t) => {
