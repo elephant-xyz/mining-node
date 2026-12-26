@@ -16,7 +16,7 @@ import {
 } from "../src/county-schema.ts";
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { adoptConfig } from "../src/config-change.ts";
-import { deleteInput } from "../src/input-cleanup.ts";
+import { deleteInput, releaseTimes } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
   createTransformLimiter,
@@ -716,9 +716,15 @@ test("an input ZIP is only deleted by its owner, unread, unchanged and in its ow
     verify: async () => {},
   };
   const attempt = (now: number, verify = deps.verify) =>
-    deleteInput({ ...deps, verify }, id, 1000, now);
+    deleteInput(
+      { ...deps, verify },
+      id,
+      releaseTimes(n.db, [id]).get(id),
+      1000,
+      now,
+    );
 
-  assert.deepEqual(await deleteInput(deps, "s-unknown", 1000, 1), {
+  assert.deepEqual(await deleteInput(deps, "s-unknown", null, 1000, 1), {
     outcome: "missing",
   });
   const waiting = await attempt(1);
@@ -1367,6 +1373,33 @@ test("RecordFeeder/drain deletes ZIPs while a long wave goes on, each only after
   assert.ok(syncs >= 2);
   for (const id of gone()) assert.ok(durable.has(id), id);
   assert.equal(gone().length, total);
+});
+
+test("RecordFeeder/drain keeps a ZIP that was released again during the sync, until the next one", async (t) => {
+  const n = await pinal(t, transformCli().cli);
+  const ids = await n.seed(["P-1", "P-2"]);
+  const left: boolean[][] = [];
+  watchSyncs(
+    t,
+    () => {},
+    () => {
+      if (!left.length)
+        n.db
+          .update(records)
+          .set({ cleanupUpdatedAt: 1 })
+          .where(eq(records.archiveId, ids[0]))
+          .run();
+      left.push(ids.map((id) => existsSync(n.zip(id))));
+    },
+  );
+
+  await n.drain();
+
+  assert.deepEqual(left, [
+    [true, true],
+    [true, false],
+  ]);
+  for (const id of ids) assert.equal(existsSync(n.zip(id)), false);
 });
 
 test("RecordFeeder/drain ends no wave while its deletions still run, even if one of them breaks", async (t) => {

@@ -28,7 +28,7 @@ import {
 } from "./county-db.ts";
 import { pinnedCli, type CountyPlan } from "./county-plan.ts";
 import { datasets, records, steps } from "./county-schema.ts";
-import { deleteInput, releaseInput } from "./input-cleanup.ts";
+import { deleteInput, releaseInput, releaseTimes } from "./input-cleanup.ts";
 import {
   asRecord,
   AssignmentAborted,
@@ -1486,6 +1486,7 @@ export function datasetAssembler(deps: {
                     },
                     { behavior: "immediate" },
                   );
+                  const released = releaseTimes(db, unread);
                   await syncCountyDb(db);
                   for (const archiveId of unread)
                     await deleteInput(
@@ -1496,6 +1497,7 @@ export function datasetAssembler(deps: {
                         verify: checkOwner,
                       },
                       archiveId,
+                      released.get(archiveId),
                       c.retryMs,
                       ackedAt,
                     );

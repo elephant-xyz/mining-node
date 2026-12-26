@@ -13,6 +13,11 @@ import {
 } from "../src/catch-up.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { records, requests, steps } from "../src/county-schema.ts";
+import {
+  deleteInput,
+  releaseInput,
+  releaseTimes,
+} from "../src/input-cleanup.ts";
 import { sourceArchiveKey, sourceRecordKey } from "../src/input-state.ts";
 
 const A = "a".repeat(40);
@@ -117,6 +122,45 @@ test("a record whose ZIP is gone is fetched again into the same record, for the 
   assert.equal(saved[0].cleanupAttempt, null);
   assert.deepEqual(statuses(), { county: "completed", sales: "ready" });
   assert.equal(db.$count(requests).sync(), 0);
+});
+
+test("a slow cleanup does not delete the ZIP that was fetched again meanwhile", async (t) => {
+  const { db, store, zip, archiveId, step, update } = await fetchedParcel(t);
+  step("sales", "pending");
+  const old = releaseTimes(db, [archiveId]).get(archiveId);
+  update();
+  const target = catchUpTarget(db, FIPS, archiveId);
+  const { archive } = await store.putSourceArchive(target, await zip("second"));
+  db.transaction((tx) => storeCatchUp(tx, archiveId, archive, 9));
+  const remove = (releasedAt: typeof old, verify = async () => {}) =>
+    deleteInput(
+      { db, fips: FIPS, artifacts: store, verify },
+      archiveId,
+      releasedAt,
+      1000,
+      20,
+    );
+  const release = (now: number) =>
+    db.transaction((tx) => {
+      tx.update(steps).set({ status: "completed" }).run();
+      assert.ok(releaseInput(tx, archiveId, now));
+    });
+  release(10);
+
+  assert.deepEqual(await remove(old), { outcome: "retained" });
+  await store.verifyArchive(archive);
+
+  // Also if it is released again while the deletion checks the owner.
+  const first = releaseTimes(db, [archiveId]).get(archiveId);
+  const meanwhile = async () => {
+    db.update(records).set({ cleanupPhase: null }).run();
+    release(11);
+  };
+  assert.deepEqual(await remove(first, meanwhile), { outcome: "retained" });
+  await store.verifyArchive(archive);
+
+  const now = releaseTimes(db, [archiveId]).get(archiveId);
+  assert.equal((await remove(now)).outcome, "deleted");
 });
 
 test("a record gets its own place next to the requests that are already open", async (t) => {

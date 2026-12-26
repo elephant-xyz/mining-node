@@ -465,6 +465,33 @@ test("a page is on disk before Restate learns of it, and before its inputs are d
   assert.equal((await s.status())?.phase, "done");
 });
 
+test("the assembler keeps a ZIP that was released again during its sync", async (t) => {
+  const s = await setup(t);
+  const released = () =>
+    s.sourceRecords("permits").filter((r) => r.cleanupPhase === "deleting");
+  let again: string | undefined;
+  watchSyncs(
+    t,
+    () => {},
+    () => {
+      if (again || !released().length) return;
+      again = released()[0].archiveId;
+      s.db
+        .update(records)
+        .set({ cleanupUpdatedAt: 1 })
+        .where(eq(records.archiveId, again))
+        .run();
+    },
+  );
+  await s.start(5);
+  await s.drain();
+  const left = s.sourceRecords("permits").filter((r) => zipOf(s, r));
+  assert.deepEqual(
+    left.map((r) => r.archiveId),
+    [again],
+  );
+});
+
 /** Stops the assembler after its first stored page and rewinds its job. */
 async function storeFirstPageTwice(t: TestContext) {
   let crashed = false;

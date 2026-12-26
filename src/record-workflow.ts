@@ -45,6 +45,7 @@ import {
   archiveRef,
   deleteInput,
   releaseInput,
+  releaseTimes,
   type Tx,
 } from "./input-cleanup.ts";
 import {
@@ -1059,10 +1060,12 @@ export function recordWorkflow(deps: Deps) {
         });
         if (owned && released)
           await ctx.run("delete-input", async () => {
+            const at = releaseTimes(db, [archiveId]).get(archiveId);
             await syncCountyDb(db);
             return deleteInput(
               { db, fips: plan.fips, artifacts: deps.artifacts, verify },
               archiveId,
+              at,
               c.retryMs,
               now,
             );
@@ -1149,6 +1152,7 @@ async function drainWave(
     deletingIds = batch;
     deleting = (async () => {
       try {
+        const releases = releaseTimes(db, batch);
         await syncCountyDb(db);
         const cleanup = {
           db,
@@ -1159,7 +1163,13 @@ async function drainWave(
         const queue = batch.values();
         const deleteQueued = async () => {
           for (const archiveId of queue)
-            await deleteInput(cleanup, archiveId, c.retryMs, stamp());
+            await deleteInput(
+              cleanup,
+              archiveId,
+              releases.get(archiveId),
+              c.retryMs,
+              stamp(),
+            );
         };
         // Not Promise.all: a retry must not start while deletions still run.
         const done = await Promise.allSettled(

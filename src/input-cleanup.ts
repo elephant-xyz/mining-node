@@ -1,5 +1,5 @@
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, isNull, notInArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import type { ArtifactStore } from "./artifact-store.ts";
 import type { CountyDb } from "./county-db.ts";
 import { records, redos, steps } from "./county-schema.ts";
@@ -109,7 +109,22 @@ export function releaseInput(tx: Tx, archiveId: string, now: number) {
   return true;
 }
 
+/**
+ * When each input was released. Read it before the database sync that allows
+ * the deletion: a ZIP fetched again since then waits for a sync of its own.
+ */
+export const releaseTimes = (db: CountyDb, archiveIds: string[]) =>
+  new Map(
+    db
+      .select({ id: records.archiveId, at: records.cleanupUpdatedAt })
+      .from(records)
+      .where(inArray(records.archiveId, archiveIds))
+      .all()
+      .map(({ id, at }) => [id, at]),
+  );
+
 class OwnerChanged extends Error {}
+class ReleasedAgain extends Error {}
 
 /** Deletes one input ZIP that nobody needs any more, or says why it stays. */
 export async function deleteInput(
@@ -121,6 +136,8 @@ export async function deleteInput(
     verify: () => Promise<void>;
   },
   archiveId: string,
+  /** From `releaseTimes`, before the last sync. */
+  releasedAt: number | null | undefined,
   retryMs: number,
   now: number,
 ): Promise<InputCleanupOutcome> {
@@ -129,15 +146,19 @@ export async function deleteInput(
   const record = db.select().from(records).where(byId).get();
   if (!record) return { outcome: "missing" };
   if (record.cleanupPhase === "deleted") return { outcome: "already_deleted" };
+  if (record.cleanupUpdatedAt !== releasedAt) return { outcome: "retained" };
   const { retainedBy, done } = readersOf(db, archiveId);
   if (!done) return { outcome: "retained", retainedBy };
   if (record.cleanupRetryAt !== null && record.cleanupRetryAt > now)
     return { outcome: "backoff", nextRetryAt: record.cleanupRetryAt };
 
-  const checkOwner = () =>
-    deps.verify().catch(() => {
+  const checkOwner = async () => {
+    await deps.verify().catch(() => {
       throw new OwnerChanged("Assignment changed");
     });
+    if (releaseTimes(db, [archiveId]).get(archiveId) !== releasedAt)
+      throw new ReleasedAgain("Another cleanup was faster");
+  };
   const attempt = (record.cleanupAttempt ?? 0) + 1;
   const save = (values: Partial<typeof records.$inferInsert>) =>
     db
@@ -175,6 +196,7 @@ export async function deleteInput(
     return { outcome: alreadyMissing ? "already_missing" : "deleted", attempt };
   } catch (e) {
     if (e instanceof OwnerChanged) return { outcome: "owner_changed" };
+    if (e instanceof ReleasedAgain) return { outcome: "retained" };
     const error = errText(e);
     const nextRetryAt = now + backoff(retryMs, attempt);
     save({ cleanupError: error, cleanupRetryAt: nextRetryAt });
