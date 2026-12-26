@@ -12,9 +12,7 @@
 // stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
 import { cleanPublishedFiles, type PublicationStorage } from "./build-space.ts";
-import { removeTree } from "./remove-tree.ts";
 import {
-  link,
   mkdir,
   readFile,
   readdir,
@@ -124,7 +122,11 @@ type CarTarget = {
 /** Writes a CAR and checks it. Its tables are up to `exportGroupCar`. */
 export async function buildGroupCar(
   o: Pick<CarTarget, "cli" | "outDir" | "state" | "county" | "groupKey"> & {
-    groupDir: string;
+    /**
+     * Names the ZIPs for `hash --input-list`. Deleted when the CAR is written,
+     * as it takes some 200 MB for a large county.
+     */
+    list: string;
     incremental?: {
       identity: string[];
       base?: CarBase;
@@ -150,7 +152,8 @@ export async function buildGroupCar(
     : car;
   const hash = (await run("hash", [
     "hash",
-    o.groupDir,
+    "--input-list",
+    o.list,
     "--no-output-zip",
     ...(incremental?.identity.flatMap((field) => ["--identity-field", field]) ??
       []),
@@ -184,6 +187,7 @@ export async function buildGroupCar(
     packed?: number;
     properties?: number;
   };
+  await rm(o.list, { force: true });
   const report = (await run("validate", [
     "validate",
     output,
@@ -555,13 +559,15 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
       `${o.state}/${o.county} already publishes a ${key} group (${published}) this node did not publish; set publish.allowReplace after deciding how its records carry over`,
     );
   const out = join(o.work, "out");
-  const group = join(o.work, "group");
+  const list = join(out, "inputs.tsv");
   await rm(out, { recursive: true, force: true });
-  await removeTree(group);
   await mkdir(out, { recursive: true });
-  await mkdir(group, { recursive: true });
-  for (const name of ready)
-    await link(join(o.work, "validated", name), join(group, name));
+  await writeFile(
+    list,
+    [...ready]
+      .map((name) => `${name}\t${join(o.work, "validated", name)}\n`)
+      .join(""),
+  );
 
   const target = {
     cli: keepFree(o.cli, o),
@@ -572,7 +578,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     groupKey: key,
     page,
   };
-  const { car, cid } = await buildGroupCar({ ...target, groupDir: group });
+  const { car, cid } = await buildGroupCar({ ...target, list });
   const { tablesDir, updated, entry } = await exportGroupCar({
     ...target,
     car,

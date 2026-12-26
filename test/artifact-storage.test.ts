@@ -19,10 +19,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
+  adoptedZipPath,
   ArtifactIntegrityError,
   createArtifactStore,
   createDirFsyncer,
-  materializeAdoptedZip,
   MissingArtifact,
   StagedArtifactError,
 } from "../src/artifact-store.ts";
@@ -1546,104 +1546,45 @@ test("materialize with link option hardlinks same-fs artifacts, preserves stored
   assert.equal(await readFile(localDest, "utf8"), "local-ref-bytes");
 });
 
-test("materializeAdoptedZip hardlinks legacy-validated ZIPs without double-read, enforces integrity/symlink safety, and falls back to single-pass verified copy on EXDEV", async (t) => {
-  const work = await mkdtemp(join(tmpdir(), "adopted-zip-link-"));
+test("only a stored or adopted ZIP that is there and has its size has a path", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "zip-path-"));
   t.after(() => rm(work, { recursive: true, force: true }));
   const legacyDir = join(work, "legacy-validated");
-  const groupDir = join(work, "group");
-  await mkdir(legacyDir, { recursive: true });
-  await mkdir(groupDir, { recursive: true });
-
+  await mkdir(legacyDir);
   const name = "run1-0001.zip";
-  const payload = Buffer.from("PK\x03\x04adopted-legacy-payload");
-  const legacySrc = join(legacyDir, name);
-  await writeFile(legacySrc, payload);
-  const expected = { sha256: sha256(payload), bytes: payload.length };
-  const srcBefore = await lstat(legacySrc, { bigint: true });
-
-  // 1. Same-fs hardlink preserves inode; removing dest leaves adopted ZIP intact.
-  const dest = join(groupDir, `l-${name}`);
-  const mat = await materializeAdoptedZip(work, name, dest, expected, {
-    dirExists: true,
-  });
-  assert.deepEqual(mat, { path: dest, ...expected });
-  const destStat = await lstat(dest, { bigint: true });
-  assert.equal(destStat.ino, srcBefore.ino);
-  assert.equal(destStat.nlink, 2n);
-  await rm(dest);
-  const srcAfter = await lstat(legacySrc, { bigint: true });
-  assert.equal(srcAfter.nlink, 1n);
-  assert.deepEqual(await readFile(legacySrc), payload);
-
-  // 2. Rejects traversal names, missing files, symlinks, empty files, and size mismatches.
-  for (const bad of ["../escape.zip", "sub/a.zip", "..", "."]) {
+  const adopted = join(legacyDir, name);
+  await writeFile(adopted, "zip");
+  const expected = { sha256: sha256("zip"), bytes: 3 };
+  assert.equal(await adoptedZipPath(work, name, expected), adopted);
+  await symlink(adopted, join(legacyDir, "link.zip"));
+  for (const bad of ["../escape.zip", "sub/a.zip", "..", ".", "link.zip"])
     await assert.rejects(
-      materializeAdoptedZip(work, bad, join(groupDir, "bad.zip"), expected, {
-        dirExists: true,
-      }),
-      (e: unknown) => e instanceof ArtifactIntegrityError,
+      adoptedZipPath(work, bad, expected),
+      ArtifactIntegrityError,
     );
-  }
   await assert.rejects(
-    materializeAdoptedZip(
-      work,
-      "missing-0002.zip",
-      join(groupDir, "missing.zip"),
-      expected,
-      { dirExists: true },
-    ),
-    (e: unknown) => e instanceof MissingArtifact,
+    adoptedZipPath(work, "gone.zip", expected),
+    MissingArtifact,
   );
-  const symName = "sym-0003.zip";
-  await symlink(legacySrc, join(legacyDir, symName));
-  await assert.rejects(
-    materializeAdoptedZip(work, symName, join(groupDir, "sym.zip"), expected, {
-      dirExists: true,
-    }),
-    (e: unknown) =>
-      e instanceof ArtifactIntegrityError && /symlink/i.test(e.message),
-  );
-  await writeFile(legacySrc, Buffer.from("wrong-size"));
-  await assert.rejects(
-    materializeAdoptedZip(work, name, dest, expected, { dirExists: true }),
-    (e: unknown) =>
-      e instanceof ArtifactIntegrityError && /corrupt/i.test(e.message),
-  );
-  await writeFile(legacySrc, payload);
+  await writeFile(adopted, "other size");
+  await assert.rejects(adoptedZipPath(work, name, expected), /Corrupt .* size/);
 
-  // 3. EXDEV fallback performs single-pass verified copy and catches same-size corruption.
-  let linkCalls = 0;
-  const exdevLink = (async () => {
-    linkCalls++;
-    const err = new Error("EXDEV") as NodeJS.ErrnoException;
-    err.code = "EXDEV";
-    throw err;
-  }) as unknown as typeof link;
-  const fbDest = join(groupDir, "l-fallback.zip");
-  const fb = await materializeAdoptedZip(work, name, fbDest, expected, {
-    dirExists: true,
-    linkFile: exdevLink,
-  });
-  assert.equal(linkCalls, 1);
-  assert.deepEqual(fb, { path: fbDest, ...expected });
-  assert.notEqual(
-    (await lstat(fbDest, { bigint: true })).ino,
-    (await lstat(legacySrc, { bigint: true })).ino,
-  );
-  assert.deepEqual(await readFile(fbDest), payload);
-
-  const sentinel = join(groupDir, "sentinel-legacy.zip");
-  await writeFile(sentinel, "keep");
-  const flipped = Buffer.from(payload);
-  flipped[0] ^= 0xff;
-  await writeFile(legacySrc, flipped);
-  await assert.rejects(
-    materializeAdoptedZip(work, name, sentinel, expected, {
-      dirExists: true,
-      linkFile: exdevLink,
-    }),
-    (e: unknown) =>
-      e instanceof ArtifactIntegrityError && /corrupt/i.test(e.message),
-  );
-  assert.equal(await readFile(sentinel, "utf8"), "keep");
+  const store = createArtifactStore({ provider: "filesystem", root: work });
+  const params = {
+    fips: "04021",
+    configCommit: COMMIT_A,
+    datasetId: "parcel_detail",
+    transformId: "county",
+    publicationGroup: "County",
+    inputArchiveId: `s-${"b".repeat(64)}`,
+  };
+  const made = join(work, "made.zip");
+  await writeFile(made, "zip");
+  const { archive } = await store.putTransformOutput(params, made);
+  const stored = join(work, archive.location);
+  assert.equal(await store.pathOf(archive), stored);
+  await writeFile(stored, "other size");
+  await assert.rejects(store.pathOf(archive), /Corrupt .* size/);
+  await rm(stored);
+  await assert.rejects(store.pathOf(archive), MissingArtifact);
 });

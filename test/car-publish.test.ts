@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import assert from "node:assert/strict";
 import {
+  appendFile,
   mkdir,
   readFile,
   readdir,
@@ -47,6 +48,7 @@ import {
   seedValidatedOutput,
   sha256,
   fakePublishCli,
+  listedZips,
   noRoom,
   NO_ROOM,
   pinalPlanReport,
@@ -57,12 +59,12 @@ import {
 test("CLI hash receives the confirmed root and composite key and emits only the merged CAR", async (t) => {
   const root = await tmpRoot(t, "car-build-");
   const outDir = join(root, "out"),
-    groupDir = join(root, "group");
-  await mkdir(groupDir);
+    list = join(root, "inputs.tsv"),
+    zip = join(root, "output.zip");
   await mkdir(outDir);
   const path = join(root, "base.car");
   await writeFile(path, "100");
-  await writeFile(join(groupDir, "change.zip"), "200");
+  await writeFile(zip, "200");
   const fake = fakePublishCli(pinalPlanReport());
   let reportedBase = "expected";
   const rootCid = "bagu" + sha256("100,200").slice(0, 16);
@@ -79,7 +81,7 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
       const base = await readFile(cliFlag(args, "--base-car"), "utf8");
       await writeFile(
         cliFlag(args, "--output-car"),
-        base + "," + (await readFile(join(args[1], "change.zip"), "utf8")),
+        base + "," + (await readFile((await listedZips(args))[0][1], "utf8")),
       );
       return {
         ok: true,
@@ -104,10 +106,11 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
       };
     return fake.cli(args);
   };
-  const build = () =>
-    buildGroupCar({
+  const build = async () => {
+    await writeFile(list, `change.zip\t${zip}\n`);
+    return buildGroupCar({
       outDir,
-      groupDir,
+      list,
       cli,
       state: "AZ",
       county: "pinal",
@@ -117,6 +120,7 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
         base: { path, cid: "expected" },
       },
     });
+  };
   const built = await build();
   assert.equal(await readFile(built.car, "utf8"), "100,200");
   assert.equal(built.records, 2);
@@ -184,9 +188,7 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
     if (args[0] === "hash") {
       const changes = (
         await Promise.all(
-          (await readdir(args[1])).map((f) =>
-            readFile(join(args[1], f), "utf8"),
-          ),
+          (await listedZips(args)).map(([, path]) => readFile(path, "utf8")),
         )
       )
         .filter((s) => s !== faults.skip)
@@ -695,7 +697,7 @@ test("a successful publication discards the input copies and table workspace but
   assert.equal(ready.stage, "published", ready.error);
   assert.deepEqual(validations, [join(dir, "out", "pinal-county.car")]);
   assert.ok((await stat(join(dir, "out", "pinal-county.car"))).isFile());
-  for (const path of ["group", "out/tables", "out/hashed"])
+  for (const path of ["out/inputs.tsv", "out/tables", "out/hashed"])
     await assert.rejects(stat(join(dir, path)), { code: "ENOENT" });
 });
 
@@ -807,8 +809,7 @@ for (const step of ["hash", "hash+", "export-tables"])
     assert.equal(existsSync(zip), !isBuilt);
     assert.equal((await mined())!.records, step === "hash" ? 1 : 2);
     // What the build wrote itself would only take more of the space.
-    for (const name of ["out", "group"])
-      assert.ok(!existsSync(join(dir, name)), name);
+    assert.ok(!existsSync(join(dir, "out")));
 
     // It waits for the schedule, whatever the fleet sends until then.
     assert.deepEqual(h.sent, []);
@@ -827,27 +828,6 @@ for (const step of ["hash", "hash+", "export-tables"])
     assert.equal(uploads.length, uploaded + 2);
     assert.equal(inputs.length, isBuilt ? built : built + 1);
   });
-
-test("ZIPs on another disk are copied only while the reserve stays free", async (t) => {
-  const { cfg, dir, seed, run, inputs } = await makePublisher(t);
-  const zip = await seed("100", "100=one");
-  Object.assign(cfg, noSpace);
-  const { root } = cfg.storage;
-  cfg.storage.root = "/dev";
-  const refused = await run();
-  assert.equal(refused.stage, "blocked");
-  assert.match(
-    refused.error!,
-    /^Insufficient disk space: .* GB available, 100000\.0 GB needed\. .*copy/,
-  );
-  assert.ok(!existsSync(join(dir, "group")));
-  assert.deepEqual(inputs, []);
-  assert.ok(existsSync(zip));
-  Reflect.deleteProperty(cfg, "garbageCollection");
-  cfg.storage.root = root;
-  const next = await run();
-  assert.equal(next.stage, "published", next.error);
-});
 
 const fixtures = process.env.ELEPHANT_CLI_FIXTURES;
 const binary = process.env.ELEPHANT_CLI_INCREMENTAL;
@@ -909,10 +889,9 @@ counties:
       records: Record<string, string>,
       base?: CarBase,
     ) => {
-      const groupDir = join(root, pass, "group");
       const outDir = join(root, pass, "out");
-      await mkdir(groupDir, { recursive: true });
-      await mkdir(outDir);
+      const list = join(outDir, "inputs.tsv");
+      await mkdir(outDir, { recursive: true });
       const dir = join(fixtures!, "validate", "clean");
       for (const [id, company] of Object.entries(records)) {
         const zip = new AdmZip();
@@ -922,7 +901,10 @@ counties:
             .replaceAll("Acme Property Management LLC", company);
           zip.addFile(name, Buffer.from(text));
         }
-        zip.writeZip(join(groupDir, id + ".zip"));
+        const path = join(root, pass, id, "output.zip");
+        await mkdir(dirname(path));
+        zip.writeZip(path);
+        await appendFile(list, `${id}.zip\t${path}\n`);
       }
       const target = {
         cli,
@@ -935,7 +917,7 @@ counties:
       };
       const built = await buildGroupCar({
         ...target,
-        groupDir,
+        list,
         incremental: { identity, base },
       });
       return { ...built, ...(await exportGroupCar({ ...target, ...built })) };
@@ -1031,7 +1013,7 @@ test("GC dry-run leaves published ZIPs and disposable files intact and can retry
   atlas.setPrStatus(first.pending!.pr, "merged");
   assert.equal((await run()).stage, "unchanged");
   assert.ok((await stat(stored)).isFile());
-  assert.ok((await stat(join(dir, "group"))).isDirectory());
+  assert.ok((await stat(join(dir, "out", "tables"))).isDirectory());
   Reflect.deleteProperty(cfg, "garbageCollection");
   assert.equal((await run()).stage, "unchanged");
   await assert.rejects(stat(stored), { code: "ENOENT" });
@@ -1630,16 +1612,9 @@ test("a crash at any step leaves every record in its ZIP or in a checked CAR", a
 });
 
 test("a rebuild refused for lack of space keeps the published ZIPs for the next try", async (t) => {
-  const { cfg, seed, run, car, dir, faults, inputs, zips } =
+  const { seed, run, car, dir, faults, inputs, zips } =
     await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
   await seed("d", "200=new");
-  // Copies from another disk that do not fit are no reason to download the CAR.
-  const { root } = cfg.storage;
-  cfg.storage.root = "/dev";
-  Object.assign(cfg, noSpace);
-  assert.match((await run()).error!, /Cannot copy the ZIPs/);
-  cfg.storage.root = root;
-  Reflect.deleteProperty(cfg, "garbageCollection");
   // First for the published CAR, then for the one with the change.
   for (const [step, built] of [
     ["hash", 0],
@@ -1652,8 +1627,7 @@ test("a rebuild refused for lack of space keeps the published ZIPs for the next 
     assert.equal(refused.error, NO_ROOM);
     assert.equal(inputs.length, built);
     for (const zip of Object.values(zips)) assert.ok(existsSync(zip));
-    for (const name of ["rebuilt", "group"])
-      assert.ok(!existsSync(join(dir, name)), name);
+    assert.ok(!existsSync(join(dir, "rebuilt")));
   }
   delete faults.fullAt;
   const next = await run();

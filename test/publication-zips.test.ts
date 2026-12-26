@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
+  readFile,
   readdir,
   rm,
   unlink,
@@ -21,7 +22,7 @@ import {
   transformArtifactKey,
   transformOutputKey,
 } from "../src/input-state.ts";
-import { Blocked, NoSpace } from "../src/mortgage-publish.ts";
+import { Blocked } from "../src/mortgage-publish.ts";
 import { publicationSlotKey } from "../src/publication-handoff.ts";
 import type { GatherInput } from "../src/publication-zips.ts";
 import {
@@ -38,8 +39,7 @@ const sha256 = (text: string) =>
 async function publication(t: TestContext, count: number) {
   const root = await mkdtemp(join(tmpdir(), "publication-zips-"));
   const work = join(root, "work");
-  const groupDir = join(root, "group");
-  await mkdir(groupDir);
+  const list = join(root, "inputs.tsv");
   const put = async (path: string, text: string) => {
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, text);
@@ -122,17 +122,21 @@ async function publication(t: TestContext, count: number) {
   ) =>
     from.gatherZips({
       ...zips,
-      groupDir,
+      list,
       mode: "effective",
       leave: new Set(),
       verify: true,
-      sameFs: true,
-      minFreeBytes: 0,
       ...input,
     });
   const gather = (input?: Partial<GatherInput>) => gatherWith(catalog, input);
   const zipOf = (i: number) => join(root, works[i].archive.location);
   const left = async () => (await readdir(dirname(zipOf(0)))).length;
+  /** The lines of the list so far, which then starts again. */
+  const listed = async () => {
+    const lines = (await readFile(list, "utf8")).split("\n").slice(0, -1);
+    await rm(list);
+    return lines.map((line) => line.split("\t")).sort();
+  };
   return {
     catalog,
     works,
@@ -143,7 +147,7 @@ async function publication(t: TestContext, count: number) {
     zipOf,
     left,
     work,
-    groupDir,
+    listed,
   };
 }
 
@@ -166,11 +170,16 @@ test("the ZIPs of a build are gathered and deleted outside the main thread, page
     added: 600,
     missing: [],
   });
-  assert.equal((await readdir(n.groupDir)).length, 600);
-  await rm(n.groupDir, { recursive: true });
-  await mkdir(n.groupDir);
+  const some = await n.listed();
   assert.equal((await n.gather()).added, 601);
-  assert.equal((await readdir(n.groupDir)).length, 601);
+  const all = await n.listed();
+  const lines = n.works.map((w, i) => [w.slotId + ".zip", n.zipOf(i)]);
+  lines.push(["l-" + n.loan, join(n.work, "legacy-validated", n.loan)]);
+  assert.deepEqual(all, lines.sort());
+  assert.deepEqual(
+    some,
+    all.filter(([, path]) => path !== n.zipOf(0)),
+  );
 
   catalog.carBuilds("scope");
   await catalog.commitNewestCar(
@@ -215,26 +224,15 @@ test("the ZIPs of a build are gathered and deleted outside the main thread, page
 });
 
 test("the main thread can tell apart why the ZIPs of a build could not be gathered", async (t) => {
-  const { gather, zipOf, groupDir } = await publication(t, 2);
+  const { gather, zipOf } = await publication(t, 2);
   const refused = async (input: Partial<GatherInput>, check: RegExp) => {
     const error = await gather(input).then(
       () => assert.fail("gathered"),
       (e: Error) => e,
     );
     assert.match(error.message, check);
-    await rm(groupDir, { recursive: true });
-    await mkdir(groupDir);
     return error;
   };
-  const noSpace = await refused(
-    { sameFs: false, minFreeBytes: 1e18 },
-    /Cannot copy the ZIPs/,
-  );
-  assert.ok(noSpace instanceof NoSpace && noSpace instanceof Blocked);
-  assert.equal((await gather({ sameFs: false })).added, 3);
-  await rm(groupDir, { recursive: true });
-  await mkdir(groupDir);
-
   await writeFile(zipOf(0), "bad 1");
   const damaged = await refused({}, /Damaged ZIP/);
   assert.ok(damaged instanceof ArtifactIntegrityError);
@@ -242,11 +240,11 @@ test("the main thread can tell apart why the ZIPs of a build could not be gather
   await unlink(zipOf(0));
   assert.ok((await refused({}, /Missing/)) instanceof MissingArtifact);
   const changed = await refused({ mode: "changes" }, /Missing changed ZIP/);
-  assert.ok(changed instanceof Blocked && !(changed instanceof NoSpace));
+  assert.ok(changed instanceof Blocked);
 });
 
 test("an adopted ZIP with a newer version on Atlas is not gathered", async (t) => {
-  const { catalog, works, loan, gatherWith, work, groupDir } =
+  const { catalog, works, loan, gatherWith, work, zipOf, listed } =
     await publication(t, 1);
   const { snapshotHash } = await catalog.computeSnapshotSummary();
   await catalog.recoverPublishedFromEffective({
@@ -263,5 +261,5 @@ test("an adopted ZIP with a newer version on Atlas is not gathered", async (t) =
   }))!;
   t.after(() => next.close());
   assert.equal((await gatherWith(next)).added, 1);
-  assert.deepEqual(await readdir(groupDir), [slotId + ".zip"]);
+  assert.deepEqual(await listed(), [[slotId + ".zip", zipOf(0)]]);
 });

@@ -8,6 +8,7 @@ import { createCliConfigsWatcher } from "./cli-configs-watch.ts";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
+import { removeBuildLinks } from "./remove-tree.ts";
 import { nodeSettings, openSettings } from "./settings.ts";
 
 const PORT_ENV = [
@@ -207,6 +208,9 @@ export async function start({
     }
   }
   void poll();
+  removeBuildLinks(workRoot(serviceOptions)).catch((e) =>
+    console.error("Kept old build folders:", String(e)),
+  );
   async function feed() {
     try {
       const res = await fetch(

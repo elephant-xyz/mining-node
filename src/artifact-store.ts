@@ -285,11 +285,17 @@ type StorageBackend = {
     consumed?: boolean;
   }>;
   readStream(key: string): Promise<Readable>;
+  /** The path of a file, once its size is checked. */
+  pathOf(
+    key: string,
+    expected: ArtifactIntegrity,
+    label?: string,
+  ): Promise<string>;
   linkTo(
     key: string,
     destPath: string,
     expected: ArtifactIntegrity,
-    options?: { dirExists?: boolean; label?: string; mismatchMessage?: string },
+    options?: { dirExists?: boolean },
   ): Promise<boolean>;
   deleteFile(
     key: string,
@@ -430,14 +436,18 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
       return createReadStream(target);
     },
 
-    async linkTo(key, destPath, expected, options) {
-      const { path: target, stat } = await containedPathStat(key);
-      assertReadableFileStat(stat, target, options?.label);
+    async pathOf(key, expected, label) {
+      const { path, stat } = await containedPathStat(key);
+      assertReadableFileStat(stat, path, label);
       if (stat.size !== BigInt(expected.bytes))
         throw new ArtifactIntegrityError(
-          options?.mismatchMessage ??
-            `Corrupt artifact size mismatch for ${key}`,
+          `Corrupt ${label ?? "artifact"} size mismatch for ${key}`,
         );
+      return path;
+    },
+
+    async linkTo(key, destPath, expected, options) {
+      const target = await this.pathOf(key, expected);
       if (!options?.dirExists)
         await mkdir(dirname(destPath), { recursive: true });
       try {
@@ -519,37 +529,22 @@ export async function retireAdoptedZip(
   );
 }
 
-export async function materializeAdoptedZip(
+/** Where an adopted ZIP is. Only its size is checked. */
+export async function adoptedZipPath(
   work: string,
   name: string,
-  destPath: string,
   expected: ArtifactIntegrity,
-  options?: { dirExists?: boolean; linkFile?: typeof link },
 ) {
   if (!name || name === "." || name === ".." || /[/\\]/.test(name))
     throw new ArtifactIntegrityError("Invalid legacy record name");
   const key = "legacy-validated/" + name;
-  const mismatch = `Adopted legacy archive corrupted: ${name}`;
-  const backend = filesystemBackend(work, options?.linkFile);
-  let linked: boolean;
-  try {
-    linked = await backend.linkTo(key, destPath, expected, {
-      dirExists: options?.dirExists,
-      label: "legacy validated file",
-      mismatchMessage: mismatch,
+  return filesystemBackend(work)
+    .pathOf(key, expected, "legacy validated file")
+    .catch((e) => {
+      if (e instanceof Error && /symlink/i.test(e.message))
+        throw new ArtifactIntegrityError(e.message);
+      throw e;
     });
-  } catch (e) {
-    if (e instanceof Error && /symlink/i.test(e.message))
-      throw new ArtifactIntegrityError(e.message);
-    throw e;
-  }
-  if (linked) return { path: destPath, ...expected };
-  return streamCopyToDest(
-    await backend.readStream(key),
-    destPath,
-    expected,
-    mismatch,
-  );
 }
 
 export function createArtifactStore(
@@ -695,6 +690,12 @@ export function createArtifactStore(
         },
         beforeDelete,
       );
+    },
+
+    /** Where a stored file is. Only its size is checked. */
+    pathOf(ref: StorageArchiveRef) {
+      assertArchiveRef(ref);
+      return backend.pathOf(ref.location, ref);
     },
 
     async materialize(

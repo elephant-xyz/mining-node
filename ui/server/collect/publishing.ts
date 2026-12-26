@@ -22,6 +22,7 @@ import {
   type Pull,
   type Status,
 } from "./publishing/facts.ts";
+import { linesOf } from "./publishing/lines.ts";
 import {
   buildsEnd,
   doing,
@@ -75,10 +76,10 @@ async function sizeOf(path: string, growing: boolean) {
 }
 async function look(folder: string, hashing: boolean): Promise<Files> {
   const out = join(folder, "out");
-  const [lock, made, group, tables, names] = await Promise.all([
+  const [lock, made, gathered, tables, names] = await Promise.all([
     statOf(join(folder, ".lock")),
     statOf(out),
-    statOf(join(folder, "group")),
+    linesOf(join(out, "inputs.tsv")).catch(() => null),
     statOf(join(out, "tables-export.json")),
     listOf(out),
   ]);
@@ -91,8 +92,7 @@ async function look(folder: string, hashing: boolean): Promise<Files> {
   return {
     lockAt: lock ? Math.floor(lock.mtimeMs) : null,
     outAt: made?.birthtimeMs ?? null,
-    // APFS counts a folder's entries as its links. Listing them would cost.
-    gathered: process.platform === "darwin" && group ? group.nlink - 2 : null,
+    gathered,
     tablesAt: tables?.mtimeMs ?? null,
     carBytes: car ? await sizeOf(join(out, car), hashing) : null,
     tableBytes: parts.reduce((sum, part) => sum + (part?.size ?? 0), 0),

@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
-import { removeTree, removeTreeNow } from "../src/remove-tree.ts";
+import {
+  removeBuildLinks,
+  removeTree,
+  removeTreeNow,
+} from "../src/remove-tree.ts";
 import { tmpRoot } from "./shared-input-harness.ts";
 
 test("removeTree deletes folders, a missing one too, and never what a link points to", async (t) => {
@@ -70,4 +74,28 @@ test("a slow deletion runs in bursts, unless it may not pause", async (t) => {
   assert.equal(existsSync(dir), false);
   mayPause = true;
   assert.deepEqual(ticks(3), []);
+});
+
+test("the folders of links that earlier releases left go, and no other file", async (t) => {
+  const root = await tmpRoot(t, "remove-tree-");
+  const kept = [
+    "artifacts/group/1.zip",
+    "publish-runs/pinal/county/group/1.zip",
+    "publish-shared/04021/county/cars/a.car",
+    "publish-shared/04021/county/legacy-validated/group/1.zip",
+    "publish-shared/04021/group/legacy-validated/1.zip",
+  ];
+  const gone = [
+    "publish-shared/04021/county/group/1.zip",
+    "publish-shared/04021/group/group/1.zip",
+  ];
+  for (const path of [...kept, ...gone]) {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), "file");
+  }
+  await removeBuildLinks(root);
+  for (const path of kept) assert.ok(existsSync(join(root, path)), path);
+  for (const path of gone)
+    assert.ok(!existsSync(dirname(join(root, path))), path);
+  await removeBuildLinks(join(root, "missing"));
 });
