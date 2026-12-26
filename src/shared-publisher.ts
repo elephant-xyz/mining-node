@@ -187,6 +187,8 @@ export type SharedPublisherStatus = DueState & {
   failingSince?: number;
   retryAttempt?: number;
   nextRetryAt?: number;
+  /** The schedule under which the retry was planned. */
+  retrySchedule?: string;
   counts: SharedPublisherCounts;
   // Read from the catalog on request; missing if the catalog cannot be read.
   mined?: CatalogMinedCounts;
@@ -598,6 +600,12 @@ function readOutputs(
   }));
 }
 
+function clearRetry(s: PublisherState) {
+  delete s.retryAttempt;
+  delete s.nextRetryAt;
+  delete s.retrySchedule;
+}
+
 function publicStatus({
   buildBase: _base,
   inFlightIngest: _ignored,
@@ -904,8 +912,7 @@ export function sharedPublisher(deps: {
     if (options?.updateAttempt) s.lastAttempt = at;
     s.updatedAt = at;
     if (failure.kind === "blocked") {
-      delete s.retryAttempt;
-      delete s.nextRetryAt;
+      clearRetry(s);
     } else if (options?.scheduleRetry) {
       const { retryMs } = assignment.config;
       let delayMs = retryMs;
@@ -914,6 +921,7 @@ export function sharedPublisher(deps: {
         delayMs = Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (s.retryAttempt - 1));
       }
       s.nextRetryAt = at + delayMs;
+      s.retrySchedule = JSON.stringify(assignment.publish.schedule ?? null);
       ctx.objectSendClient(self, ctx.key).nudge(
         {
           expectedOwner: assignment.config.owner,
@@ -936,8 +944,7 @@ export function sharedPublisher(deps: {
     s.stage = stage;
     s.lastAttempt = at;
     delete s.failingSince;
-    delete s.retryAttempt;
-    delete s.nextRetryAt;
+    clearRetry(s);
     delete s.forceDryRun;
     s.updatedAt = at;
     ctx.set("status", s);
@@ -1455,6 +1462,35 @@ export function sharedPublisher(deps: {
         s.pending!.pr,
       );
       if (prStatus === "open") {
+        // All groups of a county share a file, so each merge puts the others
+        // in conflict, also a group that has nothing new to publish.
+        if (atlas.refresh && !assignment.publish.verificationId)
+          try {
+            await atlas.refresh({
+              repo: assignment.publish.atlasRepo,
+              url: s.pending!.pr,
+              path: atlasPath,
+              group: groupKey(assignment.publicationGroup),
+              cid: s.pending!.cid,
+              verify: async (listed) => {
+                const own =
+                  !listed ||
+                  (await openCatalog(
+                    expectedProgress(s, { allowClearedPending: true }),
+                    async (catalog) => catalog.hasCid(listed),
+                  ));
+                // `allowReplace` also needs its records in the CAR: the next
+                // publish checks that.
+                if (!own && namedForReplacement(assignment) !== listed)
+                  throw new Blocked(
+                    `publish.replaceGroups does not name ${listed}`,
+                  );
+                await verifyBeforeSideEffect(assignment, true);
+              },
+            });
+          } catch (e) {
+            console.warn(`Could not refresh ${s.pending!.pr}: ${e}`);
+          }
         if (s.lastUpload && s.lastUpload.cid !== s.pending!.cid) {
           const synced = await openCatalog(
             expectedProgress(s, { allowClearedPending: true }),
@@ -1637,7 +1673,9 @@ export function sharedPublisher(deps: {
     if (s.fenceBlocked) {
       delete s.fenceBlocked;
       if (s.stage === "blocked") {
-        s.stage = s.nextRetryAt === undefined ? "idle" : "failed";
+        // A retry without a failure behind it waits for a busy lock.
+        if (s.nextRetryAt === undefined) s.stage = "idle";
+        else s.stage = s.retryAttempt === undefined ? "building" : "failed";
         delete s.error;
         if (s.stage === "idle") delete s.errorPin;
         delete s.failingSince;
@@ -2035,6 +2073,18 @@ export function sharedPublisher(deps: {
 
     if (s.inFlightIngest && s.inFlightIngest.configCommit !== plan.configCommit)
       delete s.inFlightIngest;
+    // A new schedule can put a group on hold, so an earlier retry must not run.
+    if (
+      s.retrySchedule !== undefined &&
+      s.retrySchedule !== JSON.stringify(publish.schedule ?? null)
+    ) {
+      clearRetry(s);
+      if (s.stage === "building") {
+        s.stage = "idle";
+        delete s.error;
+        delete s.errorPin;
+      }
+    }
     const isRetryDue =
       (s.stage === "failed" || s.stage === "building") &&
       s.nextRetryAt !== undefined &&
@@ -2110,8 +2160,7 @@ export function sharedPublisher(deps: {
       s.counts.activeSlots = switched.activeSlots;
       s.counts.uploadedSlots = 0;
       delete s.lastUpload;
-      delete s.retryAttempt;
-      delete s.nextRetryAt;
+      clearRetry(s);
     }
     s.reason = reason;
     delete s.error;
