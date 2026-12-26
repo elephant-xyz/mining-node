@@ -56,6 +56,7 @@ import {
 import {
   pinnedCli,
   planFingerprint,
+  scriptsOf,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
@@ -1283,10 +1284,7 @@ export function sharedPublisher(deps: {
         async () => {
           // Only a build unpacks a CAR, or the deletion of ZIPs that are in it.
           if (!base) {
-            const pinned = pinnedCli(
-              (await resolveCli()).cli,
-              plan.configCommit,
-            );
+            const pinned = pinnedCli((await resolveCli()).cli, scriptsOf(plan));
             if (
               !catalog.hasTakenZips() &&
               (await packedBaseline(work, newest.cid, pinned))
@@ -1330,7 +1328,7 @@ export function sharedPublisher(deps: {
       // very large CAR when something is actually going to be deleted.
       const confirm = async (download: boolean) => {
         if (last && !base) {
-          const pinned = pinnedCli((await resolveCli()).cli, plan.configCommit);
+          const pinned = pinnedCli((await resolveCli()).cli, scriptsOf(plan));
           const intact =
             !download && (await packedBaseline(work, last.cid, pinned));
           const path = intact
@@ -1627,7 +1625,7 @@ export function sharedPublisher(deps: {
               work,
               cid,
               recovery.previousOutput,
-              pinnedCli(cli, plan.configCommit),
+              pinnedCli(cli, scriptsOf(plan)),
               ctx.request?.()?.attemptCompletedSignal,
             );
           }
@@ -2170,7 +2168,7 @@ export function sharedPublisher(deps: {
     // A change of the configuration moves the list: read none of it meanwhile.
     const listDb = () => {
       const db = deps.countyDbs.get(fips);
-      if (!isCurrentVersion(db, plan.configCommit))
+      if (!isCurrentVersion(db, plan))
         throw new AssignmentAborted("Configuration changed");
       return db;
     };
@@ -2490,7 +2488,7 @@ export function sharedPublisher(deps: {
             );
 
           const { cli, version } = await resolveCli();
-          const pinned = keepFree(pinnedCli(cli, plan.configCommit), storage);
+          const pinned = keepFree(pinnedCli(cli, scriptsOf(plan)), storage);
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           // On an authorized takeover the live Atlas root is the only baseline.
@@ -2993,7 +2991,7 @@ export function sharedPublisher(deps: {
             previousCid: meta.last?.cid,
             foreignCid: foreign,
             metaRows: [
-              ["config commit", plan.configCommit],
+              ["config commit", scriptsOf(plan)],
               ["producers", producers],
             ],
             cliVersion: version,
@@ -3193,7 +3191,7 @@ export function sharedPublisher(deps: {
             const { cli } = await resolveCli();
             await uploadGroupArtifacts({
               context: county.county + "." + gKey,
-              cli: pinnedCli(cli, plan.configCommit),
+              cli: pinnedCli(cli, scriptsOf(plan)),
               car: ready.car,
               tablesDir: ready.tablesDir,
               outDir: join(work, "out"),

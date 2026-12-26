@@ -11,7 +11,7 @@ import {
 } from "../src/cli-configs-watch.ts";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
-import { isTransientPlanError } from "../src/county-plan.ts";
+import { isTransientPlanError, type CountyPlan } from "../src/county-plan.ts";
 import { county as countyTable, records, steps } from "../src/county-schema.ts";
 import { services } from "../src/services.ts";
 import { ownerKey, ownerMarker } from "../src/shared-publisher.ts";
@@ -229,7 +229,7 @@ counties:
     "pinnedPlan",
     "pinal",
   )) as {
-    plan: { configCommit: string };
+    plan: CountyPlan;
   };
   assert.equal(pinned.plan.configCommit, COMMIT_A);
   assert.equal(planCalls.length, 1);
@@ -290,16 +290,16 @@ counties:
     "pinnedPlan",
     "pinal",
   )) as {
-    plan: { configCommit: string };
+    plan: CountyPlan;
   };
-  assert.equal(pinned.plan.configCommit, COMMIT_B);
+  assert.equal(pinned.plan.scriptsCommit, COMMIT_B);
 
-  // Verify SQLite progress moved to COMMIT_B without losing records.
+  // Only its scripts changed, so all progress stays where it is.
   {
     const db = openCountyDb(root, "04021");
-    assert.equal(db.select().from(countyTable).get()?.configCommit, COMMIT_B);
-    assert.equal(db.select().from(records).all()[0]?.configCommit, COMMIT_B);
-    assert.equal(db.select().from(steps).all()[0]?.configCommit, COMMIT_B);
+    assert.equal(db.select().from(countyTable).get()?.configCommit, COMMIT_A);
+    assert.equal(db.select().from(records).all()[0]?.configCommit, COMMIT_A);
+    assert.equal(db.select().from(steps).all()[0]?.configCommit, COMMIT_A);
     db.$client.close();
   }
 
@@ -316,9 +316,9 @@ counties:
     "pinnedPlan",
     "pinal",
   )) as {
-    plan: { configCommit: string };
+    plan: CountyPlan;
   };
-  assert.equal(pinned.plan.configCommit, COMMIT_B);
+  assert.equal(pinned.plan.scriptsCommit, COMMIT_B);
 
   await h.invoke("HarvestFleet", "studio", "reconcile");
   assert.equal(planCalls.length, 4);

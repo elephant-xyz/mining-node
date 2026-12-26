@@ -44,7 +44,7 @@ const PARCELS = 40;
 const FREE = 20;
 
 test(
-  "on real Restate, configuration changes in mid-run repeat nothing and lower no count",
+  "on real Restate, new scripts and a new plan in mid-run repeat nothing and lower no count",
   { skip: !restateBin, timeout: 600000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "config-change-restate-"));
@@ -206,7 +206,8 @@ test(
     await publish();
     await adopt(COMMIT_B);
     changed.resolve();
-    await until("the rest", () => completed("property", COMMIT_B) === PARCELS);
+    // Only the scripts changed, so the rows stay under their version.
+    await until("the rest", () => completed("property", COMMIT_A) === PARCELS);
 
     // Work that was under way was either kept or left to the new version.
     assert.deepEqual(
@@ -230,7 +231,7 @@ test(
     );
     assert.ok(made[0].outputs >= 15);
     const second = await publish();
-    assert.equal(second.activePin, COMMIT_B);
+    assert.equal(second.activePin, COMMIT_A);
     assert.equal(second.counts.activeSlots, PARCELS);
     await until(
       "the ZIPs to be deleted",

@@ -868,10 +868,19 @@ export function pinalCountyCfg(
   };
 }
 
+/** Has the next version move the county's rows, even if only its scripts differ. */
+export function moveRowsNext(root: string, fips: string) {
+  const db = openCountyDb(root, fips);
+  db.update(county).set({ configCommit: null }).run();
+  db.$client.close();
+}
+
 /** Adds validated outputs at the next positions, as finished transforms do. */
 export function writePublications(
   root: string,
   outputs: RecordValidatedOutputInput[],
+  /** The version of the county's rows, if these scripts are of a newer one. */
+  listedUnder = outputs[0].configCommit,
 ) {
   const { county } = outputs[0];
   markMigrated(root, county);
@@ -888,8 +897,8 @@ export function writePublications(
           ...ids,
           ...archive,
           ...producer,
-          listedUnder: rest.configCommit,
-          position: countOutputs(db, rest.publicationGroup, rest.configCommit),
+          listedUnder,
+          position: countOutputs(db, rest.publicationGroup, listedUnder),
           recordedAt: Date.parse("2026-12-19T10:00:00Z"),
         })
         .onConflictDoNothing()
@@ -933,6 +942,8 @@ export async function seedValidatedOutput(params: {
   county?: CanonicalCounty;
   publicationGroup?: string;
   configCommit?: string;
+  /** As for writePublications. */
+  listedUnder?: string;
   datasetId?: string;
   transformId?: string;
   sourceId?: string;
@@ -1050,7 +1061,11 @@ export async function seedValidatedOutput(params: {
         },
     cliVersion: "2.11.0-test",
   };
-  const [ids] = writePublications(params.dataRoot ?? params.root, [output]);
+  const [ids] = writePublications(
+    params.dataRoot ?? params.root,
+    [output],
+    params.listedUnder,
+  );
   return { ...ids, output, archive: committed.archive, sourceArchivePath };
 }
 

@@ -24,7 +24,7 @@ import {
   type CountyDb,
 } from "./county-db.ts";
 import type { CountyJob } from "./county-jobs.ts";
-import { pinnedCli, type CountyPlan } from "./county-plan.ts";
+import { pinnedCli, scriptsOf, type CountyPlan } from "./county-plan.ts";
 import { publications, records, steps } from "./county-schema.ts";
 import {
   backoff,
@@ -572,7 +572,7 @@ export function pickRecords(
     lane: DrainLane,
   ]
 ) {
-  if (!isCurrentVersion(db, plan.configCommit)) return null;
+  if (!isCurrentVersion(db, plan)) return null;
   return nextRecords(db, plan, now, ...rest).flatMap(
     ({ archiveId, runs }) => readJob(db, plan, archiveId, runs, now) ?? [],
   );
@@ -637,7 +637,7 @@ async function transformRecord(
 
     const { cli, version } = await deps.resolve();
     const combined = supportsTransformValidate(version);
-    const pinned = pinnedCli(cli, plan.configCommit);
+    const pinned = pinnedCli(cli, scriptsOf(plan));
     const timeoutMs = c.publish?.timeoutMs ?? 300000;
     const ocr = isOcrTransform(transformId, publicationGroup);
     const transformLimit = ocr ? deps.limitOcrTransform : deps.limitTransform;
@@ -749,7 +749,7 @@ async function transformRecord(
     const committed = await deps.artifacts.putTransformOutput(
       {
         fips: plan.fips,
-        configCommit: plan.configCommit,
+        configCommit: scriptsOf(plan),
         datasetId,
         transformId,
         publicationGroup,
@@ -816,7 +816,7 @@ function storeOutput(
     ...(redoRun === undefined ? {} : { redoRun }),
   };
   const producer = { datasetId, transformId, scriptPath, scriptSha256 };
-  const { configCommit } = plan;
+  const configCommit = scriptsOf(plan);
   const { workId, slotId } = validateHandoffInput(
     publicationHandoffKey(plan.fips, publicationGroup),
     {
@@ -858,12 +858,12 @@ function storeOutput(
   }
   const last = stmts.maxPublicationPosition.get({
     publicationGroup,
-    listedUnder: configCommit,
+    listedUnder: plan.configCommit,
   })?.position;
   tx.insert(publications)
     .values({
       ...output,
-      listedUnder: configCommit,
+      listedUnder: plan.configCommit,
       position: (last ?? -1) + 1,
       recordedAt: now,
     })
@@ -966,7 +966,7 @@ export function storeResults(
         // The configuration changed during the run: the new one does this step.
         if (
           step.configCommit !== input.plan.configCommit ||
-          !isCurrentVersion(tx, input.plan.configCommit)
+          !isCurrentVersion(tx, input.plan)
         )
           continue;
         // A finished step only runs for a redo, which may have been stopped.
@@ -998,8 +998,16 @@ export function storeResults(
             }
         }
         const after = stepAfter(redo || step, result, input.c.retryMs, now);
-        if (redo) storeRedo(tx, redo, after);
-        else tx.update(steps).set(after).where(at).run();
+        const { scriptsCommit } = input.plan;
+        if (redo) storeRedo(tx, redo, after, scriptsCommit);
+        else
+          tx.update(steps)
+            .set({
+              ...after,
+              madeCommit: (after.completedAt && scriptsCommit) || null,
+            })
+            .where(at)
+            .run();
       }
       stmts.setRecordRuns.run({ runs: run + 1, archiveId });
       return releaseInput(tx, archiveId, now);
@@ -1344,7 +1352,7 @@ export function recordFeeder(
           for (; owned && turn < MAX_TURNS; turn++) {
             const now = await ctx.date.now();
             const next = await ctx.run("next-records", async () =>
-              isCurrentVersion(db, plan.configCommit)
+              isCurrentVersion(db, plan)
                 ? nextRecords(
                     db,
                     plan,

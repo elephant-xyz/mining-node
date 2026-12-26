@@ -24,6 +24,7 @@ import {
 } from "./county-db.ts";
 import {
   FULL_COMMIT_SHA,
+  scriptsOf,
   type CountyPlan,
   type PinnedCountyPlan,
 } from "./county-plan.ts";
@@ -195,10 +196,11 @@ async function eachPicked(
 ) {
   if (recordKeys) checkRecordKeys(db, plan, target, recordKeys);
   const { configCommit } = plan;
+  const scripts = scriptsOf(plan);
   // The commit is part of a download's place: artifacts/v1/<fips>/<commit>/...
   const old = target.redownload
-    ? sql`coalesce(r.fetched_commit, substr(r.location, 20, 40)) <> ${configCommit}`
-    : sql`s.status IN ('completed', 'skipped') AND s.made_commit <> ${configCommit}`;
+    ? sql`coalesce(r.fetched_commit, substr(r.location, 20, 40)) <> ${scripts}`
+    : sql`s.status IN ('completed', 'skipped') AND coalesce(s.made_commit, s.config_commit) <> ${scripts}`;
   const unfinished = target.redownload
     ? sql`WHEN EXISTS (SELECT 1 FROM steps o WHERE o.archive_id = r.archive_id
         AND o.status NOT IN ('completed', 'skipped')) THEN 'unfinished'`
@@ -272,8 +274,8 @@ function releaseInputs(tx: Tx, archiveIds: string[], now: number) {
     .run();
 }
 
-function checkVersion(db: CountyDb | Tx, { configCommit }: CountyPlan) {
-  if (!isCurrentVersion(db, configCommit))
+function checkVersion(db: CountyDb | Tx, plan: CountyPlan) {
+  if (!isCurrentVersion(db, plan))
     fail(
       "The county is switching to another config version, ask again with that one",
       409,
@@ -518,6 +520,7 @@ export function storeRedo(
   tx: Tx,
   redo: RedoRow,
   after: Partial<typeof steps.$inferInsert>,
+  scriptsCommit?: string,
 ) {
   const step = and(
     eq(steps.archiveId, redo.archiveId),
@@ -530,7 +533,7 @@ export function storeRedo(
     (after.status === "skipped" && before !== "completed")
   ) {
     tx.update(steps)
-      .set({ ...after, madeCommit: null })
+      .set({ ...after, madeCommit: scriptsCommit ?? null })
       .where(step)
       .run();
     tx.delete(redos).where(isRedo(redo)).run();
@@ -586,9 +589,9 @@ export function recordRedo(deps: Deps) {
     const { plan } = pinned;
     if (plan.fips !== fips)
       fail(`County ${request.county} is ${plan.fips}, not ${fips}`, 409);
-    if (plan.configCommit !== request.configCommit)
+    if (scriptsOf(plan) !== request.configCommit)
       fail(
-        `The active config version is ${plan.configCommit}, not ${request.configCommit}`,
+        `The active config version is ${scriptsOf(plan)}, not ${request.configCommit}`,
         409,
       );
     const [consumerId] = findTarget(plan, request).consumerIds;

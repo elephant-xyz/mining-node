@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { and, asc, eq, getTableName, inArray, max } from "drizzle-orm";
 import { readConfig, type SharedInputCountyConfig } from "../src/config.ts";
-import { adoptConfig, neverAdopted } from "../src/config-change.ts";
+import { adoptConfig, neverAdopted, switchPlan } from "../src/config-change.ts";
 import {
   isCurrentVersion,
   openCountyDb,
@@ -1004,6 +1004,9 @@ function crashesAfter(
   db: CountyDb,
   next: CountyPlan,
   before: CountyPlan,
+  change: (...args: [CountyDb, CountyPlan, CountyPlan]) => Promise<unknown> = (
+    ...args
+  ) => adoptConfig(...args, 1),
 ) {
   let left = writes;
   const crashing = new Proxy(db, {
@@ -1014,7 +1017,7 @@ function crashesAfter(
       return value.bind(target);
     },
   });
-  return adoptConfig(crashing, next, before, 1).then(
+  return change(crashing, next, before).then(
     () => false,
     (e) => {
       assert.equal(e.message, "crash");
@@ -1080,11 +1083,123 @@ test("a switch cut short between any two writes ends the same when it runs again
   }
 });
 
+test("rows that a cut short move left behind are still moved, whatever comes next", async (t) => {
+  const first = everything(A);
+  for (const next of [under(B, first), first, under(C, first)]) {
+    const db = await openTestCounty(t);
+    halfway(db, first);
+    const parcels = db.$count(records).sync();
+    // The first change after the migration goes to the plan that is pinned.
+    const pinned = under(B, first);
+    assert.equal(await crashesAfter(1, db, pinned, pinned, switchPlan), true);
+
+    const now = await switchPlan(db, next, pinned, true);
+
+    assert.equal(now.scriptsCommit, undefined);
+    assert.equal(workUnder(db, next.configCommit).records.length, parcels);
+    assert.equal(isCurrentVersion(db, now), true);
+  }
+});
+
+test("the same scripts again, as after other settings, try nothing again", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  addRecord(db, sacramento, "assessor", "6", { steps: { tax: "rejected" } });
+  await adoptConfig(db, sacramento);
+  const now = await switchPlan(db, under(B), sacramento);
+  db.update(steps).set({ status: "rejected" }).run();
+  // The next scripts were taken back before the county ran them.
+  assert.equal(await crashesAfter(1, db, under(C), now, switchPlan), true);
+  assert.equal(isCurrentVersion(db, now), false);
+
+  assert.deepEqual(await switchPlan(db, under(B), now), now);
+
+  assert.equal(isCurrentVersion(db, now), true);
+  assert.equal(
+    db.$count(steps, eq(steps.status, "rejected")).sync(),
+    db.$count(steps).sync(),
+  );
+});
+
+test("a new plan with the rows' own scripts again tries what others had failed", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  await adoptConfig(db, sacramento);
+  const now = await switchPlan(db, under(B), sacramento);
+  const tax = eq(steps.transformId, "tax");
+  db.update(steps).set({ status: "blocked" }).where(tax).run();
+  await switchPlan(db, withPermits(A), now);
+  assert.equal(db.$count(steps, eq(steps.status, "blocked")).sync(), 0);
+});
+
+test("a county whose plan an earlier release took back goes on", async (t) => {
+  const { db, pass, plan, tick } = await settledNode(t);
+  plan(sacramento);
+  await pass();
+  // What a rollback leaves: rows and plan of A, but the row of B's scripts.
+  await switchPlan(db, under(B), sacramento);
+  assert.equal(isCurrentVersion(db, sacramento), false);
+  tick(A_DAY); // Until then its sources are busy.
+  assert.deepEqual(versionsIn(await pass()), [A, undefined]);
+  assert.equal(isCurrentVersion(db, sacramento), true);
+});
+
+test("new scripts try the rejected steps of joined records again", async (t) => {
+  const db = await openTestCounty(t);
+  joinedCounty(db, ["deed-1"], { status: "completed" });
+  await adoptConfig(db, duval);
+  const joined = eq(steps.transformId, "sales");
+  db.update(steps).set({ status: "rejected" }).where(joined).run();
+  await switchPlan(db, under(B, duval), duval);
+  assert.equal(db.select().from(steps).where(joined).get()!.status, "ready");
+});
+
+test("new scripts cut short between any two writes end the same when they run again, or when the rows move after all", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 5000 });
+  const first = everything(A);
+  const partlyFailed = async () => {
+    const db = await openTestCounty(t);
+    halfway(db);
+    joinedCounty(db, ["deed-1"], { status: "failed", job: freshJob }, first);
+    addRecord(db, first, "assessor", "6", { steps: { county: "blocked" } });
+    await adoptConfig(db, first);
+    db.update(datasets).set({ status: "failed", lastError: "x" }).run();
+    db.update(steps)
+      .set({ status: "rejected" })
+      .where(eq(steps.transformId, "tax"))
+      .run();
+    return db;
+  };
+  const whole = await partlyFailed();
+  const next = await switchPlan(whole, everything(B), first);
+  assert.deepEqual(versionsIn({ plan: next }), [A, B]);
+  const moved = await partlyFailed();
+  await adoptConfig(moved, everything(C), first);
+
+  for (let writes = 0; ; writes++) {
+    const db = await partlyFailed();
+    const args = [writes, db, everything(B), first] as const;
+    if (!(await crashesAfter(...args, switchPlan))) {
+      assert.equal(writes, 3);
+      break;
+    }
+    assert.equal(isCurrentVersion(db, first), writes === 0);
+    await switchPlan(db, everything(B), first);
+    assert.deepEqual(allRows(db), allRows(whole), `after ${writes} writes`);
+
+    // Instead of the same scripts again, a move.
+    const back = await partlyFailed();
+    await crashesAfter(writes, back, everything(B), first, switchPlan);
+    await adoptConfig(back, everything(C), first);
+    assert.deepEqual(allRows(back), allRows(moved));
+  }
+});
+
 test("work of the old version is refused before the first row moves", async (t) => {
   const db = await openTestCounty(t);
   halfway(db);
   const switched = adoptConfig(db, under(B), sacramento, 1);
-  assert.equal(isCurrentVersion(db, A), false);
+  assert.equal(isCurrentVersion(db, sacramento), false);
   await switched;
 });
 
@@ -1201,6 +1316,7 @@ async function nodeWithNewConfig(t: TestContext, pinnedPlan = sacramento) {
       county: status.counties.sacramento,
       started,
       pinned: pinned?.plan.configCommit,
+      plan: pinned?.plan,
     };
   };
   return {
@@ -1227,6 +1343,119 @@ test("the fleet moves a county's work before it starts anything with the new pla
       ["permits", B],
       ["permits_current", B],
     ],
+  );
+});
+
+const A_DAY = 86_400_001;
+const versionsIn = ({ plan }: { plan?: CountyPlan }) => [
+  plan?.configCommit,
+  plan?.scriptsCommit,
+];
+
+/** The county of `nodeWithNewConfig`, whose rows are all under version A. */
+async function settledNode(t: TestContext) {
+  const node = await nodeWithNewConfig(t);
+  halfway(node.db);
+  addRecord(node.db, sacramento, "assessor", "6", {
+    steps: { county: "blocked", tax: "rejected" },
+  });
+  addRecord(node.db, sacramento, "assessor", "7", { steps: { tax: "failed" } });
+  node.db.update(county).set({ configCommit: A }).run();
+  return node;
+}
+
+/** A new release that the supervisor may still take back, until confirmed. */
+async function pendingRelease(t: TestContext) {
+  const releases = await mkdtemp(join(tmpdir(), "releases-"));
+  process.env.MINING_RELEASES = releases;
+  t.after(() => {
+    delete process.env.MINING_RELEASES;
+    return rm(releases, { recursive: true });
+  });
+  await writeFile(join(releases, "pending"), "");
+  return () => rm(join(releases, "pending"));
+}
+
+test("new scripts leave every row where it is and give failed work another try", async (t) => {
+  const { db, pass, plan } = await settledNode(t);
+  const before = workUnder(db, A);
+  plan(under(B));
+
+  // The release before could not go on from here after a rollback.
+  const confirm = await pendingRelease(t);
+  assert.match((await pass()).county!, /^switching/);
+  await confirm();
+  const { started, pinned } = await pass();
+
+  const withNewScripts = { ...sacramento, scriptsCommit: B };
+  assert.deepEqual(started.map(versionsIn), [
+    [A, B],
+    [A, B],
+  ]);
+  assert.equal(pinned, A);
+  const after = workUnder(db, A);
+  assert.deepEqual({ ...after, steps: [] }, { ...before, steps: [] });
+  assert.equal(after.steps.length, before.steps.length);
+  assert.deepEqual(statuses(db, A), {
+    county: { 1: "completed", 2: "completed", 6: "ready", 7: "completed" },
+    tax: { 1: "completed", 2: "ready", 6: "ready", 7: "failed" },
+    permits: { 3: "completed" },
+  });
+  for (const step of after.steps)
+    assert.deepEqual([step.lastError, step.nextRetryAt], [null, null]);
+
+  // Work that still runs the old scripts is refused, also by the next change.
+  assert.equal(isCurrentVersion(db, sacramento), false);
+  assert.equal(isCurrentVersion(db, withNewScripts), true);
+});
+
+test("rows move after a change that was given up before it was pinned", async (t) => {
+  const { pass, plan, configure } = await settledNode(t);
+  const confirm = await pendingRelease(t);
+  plan(under(B));
+  await pass();
+  configure(3);
+  plan(under(C));
+  await confirm();
+  assert.deepEqual(versionsIn(await pass()), [C, undefined]);
+});
+
+test("rows move once the plan changes, and keep the version that made them", async (t) => {
+  const { db, pass, plan, configure, tick } = await settledNode(t);
+  plan(under(B));
+  await pass();
+  db.update(steps)
+    .set({ status: "completed", madeCommit: B })
+    .where(eq(steps.status, "ready"))
+    .run();
+
+  configure(3);
+  tick(A_DAY); // Until then its sources are busy.
+  plan(withPermits(C));
+  const { pinned } = await pass();
+
+  assert.equal(pinned, C);
+  assert.equal(isCurrentVersion(db, withPermits(C)), true);
+  assert.equal(workUnder(db, A).records.length, 0);
+  const made = db.select().from(steps).where(eq(steps.configCommit, C)).all();
+  assert.deepEqual(
+    [A, B, null].map((by) => made.filter((s) => s.madeCommit === by).length),
+    [5, 3, 1],
+  );
+});
+
+test("going back to the scripts of the rows' own version works as well", async (t) => {
+  const { db, pass, plan, configure, tick } = await settledNode(t);
+  plan(under(B));
+  await pass();
+  configure(3);
+  tick(A_DAY);
+  plan(sacramento);
+  assert.deepEqual(versionsIn(await pass()), [A, undefined]);
+  assert.equal(isCurrentVersion(db, sacramento), true);
+  assert.equal(
+    isCurrentVersion(db, { ...sacramento, scriptsCommit: B }),
+    false,
   );
 });
 
@@ -1372,5 +1601,5 @@ test("a database that cannot be read does not count as switched", () => {
   const get = () => {
     throw Error("disk I/O error");
   };
-  assert.equal(neverAdopted({ migrated: () => true, get }, FIPS), true);
+  assert.equal(neverAdopted({ migrated: () => true, get }, sacramento), true);
 });
