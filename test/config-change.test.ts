@@ -1176,9 +1176,6 @@ test("new scripts cut short between any two writes end the same when they run ag
   assert.deepEqual(versionsIn({ plan: next }), [A, B]);
   const moved = await partlyFailed();
   await adoptConfig(moved, everything(C), first);
-  const isMarker = (row: string) => row.includes("scripts:");
-  const withoutMarkers = (db: CountyDb) =>
-    allRows(db).map((rows) => rows.filter((row) => !isMarker(row)));
 
   for (let writes = 0; ; writes++) {
     const db = await partlyFailed();
@@ -1191,11 +1188,11 @@ test("new scripts cut short between any two writes end the same when they run ag
     await switchPlan(db, everything(B), first);
     assert.deepEqual(allRows(db), allRows(whole), `after ${writes} writes`);
 
-    // The release before knows nothing of this, and moves the rows.
+    // Instead of the same scripts again, a move.
     const back = await partlyFailed();
     await crashesAfter(writes, back, everything(B), first, switchPlan);
     await adoptConfig(back, everything(C), first);
-    assert.deepEqual(withoutMarkers(back), withoutMarkers(moved));
+    assert.deepEqual(allRows(back), allRows(moved));
   }
 });
 

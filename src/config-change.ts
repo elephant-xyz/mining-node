@@ -215,9 +215,6 @@ export async function switchPlan(
   db.run(sql`PRAGMA cache_size = -262144`);
   if (!previous || !rowsCanStay(db, plan, previous)) {
     await adoptConfig(db, plan, previous);
-    // Rows that were under this version already did not move.
-    if (previous && scriptsOf(previous) !== scriptsOf(plan))
-      await tryStoppedAgain(db, plan);
     return plan;
   }
   const { configCommit } = previous;
@@ -253,7 +250,7 @@ function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
     p.transforms,
     p.publications,
     p.publicationIdentities,
-    p.rankedGroups,
+    p.rankedGroups?.toSorted(),
   ];
   return isDeepStrictEqual(workOf(plan), workOf(previous));
 }
@@ -317,6 +314,9 @@ export async function adoptConfig(
     await moveSource(move, plan, previous, sourceId);
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
+  // Rows that were under this version already did not move.
+  if (previous && scriptsOf(previous) !== scriptsOf(plan))
+    await tryStoppedAgain(db, plan);
   db.transaction((tx) => setScripts(tx, plan));
   // Now it must stay: the caller goes on with the new version.
   await syncCountyDb(db);

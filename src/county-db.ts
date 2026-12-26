@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
-import { and, eq, sql, type Query, type SQLWrapper } from "drizzle-orm";
+import { and, eq, sql, type Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
 import { migrations } from "./county-migrations.ts";
@@ -153,11 +153,10 @@ const currentVersionQueries = new WeakMap<object, CurrentVersionQuery>();
  * source has this id, and no version this name. A row and not a new column:
  * that would copy every county's database once more before the update.
  */
-const scriptsRow = (configCommit: SQLWrapper | string) =>
-  and(
-    eq(sources.sourceId, ""),
-    eq(sources.configCommit, sql`'scripts:' || ${configCommit}`),
-  );
+const scriptsRow = and(
+  eq(sources.sourceId, ""),
+  eq(sources.configCommit, sql`'scripts:' || ${county.configCommit}`),
+);
 
 /** Ask in a transaction. Clears what an earlier change left behind. */
 export function setScripts(
@@ -193,7 +192,7 @@ export function isCurrentVersion(
         scripts: sql<string | null>`${sources.progress} ->> 'configCommit'`,
       })
       .from(county)
-      .leftJoin(sources, scriptsRow(county.configCommit))
+      .leftJoin(sources, scriptsRow)
       .prepare();
     currentVersionQueries.set(key, stmt);
   }
