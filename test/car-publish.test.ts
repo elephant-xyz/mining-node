@@ -2676,23 +2676,30 @@ test("an update cuts an upload in its first half hour only, and no build", async
   ]);
 });
 
-for (const again of [false, true])
-  test(`an update cuts the upload of a CAR once, and the same CAR goes out after it${again ? ", even if a later build gave it again" : ""}`, async (t) => {
+for (const sent of ["in part", "whole"])
+  test(`an update does not cut the upload of a CAR that was sent before ${sent}`, async (t) => {
     const p = await makePublisher(t);
     await p.seed("100", "100=one");
-    const resume = await crashedPass(p, "afterRun", "upload-artifacts");
-    const [built] = await carNames(p.dir);
-    if (again) {
+    let again: () => Promise<SharedPublisherStatus> = p.run;
+    if (sent === "whole") {
+      again = await crashedPass(p, "afterRun", "upload-artifacts");
+      // As after a later build that gave the same CAR.
       const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
       db.exec("UPDATE newest_car SET upload_started = 0");
       db.close();
+    } else {
+      p.faults.before = async (command) => {
+        if (command === "upload") throw Error("cut");
+      };
+      assert.match((await p.run()).error!, /cut/);
     }
+    const [built] = await carNames(p.dir);
     const stops = await stageUpdate(t, p);
     const seen: boolean[] = [];
     p.faults.before = async (command) => {
       if (command === "upload") seen.push(await stops());
     };
-    const s = await resume();
+    const s = await again();
     assert.equal(s.stage, "published", s.error);
     assert.equal(s.pending!.cid, built);
     assert.deepEqual(p.inputs, [["100=one"]]);
