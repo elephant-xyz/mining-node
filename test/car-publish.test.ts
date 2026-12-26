@@ -3450,24 +3450,33 @@ test("a call that meets the work of a killed one tries again soon and counts no 
   assert.equal(p.uploads.length, 2);
 });
 
-test("a new schedule ends the wait for a busy lock", async (t) => {
+test("a new schedule ends the wait for a busy lock, also after the county had two entries", async (t) => {
   const p = await heldPublish(t, "validate");
   p.drop();
   assert.equal((await p.call("other")).stage, "building");
-  p.cfg.counties.pinal.publish!.schedule = {
-    cron: "0 0 1 1 *",
-    timeZone: "UTC",
+  const nudge = async () => {
+    await p.h.invoke("SharedPublisher", "04021~county", "nudge", {});
+    return p.h.stores
+      .get("SharedPublisher::04021~county")!
+      .get("status") as Record<string, unknown>;
   };
-  p.h.advanceClock(60000);
-  await p.h.invoke("SharedPublisher", "04021~county", "nudge", {});
-  const held = await p.h.invoke<SharedPublisherStatus>(
-    "SharedPublisher",
-    "04021~county",
-    "status",
-    {},
-  );
+  const { counties } = p.cfg;
+  counties.twin = { ...counties.pinal, fips: "04021" };
+  assert.equal((await nudge()).stage, "blocked");
+  delete counties.twin;
+  assert.equal((await nudge()).stage, "building");
+
+  counties.pinal.publish!.schedule = { cron: "0 0 1 1 *", timeZone: "UTC" };
+  const held = await nudge();
   assert.equal(held.stage, "idle");
-  assert.equal(held.error, undefined);
+  for (const key of [
+    "error",
+    "errorPin",
+    "retryAttempt",
+    "nextRetryAt",
+    "retrySchedule",
+  ])
+    assert.equal(held[key], undefined, key);
   const ended = p.step("afterRun", "build-snapshot");
   p.release();
   await ended;

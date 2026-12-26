@@ -1644,7 +1644,9 @@ export function sharedPublisher(deps: {
     if (s.fenceBlocked) {
       delete s.fenceBlocked;
       if (s.stage === "blocked") {
-        s.stage = s.nextRetryAt === undefined ? "idle" : "failed";
+        // A retry without a failure behind it waits for a busy lock.
+        if (s.nextRetryAt === undefined) s.stage = "idle";
+        else s.stage = s.retryAttempt === undefined ? "building" : "failed";
         delete s.error;
         if (s.stage === "idle") delete s.errorPin;
         delete s.failingSince;
