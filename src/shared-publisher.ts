@@ -3150,7 +3150,9 @@ export function sharedPublisher(deps: {
               outDir: join(work, "out"),
               beforeUpload: async () => {
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
-                if (ready.newest) await catalog.startUpload(ready.cid);
+                if (!ready.newest) return;
+                await catalog.startUpload(ready.cid);
+                await verifyBeforeSideEffect(assignment, true, ready.foreign);
               },
             });
             await catalog.insertCid(ready.cid);

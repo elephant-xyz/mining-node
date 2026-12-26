@@ -264,11 +264,8 @@ test("counting the changes of a large group lets other work run", async (t) => {
 test("every catalog commit is synced to disk, since Restate remembers how far it got", async (t) => {
   const work = await mkdtemp(join(tmpdir(), "shared-pub-durable-"));
   t.after(() => rm(work, { recursive: true, force: true }));
-  // Whoever closes the file last writes the log into it, also a reader.
-  for (const createIfMissing of [true, true, false]) {
-    const catalog = (await SharedPublisherCatalog.open(work, {
-      createIfMissing,
-    }))!;
+  for (let i = 0; i < 2; i++) {
+    const catalog = (await SharedPublisherCatalog.open(work))!;
     const db = catalog["db"];
     assert.equal(db.prepare("PRAGMA synchronous").get()!.synchronous, 2);
     assert.equal(db.prepare("PRAGMA fullfsync").get()!.fullfsync, 1);
@@ -816,9 +813,26 @@ test("a catalog writes, syncs and moves its log into the file outside the main t
     async () => {},
   );
   assert.equal(catalog.hasTakenZips(), false);
+  // Closing last moves the log into the file: not the main thread, also if
+  // only a reader is left.
+  const reader = (await SharedPublisherCatalog.open(dir, {
+    createIfMissing: false,
+  }))!;
+  const { worker } = catalog["thread"]!;
+  const post = t.mock.method(worker, "postMessage", (message: unknown) => {
+    assert.equal(catalog["db"].isOpen, false);
+    post.mock.restore();
+    worker.postMessage(message);
+  });
   await catalog.close();
+  assert.equal(post.mock.callCount(), 1);
   assert.deepEqual(onMain, []);
-  await assert.rejects(stat(catalogDbPath(dir) + "-wal"), { code: "ENOENT" });
+  const log = catalogDbPath(dir) + "-wal";
+  const { size } = await stat(log);
+  await reader.close();
+  assert.equal((await stat(log)).size, size);
+  await (await SharedPublisherCatalog.open(dir))!.close();
+  await assert.rejects(stat(log), { code: "ENOENT" });
 });
 
 test("the main thread learns why its catalog thread refused a write, and a stopped one leaves the operation to the next open", async (t) => {
@@ -839,20 +853,37 @@ test("the main thread learns why its catalog thread refused a write, and a stopp
     return /no cids/.test((e as Error).message);
   });
 
-  const switched = assert.rejects(
-    catalog.switchPin(COMMIT_B),
-    /catalog thread stopped/,
+  // Interrupted after its first chunk.
+  catalog["db"].exec(
+    `CREATE TRIGGER stop BEFORE UPDATE ON slots WHEN OLD.slot_id = '${makeSyntheticWork(5999, COMMIT_A, 1).slotId}'
+     BEGIN SELECT RAISE(ABORT, 'stop'); END`,
   );
-  const op = () => catalog["rawMeta"]().op_json;
-  while (!op()) await yieldImmediate();
-  await catalog["thread"]!.worker.terminate();
-  await switched;
+  await assert.rejects(catalog.switchPin(COMMIT_B), /stop/);
+  assert.ok(catalog["rawMeta"]().op_json);
+
+  // The thread waits for this lock until it is stopped.
+  const lock = new DatabaseSync(catalogDbPath(dir));
+  lock.exec("DROP TRIGGER stop; BEGIN IMMEDIATE");
+  const write = catalog.insertCid("cid");
+  await assert.rejects(catalog.insertCid("cid"), /still writing/);
+  const stopped = catalog["thread"]!.worker.terminate();
+  lock.exec("COMMIT");
+  lock.close();
+  await assert.rejects(write, /catalog thread stopped/);
+  await stopped;
   await assert.rejects(catalog.insertCid("cid"), /catalog thread stopped/);
-  assert.ok(op(), "stopped in the middle");
   await catalog.close();
 
   const next = (await SharedPublisherCatalog.open(dir))!;
-  t.after(() => next.close());
   assert.equal(next.readMeta().activePin, COMMIT_B);
   assert.equal(next.readMeta().activeSlots, 0);
+
+  // The thread opens the catalog itself, and may find it unusable.
+  await next.close();
+  const last = (await SharedPublisherCatalog.open(dir))!;
+  last["db"].exec("UPDATE meta SET schema_version = 99");
+  await assert.rejects(last.clearPending(), (e) => e instanceof Blocked);
+  last["db"].exec("UPDATE meta SET schema_version = 1");
+  await last.clearPending();
+  await last.close();
 });

@@ -401,6 +401,7 @@ export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
   private readonly newer: Record<string, string>;
   private thread?: ReturnType<typeof startWriter>;
+  private writing = false;
 
   private constructor(
     work: string,
@@ -418,6 +419,9 @@ export class SharedPublisherCatalog {
   }
 
   private async inThread(call: WriteCall) {
+    // The thread's next message would answer both.
+    if (this.writing) throw Error("The catalog is still writing");
+    this.writing = true;
     const { worker, ended } = (this.thread ??= startWriter(this.work));
     worker.ref();
     worker.postMessage(call);
@@ -427,6 +431,7 @@ export class SharedPublisherCatalog {
       if (error) throw blocked ? new Blocked(error.message) : error;
       return result;
     } finally {
+      this.writing = false;
       worker.unref();
     }
   }
@@ -468,7 +473,11 @@ export class SharedPublisherCatalog {
 
     let db: DatabaseSync | undefined;
     try {
-      db = new DatabaseSync(dbPath, { timeout: 5000 });
+      // A reader does not move the log into the file if it closes last.
+      db = new DatabaseSync(dbPath, {
+        timeout: 5000,
+        readOnly: !createIfMissing,
+      });
       const initSchema = () => {
         db!.exec("BEGIN IMMEDIATE;");
         try {
@@ -486,9 +495,8 @@ export class SharedPublisherCatalog {
       };
 
       // Restate remembers what was committed here, so a power cut must not
-      // undo it. A publish pass commits rarely enough for full syncs. A reader
-      // needs them too: closing last, it moves the log into the file.
-      db.exec(createIfMissing ? DURABLE + BULK : "PRAGMA fullfsync = ON;");
+      // undo it. A publish pass commits rarely enough for full syncs.
+      if (createIfMissing) db.exec(DURABLE + BULK);
 
       if (!info || info.size === 0) {
         initSchema();
