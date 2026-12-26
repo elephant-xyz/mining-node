@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { setTimeout as wait } from "node:timers/promises";
 import { removeTree, removeTreeNow } from "../src/remove-tree.ts";
 import { tmpRoot } from "./shared-input-harness.ts";
 
@@ -47,28 +46,33 @@ test("a folder that is not there does not wait for the deletion of others", asyn
   assert.deepEqual(order, ["missing", "dir"]);
 });
 
-test("a slow deletion pauses again and again, and still deletes everything", async (t) => {
+test("a slow deletion runs in bursts, unless it may not pause", async (t) => {
   const root = await tmpRoot(t, "remove-tree-");
   const dir = join(root, "dir");
   await mkdir(dir);
-  for (let i = 0; i < 40_000; i += 1000)
-    await Promise.all(
-      Array.from({ length: 1000 }, (_, n) =>
-        writeFile(join(dir, `${i + n}.zip`), ""),
-      ),
-    );
-  let ended = false;
-  const removed = removeTreeNow(dir, true).finally(() => (ended = true));
-  let pauses = 0;
-  while (!ended) {
-    const processes = execFileSync("ps", ["-axo", "stat,command"], {
-      encoding: "utf8",
-    }).split("\n");
-    if (processes.some((p) => p.startsWith("T") && p.endsWith("-- " + dir)))
-      pauses++;
-    await wait(10);
-  }
+  const { kill } = ChildProcess.prototype;
+  const signals: unknown[] = [];
+  t.mock.method(
+    ChildProcess.prototype,
+    "kill",
+    function (this: ChildProcess, signal?: NodeJS.Signals) {
+      signals.push(signal);
+      return kill.call(this, signal);
+    },
+  );
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let mayPause = true;
+  const removed = removeTreeNow(dir, () => mayPause);
+  const ticks = (n: number) => {
+    signals.length = 0;
+    for (let i = 0; i < n; i++) t.mock.timers.tick(100);
+    return [...signals];
+  };
+  assert.deepEqual(ticks(3), ["SIGSTOP", "SIGCONT", "SIGSTOP"]);
+  mayPause = false;
+  assert.deepEqual(ticks(3), ["SIGCONT"]);
   await removed;
-  assert.ok(pauses > 0);
   assert.equal(existsSync(dir), false);
+  mayPause = true;
+  assert.deepEqual(ticks(3), []);
 });
