@@ -118,11 +118,6 @@ switch_node() {
   local agent=xyz.elephant.miner.node script="$root/bin/start-node.sh"
   local plist="$HOME/Library/LaunchAgents/$agent.plist" new="$root/node/bin/node"
   local supervisor="$root/bin/supervisor.mjs" old rest text from to path gh
-  # One that was switched before: only see that its Node.js is there.
-  if grep -qsF "$new" "$plist" "$script"; then
-    install_node
-    return
-  fi
   value() { plutil -extract "$1" raw -o - "$plist" 2>/dev/null; }
   ! value Program >/dev/null && ! value ProgramArguments.2 >/dev/null || return 0
   path=$(value EnvironmentVariables.PATH) || return 0
@@ -136,8 +131,8 @@ switch_node() {
     gh=$(sed -n 3p "$script")
     gh=${gh#*\$(\"}
     gh=${gh%%\"*}
-    # Exactly as install-macos.sh writes it.
-    [ "$text" = "#!/bin/bash
+    # Exactly as install-macos.sh writes it, or as it is after a switch.
+    [ "$from" = "exec \"$new\" \"$supervisor\"" ] || [ "$text" = "#!/bin/bash
 # Gives the node the GitHub CLI's login for its Atlas pull requests.
 if [ -z \"\${ATLAS_GITHUB_TOKEN:-}\" ] && token=\$(\"$gh\" auth token --hostname github.com 2>/dev/null); then
   export ATLAS_GITHUB_TOKEN=\"\$token\"
@@ -147,6 +142,10 @@ exec \"$old\" \"$supervisor\"" ] || return 0
     return 0
   fi
   [[ $old == */node ]] || return 0
+  if [ "$old" = "$new" ]; then # Switched before: see that it is there.
+    install_node
+    return
+  fi
   # As sharesSqliteLocks() in src/county-db.ts. 3 says that it has none.
   "$old" -e 'const { DatabaseSync } = require("node:sqlite");
     const options = new DatabaseSync(":memory:").prepare("PRAGMA compile_options")

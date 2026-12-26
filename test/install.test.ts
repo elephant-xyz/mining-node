@@ -368,6 +368,9 @@ for (const start of ["directly", "through the start script"])
       for (const gone of [false, true]) {
         await setUp(0);
         if (gone) await rm(old);
+        // A start script left over from another way to start says nothing.
+        if (direct)
+          await writeFile(startNode, `exec "${node}" "${supervisor}"\n`);
         assert.match(
           installer(home, "switch_node"),
           /launchctl bootout gui\/\d+\/xyz\.elephant\.miner\.node/,
