@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -26,6 +25,7 @@ import {
   elephantCli,
   groupKey,
   lock,
+  lockOwnerAlive,
   type AtlasClient,
   type Cli,
   type CountyPage,
@@ -3013,7 +3013,15 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
     );
 
   let cfg = makeCfg();
-  const runtime = services(cfg, "http://127.0.0.1:18080", async () => cfg, {
+  // A group reads the configuration while it looks at its outputs under its
+  // lock. That is the last thing before it needs a slot.
+  const hasLooked = new Set<string>();
+  const load = async () => {
+    for (const g of groups)
+      if (stageOf(g) === "building" && isLocked(g)) hasLooked.add(g);
+    return cfg;
+  };
+  const runtime = services(cfg, "http://127.0.0.1:18080", load, {
     root,
     gate: openGate,
     resolve: async () => ({ cli: gatedCli, version: "2.11.0-test" }),
@@ -3023,6 +3031,18 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   const h = createRuntimeHarness(
     runtime.definitions as unknown as ServiceDef[],
   );
+  const stageOf = (g: string) =>
+    (
+      h.stores
+        .get("SharedPublisher::" + sharedPublisherKey("04021", g))
+        ?.get("status") as SharedPublisherStatus | undefined
+    )?.stage;
+  // Its file is gone a moment before the lock itself is free.
+  const isLocked = (g: string) =>
+    lockOwnerAlive(
+      join(root, "publish-shared", "04021", groupKey(g), ".lock"),
+      process.pid,
+    );
   markMigrated(root, pinal);
   await h.invoke("HarvestFleet", "studio", "reconcile");
 
@@ -3068,34 +3088,24 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   cfg = makeCfg(2);
   await h.invoke("HarvestFleet", "studio", "reconcile");
   maxActiveBuilds = 0;
-  await seedGroups("run-2", groups.slice(0, 4));
+  hasLooked.clear();
+  const capped = groups.slice(0, 4);
+  await seedGroups("run-2", capped);
 
   const cappedRuns = runAll(keys.slice(0, 4));
   await waitForBuilds(2);
-  // The other two still read their outputs, and need their locks for that.
-  const stageOf = (key: string) =>
-    (
-      h.stores.get("SharedPublisher::" + key)?.get("status") as
-        | SharedPublisherStatus
-        | undefined
-    )?.stage;
-  const lockOf = (g: string) =>
-    join(root, "publish-shared", "04021", groupKey(g), ".lock");
-  for (
-    let i = 0;
-    i < 1000 &&
-    (keys.slice(0, 4).some((key) => stageOf(key) !== "building") ||
-      groups.slice(0, 4).filter((g) => existsSync(lockOf(g))).length !== 2);
-    i++
-  )
-    await wait(10);
+  // The other two still look at their outputs, and need their locks for that.
+  const areQueued = () =>
+    hasLooked.size === 4 && capped.filter(isLocked).length === 2;
+  for (let i = 0; i < 1000 && !areQueued(); i++) await wait(10);
+  assert.ok(areQueued(), "two groups wait for a slot without their locks");
   await wait(30);
   assert.equal(maxActiveBuilds, 2);
 
   // Queued groups must not hold their work-directory lock while waiting for a slot:
   // only the 2 active builds should hold locks across the 4 running groups.
   let locked = 0;
-  for (const g of groups.slice(0, 4)) {
+  for (const g of capped) {
     const work = join(root, "publish-shared", "04021", groupKey(g));
     try {
       const unlock = await lock(work);
