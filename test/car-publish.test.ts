@@ -18,7 +18,11 @@ import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
-import { buildGroupCar, type CarBase } from "../src/cli-publish.ts";
+import {
+  buildGroupCar,
+  exportGroupCar,
+  type CarBase,
+} from "../src/cli-publish.ts";
 import {
   countMined,
   SharedPublisherCatalog,
@@ -105,10 +109,8 @@ test("CLI hash receives the confirmed root and composite key and emits only the 
       outDir,
       groupDir,
       cli,
-      page: null,
       state: "AZ",
       county: "pinal",
-      fips: "04021",
       groupKey: "county",
       incremental: {
         identity: ["parcel_identifier", "year"],
@@ -752,7 +754,7 @@ test("a retry runs under the schedule it failed under, and a changed one decides
 });
 
 for (const step of ["hash", "hash+", "export-tables"])
-  test(`a build refused for lack of space at ${step} keeps every file and succeeds in the next hourly run`, async (t) => {
+  test(`a build refused for lack of space at ${step} keeps every record and succeeds in the next hourly run`, async (t) => {
     const { dir, seed, run, h, atlas, faults, inputs, uploads, mined } =
       await makePublisher(t);
     if (step !== "hash") {
@@ -778,13 +780,21 @@ for (const step of ["hash", "hash+", "export-tables"])
       );
     };
     await mkdir(join(dir, "cars"), { recursive: true });
-    const before = await files();
+    let before = await files();
     const uploaded = uploads.length;
     // Arms the schedule of a new group. Then a retry is due, and finds no space.
     await nudge();
     faults.crashAt = step;
     h.advanceClock(3600_000);
     assert.ok((await nudge()).nextRetryAt);
+    // By the time of its tables the new CAR has replaced the ZIP.
+    const isBuilt = step === "export-tables";
+    if (isBuilt) {
+      before = await files();
+      assert.ok(before.some(([, text]) => text === "100=one,200=two"));
+    }
+    assert.equal(existsSync(zip), !isBuilt);
+    const built = inputs.length;
     delete faults.crashAt;
     faults.fullAt = step;
     h.advanceClock(3600_000);
@@ -794,7 +804,7 @@ for (const step of ["hash", "hash+", "export-tables"])
     assert.equal(refused.error, NO_ROOM);
     assert.equal(refused.nextRetryAt, undefined);
     assert.deepEqual(await files(), before);
-    assert.ok(existsSync(zip));
+    assert.equal(existsSync(zip), !isBuilt);
     assert.equal((await mined())!.records, step === "hash" ? 1 : 2);
     // What the build wrote itself would only take more of the space.
     for (const name of ["out", "group"])
@@ -815,6 +825,7 @@ for (const step of ["hash", "hash+", "export-tables"])
       step === "hash" ? "200=two" : "100=one,200=two",
     );
     assert.equal(uploads.length, uploaded + 2);
+    assert.equal(inputs.length, isBuilt ? built : built + 1);
   });
 
 test("ZIPs on another disk are copied only while the reserve stays free", async (t) => {
@@ -913,17 +924,21 @@ counties:
         }
         zip.writeZip(join(groupDir, id + ".zip"));
       }
-      return buildGroupCar({
+      const target = {
         cli,
-        groupDir,
         outDir,
         state: "AZ",
         county: "pinal",
         fips: "04021",
         groupKey: "property_management",
         page: null,
+      };
+      const built = await buildGroupCar({
+        ...target,
+        groupDir,
         incremental: { identity, base },
       });
+      return { ...built, ...(await exportGroupCar({ ...target, ...built })) };
     };
     const first = await run("first", { "12345": "A LLC", "12346": "B LLC" });
     const cid = first.entry.cid;
@@ -1554,7 +1569,7 @@ test("a crash at any step leaves every record in its ZIP or in a checked CAR", a
     const cars = names.map((name) => readFile(join(dir, "cars", name), "utf8"));
     return (await Promise.all(cars)).includes(content);
   };
-  for (faults.crashAt of ["hash", "hash+", "validate", "export-tables"]) {
+  for (faults.crashAt of ["hash", "hash+", "validate"]) {
     assert.match((await run()).error!, /crash/, faults.crashAt);
     assert.equal(left(), 3, faults.crashAt);
     assert.ok(!existsSync(join(dir, "rebuilt")));
@@ -1592,10 +1607,11 @@ test("a crash at any step leaves every record in its ZIP or in a checked CAR", a
   assert.ok(await cached());
   db.exec("DROP TRIGGER crash");
   inputs.length = 0;
-  faults.crashAt = "upload";
-  assert.match((await run()).error!, /crash/);
-  assert.equal(left(), 0);
-  assert.ok(await cached());
+  for (faults.crashAt of ["export-tables", "upload"]) {
+    assert.match((await run()).error!, /crash/);
+    assert.equal(left(), 0);
+    assert.ok(await cached());
+  }
   delete faults.crashAt;
   const propose = atlas.atlas.propose;
   atlas.atlas.propose = async () => {
@@ -2017,10 +2033,14 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
   for (const n of names) zips.push(await seed(n.slice(0, 3), n));
   // What is on the disk when a part starts.
   const seen: [number, number][] = [];
+  const left = () => zips.filter((zip) => existsSync(zip)).length;
+  // The ZIPs that are left when tables are written.
+  const exports: number[] = [];
   faults.before = async (command) => {
+    if (command === "export-tables") exports.push(left());
     if (command === "hash")
       seen.push([
-        zips.filter((zip) => existsSync(zip)).length,
+        left(),
         existsSync(join(dir, "cars")) ? (await carNames(dir)).length : 0,
       ]);
   };
@@ -2038,6 +2058,8 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
     [1, 1],
   ]);
   assert.equal(await car(), names.join(","));
+  // Only the last CAR gets tables, once it has replaced its ZIPs.
+  assert.deepEqual(exports, [0]);
   // The CAR and its tables.
   assert.equal(uploads.length, 2);
   assert.equal(atlas.proposals.length, 1);
