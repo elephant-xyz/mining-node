@@ -27,7 +27,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, gte, lt, max, sql } from "drizzle-orm";
+import { and, eq, lt, max, sql } from "drizzle-orm";
 import {
   ArtifactIntegrityError,
   inspectArtifactFile,
@@ -86,10 +86,7 @@ import {
   type CountyPage,
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
-import {
-  publicationHandoffKey,
-  type ValidatedOutputProducer,
-} from "./publication-handoff.ts";
+import { publicationHandoffKey } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -108,7 +105,14 @@ import {
   type InputMode,
   type CatalogWork,
   type ExpectedCatalogProgress,
+  INGEST_PAGE_SIZE,
 } from "./shared-publisher-catalog.ts";
+import {
+  isPlannedProducer,
+  lostOutputs,
+  outputsOf,
+  readOutputs,
+} from "./publication-list.ts";
 import {
   keepDamaged,
   MATERIALIZE_CONCURRENCY,
@@ -117,8 +121,7 @@ import {
 } from "./publication-zips.ts";
 import type { LimitUpload } from "./upload-lanes.ts";
 
-const INGEST_PAGE_SIZE = 1000;
-const INGEST_PAGES_PER_STEP = 25;
+const INGEST_PER_STEP = 25 * INGEST_PAGE_SIZE;
 // Turns in Restate's journal have this many steps, so another number would
 // break those that are under way during an update.
 const MAX_INGEST_STEPS_PER_TURN = 4;
@@ -411,27 +414,6 @@ export const ownerMarker = (c: CountyConfig) =>
     }),
   );
 
-function isPlannedProducer(
-  plan: CountyPlan,
-  publicationGroup: string,
-  producer: Pick<ValidatedOutputProducer, "datasetId" | "transformId">,
-): boolean {
-  const transforms = plan.publications[publicationGroup];
-  return (
-    Boolean(transforms?.includes(producer.transformId)) &&
-    plan.transforms[producer.transformId]?.dataset === producer.datasetId
-  );
-}
-
-const outputsOf = (publicationGroup: string, configCommit: string) =>
-  and(
-    eq(publications.publicationGroup, publicationGroup),
-    eq(publications.listedUnder, configCommit),
-  );
-
-const positions = (from: number, to: number) =>
-  and(gte(publications.position, from), lt(publications.position, to));
-
 /** Positions start at 0 and have no gaps, so the last one tells the count. */
 export function countOutputs(
   db: CountyDb,
@@ -444,12 +426,6 @@ export function countOutputs(
     .where(outputsOf(group, configCommit))
     .get()?.position;
   return (last ?? -1) + 1;
-}
-
-/** Unless a change of the configuration has just taken them: `listDb` throws. */
-function lostOutputs(listDb: () => CountyDb, message: string) {
-  listDb();
-  return new Blocked(message);
 }
 
 /**
@@ -517,50 +493,6 @@ export const countRedone = (
       ),
     )
     .sync();
-
-function readOutputs(
-  listDb: () => CountyDb,
-  county: CanonicalCounty,
-  group: string,
-  configCommit: string,
-  from: number,
-  to: number,
-): CatalogWork[] {
-  const rows = listDb()
-    .select()
-    .from(publications)
-    .where(and(outputsOf(group, configCommit), positions(from, to)))
-    .orderBy(publications.position)
-    .all();
-  // The cursor counts positions, so going past a gap would lose an output.
-  if (rows.length !== to - from)
-    throw lostOutputs(
-      listDb,
-      `Expected outputs ${from} to ${to - 1} of ${group}, found ${rows.length}`,
-    );
-  return rows.map((row) => ({
-    workId: row.workId,
-    slotId: row.slotId,
-    county,
-    publicationGroup: row.publicationGroup,
-    configCommit: row.configCommit,
-    archive: {
-      kind: "storage",
-      location: row.location,
-      sha256: row.sha256,
-      bytes: row.bytes,
-    },
-    producer: {
-      datasetId: row.datasetId,
-      transformId: row.transformId,
-      scriptPath: row.scriptPath,
-      scriptSha256: row.scriptSha256,
-    },
-    lineage: row.lineage,
-    cliVersion: row.cliVersion,
-    recordedAt: row.recordedAt,
-  }));
-}
 
 function clearRetry(s: PublisherState) {
   delete s.retryAttempt;
@@ -2120,30 +2052,37 @@ export function sharedPublisher(deps: {
     // Set inside the steps: a replayed one has not looked at the database.
     let verifiedPrefix = ended.get(ctx.key) === s.pinCursor;
     ended.delete(ctx.key);
-    const ingestPage = async (
+    const ingest = async (
       catalog: SharedPublisherCatalog,
-      pageOffset: number,
-      targetOffset: number,
+      from: number,
+      to: number,
     ) => {
-      const db = deps.countyDbs.get(fips);
-      const page = readOutputs(
-        listDb,
-        county,
-        publicationGroup,
-        plan.configCommit,
-        pageOffset,
-        Math.min(pageOffset + INGEST_PAGE_SIZE, targetOffset),
-      );
+      const db = listDb();
+      const total = countOutputs(db, publicationGroup, plan.configCommit);
+      if (total < to)
+        throw lostOutputs(
+          listDb,
+          `Expected ${to} outputs of ${publicationGroup}, found ${total}`,
+        );
       // The cursor must never survive a power cut that these outputs do not.
       await syncCountyDb(db);
       listDb();
-      const items: { idx: number; slot: CatalogWork }[] = [];
-      for (const [i, slot] of page.entries()) {
-        verifySlotBinding(ctx.key, slot, county);
-        if (isPlannedProducer(plan, publicationGroup, slot.producer))
-          items.push({ idx: pageOffset + i, slot });
-      }
-      return catalog.ingestPage({ pageOffset, pageLength: page.length, items });
+      const taken = await catalog
+        .ingestOutputs({
+          countyDb: db.$client.location()!,
+          key: ctx.key,
+          county,
+          publicationGroup,
+          plan,
+          from,
+          to: Math.min(from + INGEST_PER_STEP, to),
+        })
+        .catch((e) => {
+          listDb();
+          throw e;
+        });
+      listDb();
+      return taken;
     };
     if (!s.inFlightIngest) {
       const counted = await step("count-outputs", () =>
@@ -2185,16 +2124,10 @@ export function sharedPublisher(deps: {
           if (!verifiedPrefix)
             await countKeptOutputs(listDb, plan, publicationGroup, catalog);
           verifiedPrefix = true;
-          let page = await ingestPage(catalog, pageOffset, targetOffset);
-          for (
-            let pages = 1;
-            pages < INGEST_PAGES_PER_STEP && page.nextCursor < targetOffset;
-            pages++
-          ) {
-            await breathe();
-            page = await ingestPage(catalog, page.nextCursor, targetOffset);
-          }
-          return { ok: true as const, ...page };
+          return {
+            ok: true as const,
+            ...(await ingest(catalog, pageOffset, targetOffset)),
+          };
         }),
       );
       if (!ingested.ok)
@@ -3097,8 +3030,7 @@ export function sharedPublisher(deps: {
                   );
                   verifiedPrefix = true;
                   for (let at = catalog.readMeta().pinCursor; at < total;) {
-                    at = (await ingestPage(catalog, at, total)).nextCursor;
-                    await breathe();
+                    at = (await ingest(catalog, at, total)).nextCursor;
                   }
                 }
                 const { pinCursor, ingestedWorks, activeSlots } =

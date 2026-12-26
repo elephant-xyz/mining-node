@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { readConfig, type Config } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { county, publications } from "../src/county-schema.ts";
@@ -877,6 +878,30 @@ test("takes each output once when the node stops between reading a page and savi
   const car = await readCar(root, "04021", "county");
   assert.ok(car.includes(sha256("parcel-100")));
   assert.ok(car.includes(sha256("parcel-200")));
+});
+
+test("reads the list in a thread, and leaves it to a new configuration that takes it meanwhile", async (t) => {
+  const { root, run } = await pinalPublisher(t, "taken", ["100", "200"]);
+  let reads = 0;
+  const { postMessage } = Worker.prototype;
+  t.mock.method(
+    Worker.prototype,
+    "postMessage",
+    function (this: Worker, message: { method?: string } | null) {
+      if (message?.method === "ingestOutputs") {
+        reads++;
+        const db = openCountyDb(root, "04021");
+        db.update(county).set({ configCommit: COMMIT_B }).run();
+        db.update(publications).set({ listedUnder: COMMIT_B }).run();
+        db.$client.close();
+      }
+      return postMessage.call(this, message);
+    },
+  );
+  const status = await run();
+  assert.equal(reads, 1);
+  assert.equal(status.stage, "idle", status.error);
+  assert.equal(status.pinCursor, 0);
 });
 
 test("stops instead of skipping outputs when the database lost some", async (t) => {
