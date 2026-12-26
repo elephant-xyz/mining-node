@@ -27,7 +27,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, lt, max, sql } from "drizzle-orm";
+import { and, count, eq, lt, max, sql } from "drizzle-orm";
 import {
   ArtifactIntegrityError,
   inspectArtifactFile,
@@ -61,6 +61,7 @@ import {
 } from "./county-plan.ts";
 import {
   isCurrentVersion,
+  readAside,
   syncCountyDb,
   type CountyDb,
   type CountyDbs,
@@ -111,6 +112,7 @@ import {
   isPlannedProducer,
   lostOutputs,
   outputsOf,
+  positions,
   readOutputs,
 } from "./publication-list.ts";
 import {
@@ -2058,16 +2060,29 @@ export function sharedPublisher(deps: {
       to: number,
     ) => {
       const db = listDb();
-      const total = countOutputs(db, publicationGroup, plan.configCommit);
-      if (total < to)
+      const end = Math.min(from + INGEST_PER_STEP, to);
+      // The cursor must never survive a power cut that these outputs do not. So
+      // all of them have to be there before the sync, not only the last one.
+      const [[found]] = await readAside<[number]>(
+        db,
+        db
+          .select({ found: count() })
+          .from(publications)
+          .where(
+            and(
+              outputsOf(publicationGroup, plan.configCommit),
+              positions(from, end),
+            ),
+          ),
+      );
+      if (found !== end - from)
         throw lostOutputs(
           listDb,
-          `Expected ${to} outputs of ${publicationGroup}, found ${total}`,
+          `Expected outputs ${from} to ${end - 1} of ${publicationGroup}, found ${found}`,
         );
-      // The cursor must never survive a power cut that these outputs do not.
       await syncCountyDb(db);
       listDb();
-      const taken = await catalog
+      return catalog
         .ingestOutputs({
           countyDb: db.$client.location()!,
           key: ctx.key,
@@ -2075,14 +2090,9 @@ export function sharedPublisher(deps: {
           publicationGroup,
           plan,
           from,
-          to: Math.min(from + INGEST_PER_STEP, to),
+          to: end,
         })
-        .catch((e) => {
-          listDb();
-          throw e;
-        });
-      listDb();
-      return taken;
+        .finally(listDb);
     };
     if (!s.inFlightIngest) {
       const counted = await step("count-outputs", () =>

@@ -880,24 +880,29 @@ test("takes each output once when the node stops between reading a page and savi
   assert.ok(car.includes(sha256("parcel-200")));
 });
 
-test("reads the list in a thread, and leaves it to a new configuration that takes it meanwhile", async (t) => {
-  const { root, run } = await pinalPublisher(t, "taken", ["100", "200"]);
-  let reads = 0;
+/** Calls back before a catalog's thread is asked to read the list. */
+function beforeReads(t: TestContext, callback: () => void) {
   const { postMessage } = Worker.prototype;
   t.mock.method(
     Worker.prototype,
     "postMessage",
     function (this: Worker, message: { method?: string } | null) {
-      if (message?.method === "ingestOutputs") {
-        reads++;
-        const db = openCountyDb(root, "04021");
-        db.update(county).set({ configCommit: COMMIT_B }).run();
-        db.update(publications).set({ listedUnder: COMMIT_B }).run();
-        db.$client.close();
-      }
+      if (message?.method === "ingestOutputs") callback();
       return postMessage.call(this, message);
     },
   );
+}
+
+test("leaves the list to a new configuration that takes it just before the catalog's thread reads it", async (t) => {
+  const { root, run } = await pinalPublisher(t, "taken", ["100", "200"]);
+  let reads = 0;
+  beforeReads(t, () => {
+    reads++;
+    const db = openCountyDb(root, "04021");
+    db.update(county).set({ configCommit: COMMIT_B }).run();
+    db.update(publications).set({ listedUnder: COMMIT_B }).run();
+    db.$client.close();
+  });
   const status = await run();
   assert.equal(reads, 1);
   assert.equal(status.stage, "idle", status.error);
@@ -916,10 +921,14 @@ test("stops instead of skipping outputs when the database lost some", async (t) 
     db.$client.close();
   };
   drop("position = 1");
+  let reads = 0;
+  beforeReads(t, () => reads++);
   const gap = await run();
   assert.equal(gap.stage, "blocked");
   assert.match(gap.error ?? "", /found 2/);
   assert.equal(gap.pinCursor, 0);
+  // What fills the gap later would not be in the sync before the read.
+  assert.equal(reads, 0);
 
   // An older copy of the database: outputs taken before are not in it.
   await add("400");

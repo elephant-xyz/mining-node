@@ -25,7 +25,7 @@ export const outputsOf = (publicationGroup: string, configCommit: string) =>
     eq(publications.listedUnder, configCommit),
   );
 
-const positions = (from: number, to: number) =>
+export const positions = (from: number, to: number) =>
   and(gte(publications.position, from), lt(publications.position, to));
 
 /** Unless a change of the configuration has just taken them: `listDb` throws. */
