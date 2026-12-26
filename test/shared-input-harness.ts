@@ -779,7 +779,9 @@ export function fakeAtlas() {
   const prState = new Map<string, "open" | "closed" | "merged">();
   const prBranch = new Map<string, string>();
   let statusCalls = 0;
+  const refreshed: Parameters<NonNullable<AtlasClient["refresh"]>>[0][] = [];
   const atlas: AtlasClient = {
+    refresh: async (p) => void refreshed.push(p),
     page: async (_repo, path) => structuredClone(pages.get(path) ?? null),
     propose: async (p) => {
       proposals.push(structuredClone(p));
@@ -799,6 +801,7 @@ export function fakeAtlas() {
     atlas,
     pages,
     proposals,
+    refreshed,
     get statusCalls() {
       return statusCalls;
     },

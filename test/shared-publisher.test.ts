@@ -253,6 +253,15 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   assert.equal((await tick(h, pubKey, 3480000)).stage, "unchanged");
   assert.equal(atlasObj.statusCalls, statusCallsBeforeIdle + 1);
   assert.equal(atlasObj.proposals.length, 1);
+  // The page can have changed meanwhile, and nothing new would propose again.
+  assert.deepEqual(atlasObj.refreshed, [
+    {
+      repo: "elephant-xyz/atlas",
+      url: "https://github.com/elephant-xyz/atlas/pull/1",
+      path: "counties/AZ/pinal.json",
+      group: "sales_history",
+    },
+  ]);
 
   // Close PR #1 -> next due run re-proposes PR #2.
   atlasObj.setPrStatus(

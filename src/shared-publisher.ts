@@ -1455,6 +1455,18 @@ export function sharedPublisher(deps: {
         s.pending!.pr,
       );
       if (prStatus === "open") {
+        // All groups of a county share a file, so each merge puts the others
+        // in conflict, also a group that has nothing new to publish.
+        await atlas
+          .refresh?.({
+            repo: assignment.publish.atlasRepo,
+            url: s.pending!.pr,
+            path: atlasPath,
+            group: groupKey(assignment.publicationGroup),
+          })
+          .catch((e) =>
+            console.warn(`Could not refresh ${s.pending!.pr}: ${e}`),
+          );
         if (s.lastUpload && s.lastUpload.cid !== s.pending!.cid) {
           const synced = await openCatalog(
             expectedProgress(s, { allowClearedPending: true }),

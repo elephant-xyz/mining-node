@@ -1130,6 +1130,96 @@ test("the legacy operator endpoint cannot publish a CLI county", async (t) => {
   );
 });
 
+test("a proposal in conflict is put on the current page, unless its own group changed there", async () => {
+  const path = "counties/GA/henry.json";
+  const page = (groups: Record<string, string>) => ({
+    county: "henry",
+    state: "GA",
+    fips: "13151",
+    groups: Object.fromEntries(
+      Object.entries(groups).map(([group, cid]) => [
+        group,
+        { cid, schema: "s", tables: "t" },
+      ]),
+    ),
+  });
+  const pages: Record<string, unknown> = {
+    parent: page({}),
+    head: page({ tax: "ours" }),
+  };
+  const pull = {
+    number: 7,
+    html_url: "https://github.com/o/atlas/pull/7",
+    state: "open",
+    mergeable: false as boolean | null,
+    draft: false,
+    title: "GA/henry: tax group",
+    body: "Tax",
+    head: { sha: "head", ref: "mining-node/tax-ga-henry" },
+    base: { ref: "main" },
+  };
+  let written: unknown[] = [];
+  const send = (async (url: string, init: RequestInit = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const at = pathname.slice("/repos/o/atlas".length);
+    if (init.method) {
+      written.push([init.method, at, JSON.parse(String(init.body))]);
+      return Response.json({ sha: "new" });
+    }
+    const file = pages[searchParams.get("ref")!];
+    const content = Buffer.from(JSON.stringify(file ?? 0)).toString("base64");
+    const answers: Record<string, unknown> = {
+      "": { default_branch: "main" },
+      "/pulls/7": pull,
+      "/pulls": [pull],
+      "/git/commits/head": { parents: [{ sha: "parent" }] },
+      "/git/commits/now": { tree: { sha: "tree" } },
+      "/git/ref/heads/main": { object: { sha: "now" } },
+      ["/git/ref/heads/" + pull.head.ref]: { object: { sha: "head" } },
+      ["/contents/" + path]: file && { content },
+    };
+    assert.ok(at in answers, at);
+    return Response.json(answers[at] ?? {}, {
+      status: answers[at] ? 200 : 404,
+    });
+  }) as typeof fetch;
+  const refresh = async (now: unknown) => {
+    pages.now = pages.main = now;
+    written = [];
+    await githubAtlas("token", send).refresh!({
+      repo: "o/atlas",
+      url: pull.html_url,
+      path,
+      group: "tax",
+    });
+    // oxlint-disable-next-line typescript/no-explicit-any -- bodies of many shapes
+    return written as [string, string, any][];
+  };
+
+  const writes = await refresh(page({ county: "sibling" }));
+  assert.deepEqual(
+    writes.map(([method, at]) => method + " " + at),
+    [
+      "POST /git/trees",
+      "POST /git/commits",
+      "PATCH /git/refs/heads/mining-node/tax-ga-henry",
+      "PATCH /pulls/7",
+    ],
+  );
+  assert.deepEqual(
+    JSON.parse(writes[0][2].tree[0].content),
+    page({ county: "sibling", tax: "ours" }),
+  );
+  assert.deepEqual(writes[1][2].parents, ["now"]);
+  assert.deepEqual(writes[3][2], { title: pull.title, body: pull.body });
+
+  assert.deepEqual(await refresh(page({ tax: "somebody else's" })), []);
+  for (const change of [{ mergeable: null }, { draft: true }]) {
+    Object.assign(pull, { mergeable: false, draft: false }, change);
+    assert.deepEqual(await refresh(page({ county: "sibling" })), []);
+  }
+});
+
 test("Atlas verification creates an isolated draft and never writes an existing branch", async () => {
   const branch =
     "mining-node-e2e/check-49/mining-node/property_improvement-ca-sacramento";

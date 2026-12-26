@@ -231,6 +231,13 @@ export type AtlasClient = {
   // Whether a proposed pull request was merged, is still open, or was
   // closed without merging.
   status?(repo: string, url: string): Promise<"merged" | "open" | "closed">;
+  // Puts an open proposal that conflicts with the page on the current page.
+  refresh?(o: {
+    repo: string;
+    url: string;
+    path: string;
+    group: string;
+  }): Promise<void>;
 };
 
 // The public Atlas page, read without a token.
@@ -320,15 +327,53 @@ export function githubAtlas(
     }
     return { home, owner: home.split("/")[0] };
   }
+  async function pull(repo: string, url: string) {
+    const number = new RegExp(
+      `^https://github\\.com/${repo.replace(/[.]/g, "\\.")}/pull/(\\d+)$`,
+    ).exec(url)?.[1];
+    if (!number) throw Error("Not a pull request of " + repo + ": " + url);
+    const pr = await api(`/repos/${repo}/pulls/${number}`);
+    if (!pr) throw Error("Pull request not found: " + url);
+    return pr;
+  }
+  async function pageAt(
+    repo: string,
+    path: string,
+    ref: string,
+  ): Promise<CountyPage | undefined> {
+    const file = await api(`/repos/${repo}/contents/${path}?ref=${ref}`);
+    return file && JSON.parse(Buffer.from(file.content, "base64").toString());
+  }
   return {
     page: (repo, path) => publicPage(repo, path, send),
+    async refresh({ repo, url, path, group }) {
+      const pr = await pull(repo, url);
+      // GitHub needs a moment to find out; null means not yet.
+      if (pr.mergeable !== false || pr.draft) return;
+      const { parents } = await api(
+        `/repos/${repo}/git/commits/${pr.head.sha}`,
+      );
+      const [ours, before, now] = await Promise.all(
+        [pr.head.sha, parents[0].sha, pr.base.ref].map((ref) =>
+          pageAt(repo, path, ref),
+        ),
+      );
+      const listed = now?.groups?.[group]?.cid;
+      // Another version of the group is for the next publish to decide on.
+      if (!ours || listed !== before?.groups?.[group]?.cid) return;
+      await this.propose!({
+        repo,
+        branch: pr.head.ref,
+        path,
+        group,
+        replaces: listed,
+        content: JSON.stringify(ours),
+        title: pr.title,
+        body: pr.body ?? "",
+      });
+    },
     async status(repo, url) {
-      const number = new RegExp(
-        `^https://github\\.com/${repo.replace(/[.]/g, "\\.")}/pull/(\\d+)$`,
-      ).exec(url)?.[1];
-      if (!number) throw Error("Not a pull request of " + repo + ": " + url);
-      const pr = await api(`/repos/${repo}/pulls/${number}`);
-      if (!pr) throw Error("Pull request not found: " + url);
+      const pr = await pull(repo, url);
       return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
     },
     async propose({
@@ -352,9 +397,7 @@ export function githubAtlas(
       const base: string = meta.default_branch;
       const head = await api(`/repos/${repo}/git/ref/heads/${base}`);
       const parent: string = head.object.sha;
-      const file = await api(`/repos/${repo}/contents/${path}?ref=${parent}`);
-      const current: CountyPage | undefined =
-        file && JSON.parse(Buffer.from(file.content, "base64").toString());
+      const current = await pageAt(repo, path, parent);
       const listed = current?.groups?.[group]?.cid;
       if (replaces && listed !== replaces)
         throw new Blocked(
