@@ -728,12 +728,19 @@ export class SharedPublisherCatalog {
   }
 
   // The next CAR takes what the one it starts from lacks. That is the newest
-  // CAR, or before the first of those the published one.
+  // CAR, or before the first of those the published one. A published output is
+  // current again if a new configuration does not make its successor. But if
+  // the newest CAR has that successor, the old one must not replace it.
   private changed() {
     const lacks = (id: string) =>
       `NOT EXISTS (SELECT 1 FROM car_inputs c WHERE c.id = ${id})`;
     return this.newestCar()
-      ? { slot: lacks(CURRENT), legacy: lacks("'legacy/' || name") }
+      ? {
+          slot: `(${lacks(CURRENT)} AND NOT (${CURRENT} = s.published_work_id
+            AND EXISTS (SELECT 1 FROM newest_car n JOIN attempt_slots a USING (cid)
+              WHERE a.slot_id = s.slot_id AND a.work_id <> s.published_work_id)))`,
+          legacy: lacks("'legacy/' || name"),
+        }
       : {
           slot: `${CURRENT} IS NOT s.published_work_id`,
           legacy: "is_published = 0",
@@ -816,6 +823,7 @@ export class SharedPublisherCatalog {
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
     const before = inherit && this.readAttempt(inherit);
+    const lacked = inherit ? this.changed().slot : "1";
     const attempt: CatalogOp & { kind: "snapshot-attempt" } = {
       kind: "snapshot-attempt",
       meta: { cid: car.cid, ...snapshot },
@@ -839,7 +847,7 @@ export class SharedPublisherCatalog {
           upload_started INTEGER NOT NULL DEFAULT 0
         );`);
       const take = this.db.prepare(
-        "INSERT OR IGNORE INTO car_inputs (id, has_zip) VALUES (?, ?)",
+        "INSERT OR IGNORE INTO car_inputs (id) VALUES (?)",
       );
       const list = this.db.prepare(
         "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
@@ -848,27 +856,27 @@ export class SharedPublisherCatalog {
         slot_id: string;
         work_id: string | null;
         published_work_id: string | null;
+        lacked: number;
       }>(
-        `SELECT slot_id, published_work_id,
-                COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
-         FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?`,
+        `SELECT s.slot_id, s.published_work_id, ${CURRENT} AS work_id,
+                ${lacked} AS lacked
+         FROM slots s WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
         "",
         MUTATE_CHUNK_SIZE,
         (r) => r.slot_id,
         (rows) => {
-          for (const { slot_id, work_id, published_work_id } of rows) {
+          for (const { slot_id, work_id, published_work_id, lacked } of rows) {
             const deferred = work_id !== null && missing.has(work_id);
-            const isNew =
-              work_id && !deferred && take.run(work_id, 1).changes > 0;
+            const isNew = work_id && lacked && !deferred;
+            if (isNew) take.run(work_id);
             // The first newest CAR has the published records from its base.
-            // Later ones cannot tell, so there the ZIP stays. But no later
-            // build may put the old version over the new one in this CAR.
+            // Later ones cannot tell that of an output that was missing then.
             if (
+              !inherit &&
               published_work_id &&
-              !missing.has(published_work_id) &&
-              !(inherit && deferred)
+              !missing.has(published_work_id)
             )
-              take.run(published_work_id, inherit ? 0 : 1);
+              take.run(published_work_id);
             // The rest of the list is that of the CAR before.
             const listed =
               isNew || !before

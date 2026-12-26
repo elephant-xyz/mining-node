@@ -2940,7 +2940,8 @@ export function sharedPublisher(deps: {
             await builds.record(
               entry.cid,
               summary.snapshotHash,
-              !left.size && (!unchecked || !!recheck),
+              // After a recheck, only the newest CAR says which ZIPs may go.
+              !left.size && (!unchecked || (!!recheck && !adopt)),
               !unchecked,
             );
           }
@@ -2952,15 +2953,10 @@ export function sharedPublisher(deps: {
               // as the original, and only then its ZIPs and older CARs go.
               if (!resend) {
                 // The new version of a slot does not prove that the CAR has the
-                // old one, so a ZIP of that stays.
+                // old one.
                 if (recheck)
-                  await catalog.forEachSlot(async (_, { workId, archive }) => {
-                    if (
-                      await lstatOrNull(
-                        join(deps.storage.root, archive.location),
-                      )
-                    )
-                      unproven.add(workId);
+                  await catalog.forEachSlot(async (_, { workId }) => {
+                    unproven.add(workId);
                   }, "replaced");
                 // Its attempt can have records of an earlier configuration too.
                 const totalRecords = await catalog.commitNewestCar(

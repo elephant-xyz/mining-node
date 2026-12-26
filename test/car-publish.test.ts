@@ -3139,32 +3139,43 @@ test("a left-out change stays if it was replaced while cleanup was off", async (
   assert.ok(existsSync(p.left));
 });
 
-test("an older version whose place in the CAR is not proven never replaces the newer one", async (t) => {
-  const p = await makePublisher(t);
-  const { cfg, seed, run, atlas, dir, report, repin } = p;
-  keepZips(cfg);
-  const old = await seed("100", "100=old");
-  const { pr } = (await run()).pending!;
-  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
-  t.after(() => db.close());
-  db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
-  atlas.setPrStatus(pr, "merged");
-  Reflect.deleteProperty(cfg, "garbageCollection");
-  await seed("100", "100=new");
-  await run();
-  await seed("200", "200=other");
-  atlas.setPrStatus((await run()).pending!.pr, "closed");
-  report.transforms = { rewritten: { dataset: "parcels" } };
-  report.publications = { County: ["rewritten"] };
-  await repin(COMMIT_B, ["parcel_identifier"]);
-  await seed("300", "300=third", undefined, "rewritten");
-  const s = await run();
-  assert.equal(s.stage, "published", s.error);
-  const records = ["100=new", "200=other", "300=third"];
-  assert.equal(await readCar(dir, s.pending!.cid), records.join());
-  assert.deepEqual(listedIn(db, s.pending!.cid), records.map(sha256).sort());
-  assert.ok(existsSync(old));
-});
+for (const upgraded of [false, true])
+  test(`an older version whose place in the CAR is not proven never replaces the newer one${upgraded ? " after an upgrade between two parts" : ""}`, async (t) => {
+    const p = await makePublisher(t);
+    const { cfg, seed, run, atlas, dir, report, repin } = p;
+    keepZips(cfg);
+    const old = await seed("100", "100=old");
+    const { pr } = (await run()).pending!;
+    const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+    t.after(() => db.close());
+    db.exec("ALTER TABLE car_builds DROP COLUMN accounted");
+    atlas.setPrStatus(pr, "merged");
+    Reflect.deleteProperty(cfg, "garbageCollection");
+    await seed("100", "100=new");
+    const proposed = (await run()).pending!;
+    if (upgraded) {
+      // Releases before this one did not note the old version.
+      db.exec(`DELETE FROM car_inputs WHERE id IN
+               (SELECT published_work_id FROM slots)`);
+      inParts(cfg, 1);
+    }
+    atlas.setPrStatus(proposed.pr, "closed");
+    await seed("200", "200=other");
+    if (upgraded) await seed("100", "100=latest");
+    const next = await run();
+    if (upgraded) assert.equal(next.stage, "idle", next.error);
+    else atlas.setPrStatus(next.pending!.pr, "closed");
+    report.transforms = { rewritten: { dataset: "parcels" } };
+    report.publications = { County: ["rewritten"] };
+    await repin(COMMIT_B, ["parcel_identifier"]);
+    await seed("300", "300=third", undefined, "rewritten");
+    const s = await allParts(run);
+    assert.equal(s.stage, "published", s.error);
+    const records = ["100=new", "200=other", "300=third"];
+    assert.equal(await readCar(dir, s.pending!.cid), records.join());
+    assert.deepEqual(listedIn(db, s.pending!.cid), records.map(sha256).sort());
+    assert.ok(existsSync(old));
+  });
 
 test("a ZIP that was not there when its CAR was checked stays if it comes back", async (t) => {
   const p = await mergedWithoutChange(t);
