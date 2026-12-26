@@ -50,7 +50,7 @@ import {
   type CountyDb,
   type CountyDbs,
 } from "./county-db.ts";
-import type { CountyPlan } from "./county-plan.ts";
+import { scriptsOf, type CountyPlan } from "./county-plan.ts";
 import {
   county,
   datasets,
@@ -65,10 +65,13 @@ import {
   buildConsumer,
   datasetsForSource,
   sourceConsumersFromPlan,
+  transformConsumerId,
   type ArchiveConsumer,
   type ConsumerStatus,
 } from "./input-state.ts";
 
+/** Marks a county whose rows are not all moved yet, beside its scripts' row. */
+const MOVING = "moving";
 /** Rows per transaction: other writers of the county wait while one runs. */
 const CHUNK = 250;
 
@@ -210,50 +213,58 @@ export async function switchPlan(
   const next = { ...plan, configCommit };
   if (plan.configCommit !== configCommit)
     next.scriptsCommit = plan.configCommit;
-  await adoptScripts(db, next);
+  // From here on, calls that still carry other scripts do nothing.
+  db.transaction((tx) => setScripts(tx, next));
+  if (scriptsOf(next) !== scriptsOf(previous)) await tryStoppedAgain(db, next);
+  // Now it must stay: the caller goes on with the new version.
+  await syncCountyDb(db);
   return next;
 }
 
 /** Whether all rows are under the previous plan's version and fit the new one. */
 function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
-  const { configCommit } = previous;
-  // Not if a move to another version was cut short.
-  if (db.select().from(county).get()?.configCommit !== configCommit)
+  const { configCommit, scriptsCommit } = previous;
+  // The first move after the migration is to the plan that is pinned already.
+  if (plan.configCommit === configCommit && !scriptsCommit) return false;
+  if (
+    db.select().from(county).get()?.configCommit !== configCommit ||
+    db.select().from(sources).where(eq(sources.configCommit, MOVING)).get()
+  )
     return false;
   const workOf = (p: CountyPlan) => [
     Object.entries(p.sources).map(([id, { mode, host }]) => [id, mode, host]),
     p.datasets,
     p.transforms,
     p.publications,
+    p.publicationIdentities,
+    p.rankedGroups,
   ];
   return isDeepStrictEqual(workOf(plan), workOf(previous));
 }
 
-/** Goes on with other scripts: all that is not finished gets another try. */
-async function adoptScripts(db: CountyDb, plan: CountyPlan) {
-  setScripts(db, plan);
+/** New scripts may be the fix for whatever failed. */
+async function tryStoppedAgain(db: CountyDb, plan: CountyPlan) {
+  const consumerIds = Object.entries(plan.transforms).map(([id, { dataset }]) =>
+    transformConsumerId(dataset, id),
+  );
   const stopped = db
     .select({ rowid: sql`rowid`.mapWith(Number) })
     .from(steps)
     .where(
       and(
         eq(steps.configCommit, plan.configCommit),
-        inArray(
-          steps.consumerId,
-          Object.keys(plan.sources)
-            .flatMap((id) => sourceConsumersFromPlan(plan, id))
-            .map((spec) => buildConsumer(spec, 0).consumerId),
-        ),
+        inArray(steps.consumerId, consumerIds),
         inArray(steps.status, STOPPED),
       ),
     )
     .orderBy(sql`rowid`)
     .all()
     .map(({ rowid }) => rowid);
+  let at = 0;
   await inChunks({ db }, (tx) => {
-    const page = stopped.splice(0, CHUNK);
+    const page = stopped.slice(at, (at += CHUNK));
     tryAgain(tx, oneOf(sql`rowid`, page), Date.now());
-    return { done: !stopped.length };
+    return { done: at >= stopped.length };
   });
   // A join that is reading or storing goes on: its inputs are the same.
   db.update(datasets)
@@ -266,8 +277,6 @@ async function adoptScripts(db: CountyDb, plan: CountyPlan) {
       ),
     )
     .run();
-  // Now it must stay: the caller goes on with the new version.
-  await syncCountyDb(db);
 }
 
 export async function adoptConfig(
@@ -278,8 +287,13 @@ export async function adoptConfig(
 ) {
   const move = { db, to: plan.configCommit, now: Date.now(), chunk };
   // From here on, calls that still carry another version do nothing.
-  db.update(county).set({ configCommit: move.to }).run();
-  setScripts(db, plan);
+  db.transaction((tx) => {
+    tx.update(county).set({ configCommit: move.to }).run();
+    setScripts(tx, plan);
+    tx.insert(sources)
+      .values({ sourceId: "", configCommit: MOVING, progress: {} })
+      .run();
+  });
   // First, so that new outputs line up behind the ones that are there.
   for (const group of Object.keys(plan.publications))
     await moveOutputs(move, group, previous);
@@ -287,6 +301,7 @@ export async function adoptConfig(
     await moveSource(move, plan, previous, sourceId);
   for (const [datasetId, { assemble }] of Object.entries(plan.datasets))
     if (assemble) await moveJoin(move, plan, previous, datasetId);
+  db.transaction((tx) => setScripts(tx, plan));
   // Now it must stay: the caller goes on with the new version.
   await syncCountyDb(db);
 }

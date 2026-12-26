@@ -1189,16 +1189,21 @@ const changedPlan = (sources = ["assessor", "permits"]): CountyPlan => {
 };
 
 /** The join script of each version. The new one writes other files. */
-const joinOfVersion: Cli = async (args) => {
-  const inputs = await readFile(cliFlag(args, "--inputs"), "utf8");
-  if (JSON.parse(inputs).config_commit === COMMIT_A) return joinByParcel(args);
-  const report = await joinByParcel(args, "by_parcel_v2");
-  await editIndex(args, (line) => ({
-    ...line,
-    sources: line.sources.toReversed(),
-  }));
-  return report;
-};
+const joinWith =
+  (newAssembler?: string): Cli =>
+  async (args) => {
+    const inputs = await readFile(cliFlag(args, "--inputs"), "utf8");
+    if (JSON.parse(inputs).config_commit === COMMIT_A)
+      return joinByParcel(args);
+    const report = await joinByParcel(args, newAssembler);
+    await editIndex(args, (line) => ({
+      ...line,
+      sources: line.sources.toReversed(),
+    }));
+    return report;
+  };
+const joinOfVersion = joinWith("by_parcel_v2");
+const joinOfScripts = joinWith();
 
 type Setup = Awaited<ReturnType<typeof setup>>;
 
@@ -1238,12 +1243,14 @@ function assertJoinedOnce(s: Setup, count: number) {
     );
 }
 
-for (const [phase, half, madeBy] of [
+/** Where a change finds the join, and whose files are stored after it. */
+const CHANGED_DURING = [
   ["stage", (job) => job.sourceOffset === 25, COMMIT_B],
   ["assemble", () => true, COMMIT_B],
   ["commit", (job) => job.committedRecords === 25, COMMIT_A],
   ["ack", (job) => job.ackOffset === 25, COMMIT_A],
-] as [string, (job: AssemblyJobState) => boolean, string][])
+] as [string, (job: AssemblyJobState) => boolean, string][];
+for (const [phase, half, madeBy] of CHANGED_DURING)
   test(`a configuration change during ${phase} still joins every parcel once`, async (t) => {
     const s = await setup(t, { cli: joinOfVersion });
     await s.start(60);
@@ -1327,16 +1334,6 @@ test("a join that stopped for good goes on after a configuration change", async 
 
 /** The next version changes nothing but the join script. */
 const newScripts = hillsboroughPlan(COMMIT_B);
-const joinOfScripts: Cli = async (args) => {
-  const report = await joinByParcel(args);
-  const inputs = await readFile(cliFlag(args, "--inputs"), "utf8");
-  if (JSON.parse(inputs).config_commit !== COMMIT_A)
-    await editIndex(args, (line) => ({
-      ...line,
-      sources: line.sources.toReversed(),
-    }));
-  return report;
-};
 function assertGoneOn(s: Setup, count: number, joins: number) {
   const { status, configCommit, job } = s.dataset();
   assert.deepEqual(
@@ -1355,12 +1352,7 @@ function assertGoneOn(s: Setup, count: number, joins: number) {
   assert.equal(s.node.joins, joins);
 }
 
-for (const [phase, half, madeBy] of [
-  ["stage", (job) => job.sourceOffset === 25, COMMIT_B],
-  ["assemble", () => true, COMMIT_B],
-  ["commit", (job) => job.committedRecords === 25, COMMIT_A],
-  ["ack", (job) => job.ackOffset === 25, COMMIT_A],
-] as [string, (job: AssemblyJobState) => boolean, string][])
+for (const [phase, half, madeBy] of CHANGED_DURING)
   test(`new scripts during ${phase} do not start the join again`, async (t) => {
     const s = await setup(t, { cli: joinOfScripts });
     await s.adopt(s.plan);
@@ -1417,6 +1409,37 @@ test("new scripts join again what lost its files, except for the parcels stored"
   await s.retryAfter(1000); // the new scripts join
   assertGoneOn(s, 60, 2);
   assert.deepEqual(s.joined().slice(0, 25), stored);
+});
+
+test("a rebuild of old scripts that ends differently after the change does not stop the join", async (t) => {
+  const s: Setup = await setup(t, {
+    cli: async (args) => {
+      const report = await joinByParcel(args);
+      if (s.node.joins === 2) {
+        await s.adopt(newScripts);
+        await editIndex(args, (line) => ({
+          ...line,
+          sources: line.sources.toReversed(),
+        }));
+      }
+      return report;
+    },
+    hooks: beforeCommit(2, () =>
+      rm(join(s.root, "assembly-work"), { recursive: true }),
+    ),
+  });
+  await s.adopt(s.plan);
+  await s.start(60);
+  while (s.node.joins < 2) {
+    s.h.advanceClock(1000);
+    await s.run();
+  }
+  assert.notEqual(s.dataset().job?.phase, "failed");
+  s.h.sent.length = 0;
+  s.h.advanceClock(1000);
+  await s.run();
+  await s.drain();
+  assertGoneOn(s, 60, 3);
 });
 
 test("a rebuild that new scripts take over is made again as a new run", async (t) => {

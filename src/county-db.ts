@@ -159,19 +159,20 @@ const scriptsRow = (configCommit: SQLWrapper | string) =>
     eq(sources.configCommit, sql`'scripts:' || ${configCommit}`),
   );
 
-/** From here on, work with other scripts is refused. */
-export function setScripts(db: CountyDb, plan: CountyPlan) {
-  db.transaction((tx) => {
-    tx.delete(sources).where(eq(sources.sourceId, "")).run();
-    if (plan.scriptsCommit)
-      tx.insert(sources)
-        .values({
-          sourceId: "",
-          configCommit: "scripts:" + plan.configCommit,
-          progress: { configCommit: plan.scriptsCommit },
-        })
-        .run();
-  });
+/** Ask in a transaction. Clears what an earlier change left behind. */
+export function setScripts(
+  tx: Pick<CountyDb, "delete" | "insert">,
+  { configCommit, scriptsCommit }: CountyPlan,
+) {
+  tx.delete(sources).where(eq(sources.sourceId, "")).run();
+  if (scriptsCommit)
+    tx.insert(sources)
+      .values({
+        sourceId: "",
+        configCommit: "scripts:" + configCommit,
+        progress: { configCommit: scriptsCommit },
+      })
+      .run();
 }
 
 /**

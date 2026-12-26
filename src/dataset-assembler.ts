@@ -778,8 +778,13 @@ export function datasetAssembler(deps: {
             fields?: Partial<typeof datasets.$inferInsert>,
           ) =>
             ctx.run("save-job", () => {
+              // Newer scripts may still manage what stopped these for good.
+              const job =
+                next.phase === "failed" && !isCurrentVersion(db, plan)
+                  ? freshJob(next.attempts)
+                  : next;
               db.update(datasets)
-                .set({ job: next, updatedAt: next.updatedAt, ...fields })
+                .set({ job, updatedAt: next.updatedAt, ...fields })
                 .where(thisDataset)
                 .run();
             });

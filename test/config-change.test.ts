@@ -1084,6 +1084,54 @@ test("a switch cut short between any two writes ends the same when it runs again
   }
 });
 
+test("rows that a cut short move left behind are still moved, whatever comes next", async (t) => {
+  const first = everything(A);
+  for (const next of [under(B, first), first, under(C, first)]) {
+    const db = await openTestCounty(t);
+    halfway(db, first);
+    const parcels = db.$count(records).sync();
+    // The first change after the migration goes to the plan that is pinned.
+    const pinned = under(B, first);
+    assert.equal(await crashesAfter(1, db, pinned, pinned, switchPlan), true);
+
+    const now = await switchPlan(db, next, pinned);
+
+    assert.equal(now.scriptsCommit, undefined);
+    assert.equal(workUnder(db, next.configCommit).records.length, parcels);
+    assert.equal(isCurrentVersion(db, now), true);
+  }
+});
+
+test("the same scripts again, as after other settings, try nothing again", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  addRecord(db, sacramento, "assessor", "6", { steps: { tax: "rejected" } });
+  await adoptConfig(db, sacramento);
+  const now = await switchPlan(db, under(B), sacramento);
+  db.update(steps).set({ status: "rejected" }).run();
+  // The next scripts were taken back before the county ran them.
+  assert.equal(await crashesAfter(1, db, under(C), now, switchPlan), true);
+  assert.equal(isCurrentVersion(db, now), false);
+
+  assert.deepEqual(await switchPlan(db, under(B), now), now);
+
+  assert.equal(isCurrentVersion(db, now), true);
+  assert.equal(
+    db.$count(steps, eq(steps.status, "rejected")).sync(),
+    db.$count(steps).sync(),
+  );
+});
+
+test("new scripts try the rejected steps of joined records again", async (t) => {
+  const db = await openTestCounty(t);
+  joinedCounty(db, ["deed-1"], { status: "completed" });
+  await adoptConfig(db, duval);
+  const joined = eq(steps.transformId, "sales");
+  db.update(steps).set({ status: "rejected" }).where(joined).run();
+  await switchPlan(db, under(B, duval), duval);
+  assert.equal(db.select().from(steps).where(joined).get()!.status, "ready");
+});
+
 test("new scripts cut short between any two writes end the same when they run again, or when the rows move after all", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 5000 });
   const first = everything(A);
@@ -1302,6 +1350,8 @@ test("new scripts leave every row where it is and give failed work another try",
   const before = workUnder(db, A);
   plan(under(B));
 
+  // Its first pass may still be undone by a rollback.
+  assert.match((await pass()).county!, /^switching/);
   const { started, pinned } = await pass();
 
   const withNewScripts = { ...sacramento, scriptsCommit: B };
@@ -1330,6 +1380,7 @@ test("rows move once the plan changes, and keep the version that made them", asy
   const { db, pass, plan, configure, tick } = await settledNode(t);
   plan(under(B));
   await pass();
+  await pass();
   db.update(steps)
     .set({ status: "completed", madeCommit: B })
     .where(eq(steps.status, "ready"))
@@ -1353,6 +1404,7 @@ test("rows move once the plan changes, and keep the version that made them", asy
 test("going back to the scripts of the rows' own version works as well", async (t) => {
   const { db, pass, plan, configure, tick } = await settledNode(t);
   plan(under(B));
+  await pass();
   await pass();
   configure(3);
   tick(A_DAY);

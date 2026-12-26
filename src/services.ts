@@ -332,6 +332,8 @@ export function services(
   // The only pacer in this process: counties and sources on one site share it.
   const localPacer = createLocalPacer(ingress);
   let onHold = false;
+  // Whether the fleet has made a pass in this process.
+  let passed = false;
   // A staged release waits: first for the publishers, then for the downloads.
   let updating: "publishers" | "downloads" | undefined;
   const publishersAtWork = new Set<string>();
@@ -1583,11 +1585,13 @@ export function services(
                 try {
                   const plan = await switchConfig(next, existing?.plan);
                   if (!plan) return { done: false };
+                  const stayed = plan.configCommit !== next.configCommit;
+                  // Only used after one whole pass: a release that fails its
+                  // startup check is rolled back to one that cannot read this.
+                  if (stayed && !passed) return { done: false };
                   // After a rollback to a release that only knows "done", it
                   // has to switch again if the rows stayed where they were.
-                  return plan.configCommit === next.configCommit
-                    ? { done: true }
-                    : { done: false, plan };
+                  return stayed ? { done: false, plan } : { done: true };
                 } catch (e) {
                   return { error: e instanceof Error ? e.message : String(e) };
                 }
@@ -2382,6 +2386,7 @@ export function services(
           version: runningVersion,
           update,
         });
+        passed = true;
         await keepQueued(ctx);
         return null;
       },
