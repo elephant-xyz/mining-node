@@ -2095,8 +2095,11 @@ test("a last part without its tables stops no later build if older CARs are kept
     [2, 1],
   );
   delete faults.crashAt;
-  // The status still names the part before, which was never uploaded.
-  assert.ok((await carNames(dir)).includes(failed.lastBuild!.cid));
+  // The part before is kept too, but was never uploaded.
+  assert.equal(
+    await readCar(dir, failed.lastBuild!.cid),
+    ["100=one", ...names].join(),
+  );
   atlas.setPrStatus(open.pr, "merged");
   await seed("500", "500=fiv");
   const done = await allParts(run);
@@ -3717,35 +3720,26 @@ test("compact and execute keep Atlas client creation inside durable steps, prote
   assert.equal(m3Merged.pending, undefined);
   assert.equal(m3Merged.last?.cid, m3.pending!.cid);
 
-  // A stale catalog backup from after ingesting B, also from just before commitNewestCar, fails closed and keeps cars/B.car and out/.
-  for (const late of [false, true]) {
+  // Stale catalog backup restored after ingesting B (before commitNewestCar) fails closed and keeps cars/B.car and out/.
+  for (const step of ["export-tables", "upload"]) {
     const pBack = await makePublisher(t);
     await pBack.seed("100", "100=one");
     const b1 = await pBack.run();
     pBack.atlas.setPrStatus(b1.pending!.pr, "merged");
     await pBack.compact();
     await pBack.seed("200", "200=two");
-    const file = join(pBack.dir, "catalog.sqlite");
     let backup!: Buffer;
-    if (late) {
-      const db = new DatabaseSync(file);
-      db.exec(`CREATE TRIGGER crash BEFORE UPDATE OF schema_version ON meta
-        BEGIN SELECT RAISE(ABORT, 'crash'); END`);
-      assert.match((await pBack.run()).error!, /crash/);
-      db.exec("DROP TRIGGER crash");
-      db.close();
-      backup = await readFile(file);
-    } else
-      pBack.hooks.beforeRun = async (_svc, _key, name) => {
-        if (name === "build-snapshot") backup = await readFile(file);
-      };
-    pBack.network.offline = true;
+    pBack.hooks.beforeRun = async (_svc, _key, name) => {
+      if (name === "build-snapshot")
+        backup = await readFile(join(pBack.dir, "catalog.sqlite"));
+    };
+    pBack.faults.crashAt = step;
     const b2Failed = await pBack.run();
     delete pBack.hooks.beforeRun;
     assert.equal(b2Failed.stage, "failed");
     assert.ok((await carNames(pBack.dir)).includes(b2Failed.lastBuild!.cid));
-    await writeFile(file, backup);
-    pBack.network.offline = false;
+    await writeFile(join(pBack.dir, "catalog.sqlite"), backup);
+    delete pBack.faults.crashAt;
     const b2Blocked = await pBack.run();
     assert.equal(b2Blocked.stage, "blocked");
     assert.match(b2Blocked.error!, /latest build CAR/);

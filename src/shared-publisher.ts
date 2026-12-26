@@ -276,11 +276,22 @@ type StepFailure = {
   /** Busy: the lock is taken, mostly by a killed call. Nothing has failed. */
   kind: "aborted" | "blocked" | "failed" | "busy";
   error: string;
+  /** The CAR that had replaced its ZIPs by then. */
+  built?: SharedPublishBuild;
 };
 
 class AssignmentAborted extends Error {}
+class StoppedAfterBuild extends Error {
+  readonly built: SharedPublishBuild;
+  constructor(cause: unknown, built: SharedPublishBuild) {
+    super("Stopped after the build", { cause });
+    this.built = built;
+  }
+}
 
 function classifyStepError(e: unknown): StepFailure {
+  if (e instanceof StoppedAfterBuild)
+    return { ...classifyStepError(e.cause), built: e.built };
   if (e instanceof AssignmentAborted)
     return { ok: false, kind: "aborted", error: e.message };
   if (e instanceof Blocked)
@@ -810,6 +821,7 @@ export function sharedPublisher(deps: {
     at: number,
     options?: { updateAttempt?: boolean; scheduleRetry?: boolean },
   ): { status: SharedPublisherStatus; again: boolean } {
+    if (failure.built) s.lastBuild = failure.built;
     if (failure.kind === "aborted") {
       s.stage = "idle";
       s.updatedAt = at;
@@ -1162,9 +1174,6 @@ export function sharedPublisher(deps: {
         s.lastBuild.cid !== newest.cid &&
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
-        // Only a catalog from before that build does not know it. A later one
-        // drops just its attempt, when an older proposal ends.
-        builds.isFull(s.lastBuild.cid) &&
         (await catalog.changedInputs()) > 0 &&
         (await isCached(s.lastBuild.cid))
       )
@@ -2366,12 +2375,14 @@ export function sharedPublisher(deps: {
       const limit: Run = limited ? runPublishLimited : here;
       const outside = (limited && pre.cleanup && deps.outsidePublish) || here;
       return limit(() => {
+        // From when the catalog names it as the newest CAR.
+        let newestBuild: SharedPublishBuild | undefined;
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
           let summary = await catalog.computeSnapshotSummary();
-          const scope =
-            identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]);
-          const builds = catalog.carBuilds(scope);
+          const builds = catalog.carBuilds(
+            identity && JSON.stringify([publish.atlasRepo, ctx.key, identity]),
+          );
           let { base } = pre;
           const { cleanup, storage, recovery } = pre;
           const page = await atlasPage(
@@ -2851,14 +2862,16 @@ export function sharedPublisher(deps: {
             await cacheCandidate(work, base.path, baseCid, pinned);
           if (identity && !effectiveDryRun && !resend) {
             await cacheCandidate(work, car, cid, "validated-build");
-            if (!adopt)
-              await builds.record(
-                cid,
-                summary.snapshotHash,
-                !unchecked || !!recheck,
-                !unchecked,
-              );
+            await builds.record(
+              cid,
+              summary.snapshotHash,
+              // After a recheck, only the newest CAR says which ZIPs may go.
+              !left.size && (!unchecked || (!!recheck && !adopt)),
+              !unchecked,
+            );
           }
+          // An older file does not have everything up to the cursor.
+          const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           // Takes longer than the build itself and needs hardly any CPU.
           await outside(async () => {
             if (cleanup) await removeTree(groupDir);
@@ -2890,17 +2903,18 @@ export function sharedPublisher(deps: {
                   now,
                   left,
                   unproven,
-                  scope
-                    ? {
-                        snapshotHash: summary.snapshotHash,
-                        scope,
-                        // After a recheck, only the newest CAR says which ZIPs may go.
-                        accounted: !left.size && !unchecked,
-                      }
-                    : undefined,
                 );
                 summary = { ...summary, totalRecords };
               }
+              newestBuild = {
+                cid,
+                snapshotHash: left.size ? cid : summary.snapshotHash,
+                slots: summary.totalRecords,
+                records,
+                at: now,
+                configCommit: plan.configCommit,
+                pinCursor,
+              };
               if (cleanup)
                 await reclaim(
                   catalog,
@@ -2924,8 +2938,6 @@ export function sharedPublisher(deps: {
             };
           exported ??= await exportTables();
           const { tablesDir, updated, entry } = exported;
-          // An older file does not have everything up to the cursor.
-          const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           const producers = [...(plan.publications[publicationGroup] ?? [])]
             .sort()
             .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
@@ -3003,9 +3015,13 @@ export function sharedPublisher(deps: {
           };
         };
         return openCatalog(expectedProgress(s), (catalog) =>
-          build(catalog).finally(() =>
-            rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
-          ),
+          build(catalog)
+            .catch((e) => {
+              throw newestBuild ? new StoppedAfterBuild(e, newestBuild) : e;
+            })
+            .finally(() =>
+              rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
+            ),
         );
       });
     };
