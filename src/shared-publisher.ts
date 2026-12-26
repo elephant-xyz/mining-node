@@ -2908,7 +2908,8 @@ export function sharedPublisher(deps: {
               }
               newestBuild = {
                 cid,
-                snapshotHash: left.size ? cid : summary.snapshotHash,
+                // Like a part: a dry run takes a snapshot for one with tables.
+                snapshotHash: cid,
                 slots: summary.totalRecords,
                 records,
                 at: now,

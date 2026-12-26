@@ -323,8 +323,8 @@ async function makePublisher(t: TestContext, ranked = false, group = "County") {
   };
   await h.invoke("HarvestFleet", "studio", "reconcile");
   const key = "04021~" + gKey;
-  const run = () =>
-    h.invoke<SharedPublisherStatus>("SharedPublisher", key, "run", {});
+  const run = (input: { dryRun?: boolean } = {}) =>
+    h.invoke<SharedPublisherStatus>("SharedPublisher", key, "run", input);
   const status = () =>
     h.invoke<SharedPublisherStatus>("SharedPublisher", key, "status");
   const compact = async (input: SharedCompactInput = {}) => {
@@ -2094,6 +2094,8 @@ test("a last part without its tables stops no later build if older CARs are kept
     inputs.slice(1).map((part) => part.length),
     [2, 1],
   );
+  // A dry run is not done either before it has made the tables.
+  assert.match((await run({ dryRun: true })).error!, /crash/);
   delete faults.crashAt;
   // The part before is kept too, but was never uploaded.
   assert.equal(
