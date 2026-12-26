@@ -600,6 +600,12 @@ function readOutputs(
   }));
 }
 
+function clearRetry(s: PublisherState) {
+  delete s.retryAttempt;
+  delete s.nextRetryAt;
+  delete s.retrySchedule;
+}
+
 function publicStatus({
   buildBase: _base,
   inFlightIngest: _ignored,
@@ -906,8 +912,7 @@ export function sharedPublisher(deps: {
     if (options?.updateAttempt) s.lastAttempt = at;
     s.updatedAt = at;
     if (failure.kind === "blocked") {
-      delete s.retryAttempt;
-      delete s.nextRetryAt;
+      clearRetry(s);
     } else if (options?.scheduleRetry) {
       const { retryMs } = assignment.config;
       let delayMs = retryMs;
@@ -939,8 +944,7 @@ export function sharedPublisher(deps: {
     s.stage = stage;
     s.lastAttempt = at;
     delete s.failingSince;
-    delete s.retryAttempt;
-    delete s.nextRetryAt;
+    clearRetry(s);
     delete s.forceDryRun;
     s.updatedAt = at;
     ctx.set("status", s);
@@ -2043,9 +2047,12 @@ export function sharedPublisher(deps: {
       s.retrySchedule !== undefined &&
       s.retrySchedule !== JSON.stringify(publish.schedule ?? null)
     ) {
-      delete s.retryAttempt;
-      delete s.nextRetryAt;
-      delete s.retrySchedule;
+      clearRetry(s);
+      if (s.stage === "building") {
+        s.stage = "idle";
+        delete s.error;
+        delete s.errorPin;
+      }
     }
     const isRetryDue =
       (s.stage === "failed" || s.stage === "building") &&
@@ -2122,8 +2129,7 @@ export function sharedPublisher(deps: {
       s.counts.activeSlots = switched.activeSlots;
       s.counts.uploadedSlots = 0;
       delete s.lastUpload;
-      delete s.retryAttempt;
-      delete s.nextRetryAt;
+      clearRetry(s);
     }
     s.reason = reason;
     delete s.error;

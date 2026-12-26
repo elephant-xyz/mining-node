@@ -663,8 +663,10 @@ test("a retry runs under the schedule it failed under, and a changed one decides
   const wait = failed.nextRetryAt! - failed.updatedAt!;
   assert.ok(wait < 3600_000);
   h.advanceClock(wait);
-  assert.equal((await nudge()).stage, "failed");
+  const again = await nudge();
+  assert.equal(again.stage, "failed");
   assert.equal(builds, 2, "the schedule is the same");
+  assert.ok(again.nextRetryAt! < again.updatedAt! + 2 * 3600_000);
 
   publish.schedule = { ...hourly!, cron: "0 0 1 1 *" } as typeof hourly;
   h.advanceClock(2 * 3600_000);
@@ -3446,6 +3448,29 @@ test("a call that meets the work of a killed one tries again soon and counts no 
   p.h.advanceClock(60000);
   await p.h.invoke("SharedPublisher", "04021~county", "nudge", retry.input);
   assert.equal(p.uploads.length, 2);
+});
+
+test("a new schedule ends the wait for a busy lock", async (t) => {
+  const p = await heldPublish(t, "validate");
+  p.drop();
+  assert.equal((await p.call("other")).stage, "building");
+  p.cfg.counties.pinal.publish!.schedule = {
+    cron: "0 0 1 1 *",
+    timeZone: "UTC",
+  };
+  p.h.advanceClock(60000);
+  await p.h.invoke("SharedPublisher", "04021~county", "nudge", {});
+  const held = await p.h.invoke<SharedPublisherStatus>(
+    "SharedPublisher",
+    "04021~county",
+    "status",
+    {},
+  );
+  assert.equal(held.stage, "idle");
+  assert.equal(held.error, undefined);
+  const ended = p.step("afterRun", "build-snapshot");
+  p.release();
+  await ended;
 });
 
 test("a killed call does not upload the files of the call after it", async (t) => {
