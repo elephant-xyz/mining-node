@@ -243,10 +243,10 @@ Set `browser.diagnosticsDir` to a separate absolute directory per county. The wo
 
 Some clerks show pages only in a viewer, so their handlers save ordered `page-NNNN.png` files instead of `document.pdf` (Cobb and the Texas PublicSearch counties). Right after such a page set is saved, the node builds `document.pdf` from the pages in order, one page per image, writes it next to them under the same `documents/<ST>/<county>/<year>/<instrument>/` key, and records it in `merged.json` (`key`, `bytes`, `sha256`, `pages`, and the receipt's `receiptSha256`). Both are written create-only, like the pages and `index.json`; nothing is ever overwritten. Counties that already save `document.pdf` are not touched. A failed merge is logged and never fails the download.
 
-To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads the applied settings and uses the same storage credentials as the node. On a macOS install:
+To merge page sets saved before this release, or retry a failed merge, run the command from the node's working directory, where its `config.yaml` and `data/` live. It reads the applied settings and uses the same storage credentials as the node. On a macOS install (`./node/bin/node` is `node` on one that still uses [Homebrew's Node.js](docs/updates.md#nodejs)):
 
 ```bash
-cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
+cd ~/.local/share/elephant-miner && ./node/bin/node "releases/$(cat releases/current)/src/merge.ts" dallas 2024/202400012345
 ```
 
 Pass `<year>/<instrument>` for one document, or only the county for every page set. In a development checkout, `npm run merge -- dallas` from the directory holding `config.yaml` does the same.
@@ -286,7 +286,7 @@ The stage uses the `mortgage` package from the signed county-scripts release (`d
 To dry-run one county on the Mac Studio, run this from the node's working directory. The county needs a `publish` block, which may still be disabled. The command uses the applied settings, or the file of a county that was never started:
 
 ```bash
-cd ~/.local/share/elephant-miner && node "releases/$(cat releases/current)/src/publish-cli.ts" duval --limit 20
+cd ~/.local/share/elephant-miner && ./node/bin/node "releases/$(cat releases/current)/src/publish-cli.ts" duval --limit 20
 ```
 
 It transforms and validates up to `--limit` loans (all without it), builds and validates the county CAR and tables and writes `data/publish/duval/out/`: the CAR, `tables/`, the proposed Atlas page under `atlas/`, `pr.md` and `summary.json`. Nothing is uploaded and no pull request opens. A rerun continues where it stopped. OCR takes about 1.5 seconds a page. In a development checkout, `npm run publish-dry-run -- duval` from the directory holding `config.yaml` does the same.

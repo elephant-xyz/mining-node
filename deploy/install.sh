@@ -85,8 +85,8 @@ install_kubo() {
 # The official build, not Homebrew's: in the SQLite of that one all threads
 # share locks, so every county makes the others slower.
 install_node() {
-  local arch sha file
-  if [ "$("$root/node/bin/node" --version 2>/dev/null)" != "v$NODE_VERSION" ]; then
+  local arch sha file dir="$root/node-v$NODE_VERSION"
+  if ! "$dir/bin/node" --version >/dev/null 2>&1; then
     case "$(uname -m)" in
     arm64) arch=arm64 sha=$NODE_SHA256_ARM64 ;;
     x86_64) arch=x64 sha=$NODE_SHA256_X64 ;;
@@ -97,54 +97,65 @@ install_node() {
     curl -fsSL -o "$tmp/$file" "https://nodejs.org/dist/v$NODE_VERSION/$file"
     echo "$sha  $tmp/$file" | shasum -a 256 -c - >/dev/null ||
       fail "The Node.js download does not match its checksum."
-    rm -rf "$root/node.new" "$root/node.old"
-    mkdir -p "$root/node.new"
-    tar -xzf "$tmp/$file" -C "$root/node.new" --strip-components 1
-    "$root/node.new/bin/node" --version >/dev/null || fail "Node.js does not run on this Mac."
-    # A node may run from the old one.
-    [ ! -e "$root/node" ] || mv "$root/node" "$root/node.old"
-    mv "$root/node.new" "$root/node"
-    rm -rf "$root/node.old"
+    rm -rf "$dir" "$dir.new"
+    mkdir "$dir.new"
+    tar -xzf "$tmp/$file" -C "$dir.new" --strip-components 1
+    "$dir.new/bin/node" --version >/dev/null || fail "Node.js does not run on this Mac."
+    mv "$dir.new" "$dir"
   fi
+  # In one step, so that there is always one to start the node with.
+  ln -sfn "node-v$NODE_VERSION" "$root/node.new"
+  mv -fh "$root/node.new" "$root/node"
   PATH="$root/node/bin:$PATH"
   export PATH
 }
 
-# Moves an installed node from a Node.js with shared locks (see install_node) to
-# the official one, from its next start. Everything else stays as it is.
+# Moves a node that this installer set up from a Node.js with shared locks (see
+# install_node), or from one that is gone, to the official one. The node takes
+# it at its next start. Everything else stays, and so does any other agent.
 switch_node() {
   local agent=xyz.elephant.miner.node script="$root/bin/start-node.sh"
   local plist="$HOME/Library/LaunchAgents/$agent.plist" new="$root/node/bin/node"
-  local old text path
-  old=$(plutil -extract ProgramArguments.0 raw -o - "$plist") || return 0
-  if [ "$old" = /bin/bash ]; then
-    [ "$(plutil -extract ProgramArguments.1 raw -o - "$plist")" = "$script" ] || return 0
-    old=$(sed -n 's/^exec "\(.*\)" ".*\/supervisor\.mjs"$/\1/p' "$script")
+  local supervisor="$root/bin/supervisor.mjs" old rest text from to path
+  value() { plutil -extract "$1" raw -o - "$plist" 2>/dev/null; }
+  ! value Program >/dev/null && ! value ProgramArguments.2 >/dev/null || return 0
+  old=$(value ProgramArguments.0) || return 0
+  rest=$(value ProgramArguments.1) || return 0
+  if [ "$old" = /bin/bash ] && [ "$rest" = "$script" ]; then
+    text=$(cat "$script")
+    from=$(tail -n 1 "$script")
+    old=${from#exec \"}
+    old=${old%%\"*}
+    [ "$from" = "exec \"$old\" \"$supervisor\"" ] || return 0
+  elif [ "$rest" != "$supervisor" ]; then
+    return 0
   fi
-  # Anything else is a program of the operator's own.
   [[ $old == */node ]] || return 0
-  # As sharesSqliteLocks() in src/county-db.ts.
+  # As sharesSqliteLocks() in src/county-db.ts. 3 says that it has none.
   "$old" -e 'const { DatabaseSync } = require("node:sqlite");
     const options = new DatabaseSync(":memory:").prepare("PRAGMA compile_options")
       .all().map((row) => row.compile_options);
     process.exit(!options.includes("DEFAULT_MEMSTATUS=0") ||
-      options.includes("ENABLE_MEMORY_MANAGEMENT") ? 0 : 1);' >/dev/null 2>&1 || return 0
+      options.includes("ENABLE_MEMORY_MANAGEMENT") ? 0 : 3);' >/dev/null 2>&1 ||
+    [ $? != 3 ] || return 0
   install_node
-  path=$(plutil -extract EnvironmentVariables.PATH raw -o - "$plist") || path=/usr/bin:/bin
-  cp -p "$plist" "$plist.new"
-  plutil -replace EnvironmentVariables.PATH -string "$root/node/bin:$path" "$plist.new"
-  if [ "$(plutil -extract ProgramArguments.0 raw -o - "$plist")" = "$old" ]; then
+  # Each way changes one file, in one step.
+  if [ -n "${from:-}" ]; then
+    to="export PATH=\"$root/node/bin:\$PATH\"
+exec \"$new\" \"$supervisor\""
+    printf '%s\n' "${text%"$from"}$to" >"$script.new"
+    chmod 700 "$script.new"
+    mv "$script.new" "$script"
+  else
+    cp -p "$plist" "$plist.new"
+    path=$(value EnvironmentVariables.PATH) || path=/usr/bin:/bin
+    plutil -replace EnvironmentVariables.PATH -string "$root/node/bin:$path" "$plist.new"
     # Not -replace: in a list that inserts.
     plutil -remove ProgramArguments.0 "$plist.new"
     plutil -insert ProgramArguments.0 -string "$new" "$plist.new"
-  else
-    text=$(cat "$script")
-    printf '%s\n' "${text/"$old"/$new}" >"$script.new"
-    chmod 700 "$script.new"
-    mv "$script.new" "$script"
+    plutil -lint "$plist.new" >/dev/null
+    mv "$plist.new" "$plist"
   fi
-  plutil -lint "$plist.new" >/dev/null
-  mv "$plist.new" "$plist"
   echo "The node uses the official Node.js from its next start. To restart it now:"
   echo "  launchctl bootout gui/$(id -u)/$agent; until launchctl bootstrap gui/$(id -u) \"$plist\" 2>/dev/null; do sleep 1; done"
 }

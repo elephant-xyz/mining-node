@@ -75,11 +75,11 @@ Inspect `NodeUpdater/<nodeId>/platformStatus` and the supervisor's `current`, `p
 
 A release does not contain Node.js. Up to December 2026 the installer took Homebrew's, whose SQLite makes all threads wait for each other. A node that runs on it says so in its log at each start. To switch, run the [install command](../README.md) again. On an installed node it:
 
-1. downloads the official build into `~/.local/share/elephant-miner/node` and checks its SHA-256,
-2. puts its path into the node's launch agent, or into `bin/start-node.sh` if the agent starts that,
+1. downloads the official build, checks its SHA-256 and links it as `~/.local/share/elephant-miner/node`,
+2. puts it into `bin/start-node.sh`, or into the node's launch agent if that starts Node.js directly: the path to run and, first in `PATH`, its folder,
 3. prints the command that restarts the node. Until then, or until the next login, the node runs on as before.
 
-Downloads, databases, settings and Restate data stay where they are. An agent that starts the node with a script of its own is left alone: change the path to Node.js there. Homebrew's Node.js stays installed. To go back, put its path in the same place and restart the node.
+Downloads, databases, settings and Restate data stay where they are. An agent that the installer did not write is left alone: change the path to Node.js there. Homebrew's Node.js stays installed. To go back, restore both in the same place and restart the node.
 
 ## Settings files
 
@@ -133,10 +133,10 @@ To restore a backup by hand:
 
 Releases that do not know `cars/<cid>.<hash>.car.zst` files miss the CAR in them. They try to download it and publish nothing for the group until that works. An automatic rollback cannot lead there from the first release that packs: it only happens before a release is accepted, and packing starts after that. To leave time to go back by hand, packing waits an hour when the supervisor first tries a release and `current` still names one that cannot read packed CARs. The next restart ends that wait. Without a readable `current`, packing waits an hour after every start.
 
-To go back by hand, stop the node first. Unpack everything with the release that packed it, in the folder with `data/` and `releases/`:
+To go back by hand, stop the node first. Unpack everything with the release that packed it, in the folder with `data/` and `releases/` (`./node/bin/node` is `node` on an installation that still uses [Homebrew's Node.js](#nodejs)):
 
 ```sh
-node releases/<version>/src/pack-car.ts unpack data/publish-shared
+./node/bin/node releases/<version>/src/pack-car.ts unpack data/publish-shared
 ```
 
 It needs the space of the unpacked CARs and always leaves 2 GB free. It only unpacks `.car.zst` files. A `cars/<cid>.car` that elephant-cli wrote compressed can stay: older node releases can use it with elephant-cli 2.21 or newer, and a node never goes back to an older CLI. It ends with `No CAR is packed`, or names each file that is still packed and keeps it. You can run it again. If you have set `garbageCollection.packCars`, remove it from `config.yaml` and `config.applied.json` as well, because older releases refuse a setting they do not know. Then start the older release.

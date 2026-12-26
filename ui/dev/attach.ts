@@ -13,7 +13,10 @@ const { values, positionals } = parseArgs({
   options: {
     port: { type: "string", default: "18888" },
     name: { type: "string", default: "attach" },
-    node: { type: "string", default: "/opt/homebrew/bin/node" },
+    node: {
+      type: "string",
+      default: "$HOME/.local/share/elephant-miner/node/bin/node",
+    },
   },
 });
 const [host] = positionals;
@@ -51,9 +54,10 @@ execFileSync(
 const port = 20_000 + Math.floor(Math.random() * 20_000);
 // The remote server dies with its input, so a lost connection leaves nothing.
 const script = `
+node="${values.node}"; [ -x "$node" ] || node=/opt/homebrew/bin/node
 DASHBOARD_READ_ONLY=true DASHBOARD_PUBLIC_PORT=0 DASHBOARD_PORT=${port} \
 DASHBOARD_DATA=${folder}/data DASHBOARD_VERSION=attached-${Date.now().toString(36)} \
-nice -n 10 ${values.node} ${folder}/dist/server/main.js </dev/null & pid=$!
+nice -n 10 "$node" ${folder}/dist/server/main.js </dev/null & pid=$!
 exec 3<&0; (cat <&3; kill $pid) >/dev/null 2>&1 &
 wait $pid; rm -rf ${folder}/dist`;
 const ssh = spawn(
