@@ -4,7 +4,6 @@ import {
   chmod,
   mkdir,
   mkdtemp,
-  readdir,
   readFile,
   rename,
   rm,
@@ -61,6 +60,7 @@ import {
   startRestate,
   validateOk,
   type ServiceDef,
+  listedZips,
 } from "./shared-input-harness.ts";
 
 test("filesystem deleteInputArchive deletes only exact verified source/assembled keys, handles already-missing, and rejects transform/legacy/malformed/tampered/symlink targets", async (t) => {
@@ -749,11 +749,9 @@ test("County PR merge does not delete shared source input while Tax is unfinishe
         if (args[0] === "prepare" && args.includes("--plan"))
           return { ok: true, report: planReport };
         if (args[0] === "hash") {
-          const dir = args[1];
-          const files = (await readdir(dir)).sort();
           const contents: string[] = [];
-          for (const f of files)
-            contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
+          for (const [name, path] of await listedZips(args))
+            contents.push(`${name}:${sha256(await readFile(path))}`);
           await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
           await writeFile(
             cliFlag(args, "--output-csv"),

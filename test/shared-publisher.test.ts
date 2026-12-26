@@ -61,6 +61,7 @@ import {
   watchSyncs,
   writeOwner,
   type HarnessHooks,
+  listedZips,
 } from "./shared-input-harness.ts";
 
 function sacPlanReport() {
@@ -2355,7 +2356,7 @@ test("publishes multi-source assembled dataset outputs identically and stays ide
   assert.equal(proposals.length, 1);
 });
 
-test("SharedPublisher hardlinks shared-storage and legacy-validated ZIPs into group/, preserves originals after cleanup, and blocks on corrupted/missing legacy ZIP", async (t) => {
+test("a build reads stored and adopted ZIPs where they are, keeps them, and blocks on a damaged or missing adopted one", async (t) => {
   const { root, listPath } = await tmpRoot(t, "hardlink-group");
   const legacySrcDir = join(
     root,
@@ -2386,36 +2387,19 @@ test("SharedPublisher hardlinks shared-storage and legacy-validated ZIPs into gr
 
   const work = join(root, "publish-shared", "04021", "county");
   const adoptedLegacyPath = join(work, "legacy-validated", "run1-0001.zip");
-  let checkedHashInputs = 0;
+  let hashed = 0;
 
   const base = fakePublishCli(pinalPlanReport());
   const cli: Cli = async (args, timeout, env) => {
     if (args[0] === "hash") {
-      const groupDir = args[1];
-      for (const [slotId, { path: storedPath }] of storedBySlot) {
-        const [groupSt, storedSt] = await Promise.all([
-          lstat(join(groupDir, `${slotId}.zip`), { bigint: true }),
-          lstat(storedPath, { bigint: true }),
-        ]);
-        assert.equal(
-          groupSt.ino,
-          storedSt.ino,
-          `expected hardlink for slot ${slotId}`,
-        );
-        assert.equal(groupSt.nlink, 2n);
-        checkedHashInputs++;
-      }
-      const [legacyGroupSt, legacyStoredSt] = await Promise.all([
-        lstat(join(groupDir, "l-run1-0001.zip"), { bigint: true }),
-        lstat(adoptedLegacyPath, { bigint: true }),
-      ]);
-      assert.equal(
-        legacyGroupSt.ino,
-        legacyStoredSt.ino,
-        "expected hardlink for adopted legacy ZIP",
-      );
-      assert.equal(legacyGroupSt.nlink, 2n);
-      checkedHashInputs++;
+      const listed = new Map(await listedZips(args));
+      assert.equal(listed.size, COUNT + 1);
+      for (const [slotId, { path }] of storedBySlot)
+        assert.equal(listed.get(`${slotId}.zip`), path);
+      assert.equal(listed.get("l-run1-0001.zip"), adoptedLegacyPath);
+      for (const path of listed.values())
+        assert.equal((await lstat(path)).nlink, 1);
+      hashed++;
     }
     return base.cli(args, timeout, env);
   };
@@ -2440,17 +2424,10 @@ test("SharedPublisher hardlinks shared-storage and legacy-validated ZIPs into gr
     null,
   );
   assert.equal(status.stage, "published", status.error);
-  assert.equal(checkedHashInputs, COUNT + 1);
+  assert.equal(hashed, 1);
 
-  // group/ was cleaned up, and every underlying file stays intact with nlink === 1.
-  await assert.rejects(stat(join(work, "group")), { code: "ENOENT" });
-  for (const { path: storedPath, payload } of storedBySlot.values()) {
-    const st = await lstat(storedPath, { bigint: true });
-    assert.equal(st.nlink, 1n);
+  for (const { path: storedPath, payload } of storedBySlot.values())
     assert.equal(await readFile(storedPath, "utf8"), payload);
-  }
-  const legacyAfter = await lstat(adoptedLegacyPath, { bigint: true });
-  assert.equal(legacyAfter.nlink, 1n);
   assert.equal(await readFile(adoptedLegacyPath, "utf8"), "legacy-zip-payload");
 
   // Size-corrupted adopted legacy ZIP still blocks publication.

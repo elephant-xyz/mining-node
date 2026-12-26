@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PublishGroup } from "../shared/contract.ts";
 import { test } from "node:test";
 import {
@@ -21,6 +24,7 @@ import {
   type Files,
   type Known,
 } from "../server/collect/publishing/phase.ts";
+import { linesOf } from "../server/collect/publishing/lines.ts";
 import { HOUR, MINUTE, openHistory, type Finished } from "../server/history.ts";
 
 const T = Date.parse("2026-12-24T22:00:00Z");
@@ -264,6 +268,11 @@ test("tells the parts of a build and an upload apart", () => {
   assert.equal(
     see(build, own, commands.get("12103~county"))[1],
     "Hashing 11,940 records",
+  );
+  // The list is of the last build while the published file is made again.
+  assert.equal(
+    see(build, { ...own, outAt: at(8) }, commands.get("12103~county"))[1],
+    "Hashing the records",
   );
   const tables = { ...own, tablesAt: at(12) };
   assert.deepEqual(see(build, tables), [
@@ -516,4 +525,19 @@ test("guesses when the line of builds ends", () => {
   const later = { ...group("b", "failed"), position: null };
   assert.equal(buildsEnd([again, later], finished, 1, T), T + 4 * HOUR);
   assert.equal(buildsEnd(waiting.slice(0, 1), finished, 1, T), null);
+});
+
+test("the records of a build are counted while their list grows, and anew for the next build", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "lines-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "inputs.tsv");
+  assert.equal(await linesOf(path), null);
+  await writeFile(path, "a.zip\t/a\nb.zi");
+  assert.equal(await linesOf(path), 1);
+  await appendFile(path, "p\t/b\nc.zip\t/c\n");
+  assert.equal(await linesOf(path), 3);
+  assert.equal(await linesOf(path), 3);
+  await rm(path);
+  await writeFile(path, "d.zip\t/d\n".repeat(20_000));
+  assert.equal(await linesOf(path), 20_000);
 });

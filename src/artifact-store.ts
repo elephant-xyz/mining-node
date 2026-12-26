@@ -51,8 +51,6 @@ export type MaterializeOptions = {
    * Callers must treat the materialized path as read-only.
    */
   link?: boolean;
-  /** Skip per-file `mkdir(dirname(destPath), { recursive: true })` when the parent directory already exists. */
-  dirExists?: boolean;
 };
 
 const LINK_FALLBACK_CODES = new Set([
@@ -285,11 +283,16 @@ type StorageBackend = {
     consumed?: boolean;
   }>;
   readStream(key: string): Promise<Readable>;
+  /** The path of a file, once its size is checked. */
+  pathOf(
+    key: string,
+    expected: ArtifactIntegrity,
+    label?: string,
+  ): Promise<string>;
   linkTo(
     key: string,
     destPath: string,
     expected: ArtifactIntegrity,
-    options?: { dirExists?: boolean; label?: string; mismatchMessage?: string },
   ): Promise<boolean>;
   deleteFile(
     key: string,
@@ -430,16 +433,19 @@ function filesystemBackend(root: string, linkFile = link): StorageBackend {
       return createReadStream(target);
     },
 
-    async linkTo(key, destPath, expected, options) {
-      const { path: target, stat } = await containedPathStat(key);
-      assertReadableFileStat(stat, target, options?.label);
+    async pathOf(key, expected, label) {
+      const { path, stat } = await containedPathStat(key);
+      assertReadableFileStat(stat, path, label);
       if (stat.size !== BigInt(expected.bytes))
         throw new ArtifactIntegrityError(
-          options?.mismatchMessage ??
-            `Corrupt artifact size mismatch for ${key}`,
+          `Corrupt ${label ?? "artifact"} size mismatch for ${key}`,
         );
-      if (!options?.dirExists)
-        await mkdir(dirname(destPath), { recursive: true });
+      return path;
+    },
+
+    async linkTo(key, destPath, expected) {
+      const target = await this.pathOf(key, expected);
+      await mkdir(dirname(destPath), { recursive: true });
       try {
         await linkFile(target, destPath);
         return true;
@@ -519,37 +525,22 @@ export async function retireAdoptedZip(
   );
 }
 
-export async function materializeAdoptedZip(
+/** Where an adopted ZIP is. Only its size is checked. */
+export async function adoptedZipPath(
   work: string,
   name: string,
-  destPath: string,
   expected: ArtifactIntegrity,
-  options?: { dirExists?: boolean; linkFile?: typeof link },
 ) {
   if (!name || name === "." || name === ".." || /[/\\]/.test(name))
     throw new ArtifactIntegrityError("Invalid legacy record name");
   const key = "legacy-validated/" + name;
-  const mismatch = `Adopted legacy archive corrupted: ${name}`;
-  const backend = filesystemBackend(work, options?.linkFile);
-  let linked: boolean;
-  try {
-    linked = await backend.linkTo(key, destPath, expected, {
-      dirExists: options?.dirExists,
-      label: "legacy validated file",
-      mismatchMessage: mismatch,
+  return filesystemBackend(work)
+    .pathOf(key, expected, "legacy validated file")
+    .catch((e) => {
+      if (e instanceof Error && /symlink/i.test(e.message))
+        throw new ArtifactIntegrityError(e.message);
+      throw e;
     });
-  } catch (e) {
-    if (e instanceof Error && /symlink/i.test(e.message))
-      throw new ArtifactIntegrityError(e.message);
-    throw e;
-  }
-  if (linked) return { path: destPath, ...expected };
-  return streamCopyToDest(
-    await backend.readStream(key),
-    destPath,
-    expected,
-    mismatch,
-  );
 }
 
 export function createArtifactStore(
@@ -697,6 +688,12 @@ export function createArtifactStore(
       );
     },
 
+    /** Where a stored file is. Only its size is checked. */
+    pathOf(ref: StorageArchiveRef) {
+      assertArchiveRef(ref);
+      return backend.pathOf(ref.location, ref);
+    },
+
     async materialize(
       ref: ArchiveRef,
       destPath: string,
@@ -704,9 +701,7 @@ export function createArtifactStore(
     ) {
       assertArchiveRef(ref);
       if (options?.link && ref.kind === "storage") {
-        const linked = await backend.linkTo(ref.location, destPath, ref, {
-          dirExists: options.dirExists,
-        });
+        const linked = await backend.linkTo(ref.location, destPath, ref);
         if (linked)
           return { path: destPath, sha256: ref.sha256, bytes: ref.bytes };
       }

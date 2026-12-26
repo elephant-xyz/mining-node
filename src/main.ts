@@ -8,6 +8,7 @@ import { createCliConfigsWatcher } from "./cli-configs-watch.ts";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
+import { removeBuildLinks } from "./remove-tree.ts";
 import { nodeSettings, openSettings } from "./settings.ts";
 
 const PORT_ENV = [
@@ -168,6 +169,7 @@ export async function start({
     throw e;
   }
   let healthy = false;
+  let cleaning: Promise<void> | undefined;
   async function poll() {
     try {
       const res = await fetch(
@@ -188,7 +190,12 @@ export async function start({
       const releases = process.env.MINING_RELEASES;
       while (!stopped && releases && existsSync(join(releases, "pending")))
         await wait(100);
-      if (!stopped) await settings.commit();
+      if (stopped) return;
+      await settings.commit();
+      // Not before: the previous release would use the folders again.
+      cleaning ??= removeBuildLinks(workRoot(serviceOptions)).catch((e) =>
+        console.error("Kept old build folders:", String(e)),
+      );
     } catch (e) {
       if (!stopped) console.error("Fleet reconcile failed", String(e));
     } finally {

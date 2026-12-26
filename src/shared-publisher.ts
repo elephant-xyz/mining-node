@@ -21,7 +21,6 @@ import {
   mkdir,
   readFile,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -910,8 +909,6 @@ export function sharedPublisher(deps: {
     if (catalog.hasTakenZips()) {
       if (!(await intact())) return;
       await checkCleanup(assignment);
-      // Its links would keep the space of the ZIPs in use.
-      await removeTree(join(work, "group"));
       await catalog.retireTakenZips(zipsOf(assignment, key), () =>
         checkCleanup(assignment),
       );
@@ -2486,7 +2483,6 @@ export function sharedPublisher(deps: {
             meta.last?.cid ??
             (!verificationSubset && !replaced ? publishedCid : undefined);
           const out = join(work, "out");
-          const groupDir = join(work, "group");
           const previous = s.lastBuild;
           const freeFailedBuild = async (
             ...modes: ("published" | "changes" | "effective")[]
@@ -2581,29 +2577,17 @@ export function sharedPublisher(deps: {
                 );
             }
           };
-          // On one filesystem the working copies are links.
-          const sameFs =
-            (await stat(work)).dev ===
-            (await stat(deps.storage.root).catch(() => null))?.dev;
-
           // With "unchanged" it adds those that are still there.
-          const fillGroupDir = async (mode: InputMode) => {
-            const isRecheck = mode === "unchanged";
-            if (!isRecheck) {
-              await removeTree(groupDir);
-              await mkdir(groupDir, { recursive: true });
-            }
+          const listZips = async (list: string, mode: InputMode) => {
             const { added, missing } = await catalog.gatherZips({
               ...zipsOf(assignment, ctx.key),
-              groupDir,
+              list,
               mode,
               leave: left,
               // These are deleted once they are in a CAR.
               verify: Boolean(identity),
-              sameFs,
-              minFreeBytes: recovery.minFreeBytes,
             });
-            if (isRecheck) rechecked += added;
+            if (mode === "unchanged") rechecked += added;
             for (const id of missing) unproven.add(id);
           };
 
@@ -2639,30 +2623,29 @@ export function sharedPublisher(deps: {
             // Left over from an earlier build, whose space this one needs.
             await rm(rebuiltDir, { recursive: true, force: true });
             await mkdir(rebuiltDir);
+            const list = join(rebuiltDir, "inputs.tsv");
             try {
-              await fillGroupDir("published");
+              await listZips(list, "published");
             } catch (error) {
-              await removeTree(groupDir).catch(() => {});
               // Without every published record there is nothing to rebuild.
               if (
-                !(error instanceof NoSpace) &&
-                (error instanceof Blocked ||
-                  error instanceof MissingArtifact ||
-                  error instanceof ArtifactIntegrityError)
+                error instanceof Blocked ||
+                error instanceof MissingArtifact ||
+                error instanceof ArtifactIntegrityError
               )
                 return;
               throw error;
             }
             const { ok, report } = await pinned([
               "hash",
-              groupDir,
+              "--input-list",
+              list,
               "--no-output-zip",
               "--output-csv",
               join(rebuiltDir, "hash.csv"),
               "--output-car",
               rebuiltCar,
-              // Copies on another disk would take the space of the next build.
-            ]).finally(() => removeTree(groupDir).catch(() => {}));
+            ]);
             const built = report as {
               car?: { root?: string };
               properties?: number;
@@ -2811,8 +2794,9 @@ export function sharedPublisher(deps: {
                 ),
                 mode,
               );
-            await fillGroupDir(mode);
-            if (recheck) await fillGroupDir("unchanged");
+            const list = join(out, "inputs.tsv");
+            await listZips(list, mode);
+            if (recheck) await listZips(list, "unchanged");
 
             return buildGroupCar({
               incremental: identity
@@ -2837,15 +2821,13 @@ export function sharedPublisher(deps: {
                   }
                 : undefined,
               ...target,
-              groupDir,
+              list,
             });
           };
           const clearIfFull = async (error: unknown) => {
             // Until the next run its files would only take more space. The
             // CARs that count are in cars/ by now.
-            if (error instanceof NoSpace)
-              for (const dir of [out, groupDir])
-                await removeTree(dir).catch(() => {});
+            if (error instanceof NoSpace) await removeTree(out).catch(() => {});
             throw error;
           };
           const built = await runBuild().catch(clearIfFull);
@@ -2883,7 +2865,6 @@ export function sharedPublisher(deps: {
           const pinCursor = waiting && changes ? 0 : meta.pinCursor;
           // Takes longer than the build itself and needs hardly any CPU.
           await outside(async () => {
-            if (cleanup) await removeTree(groupDir);
             if (adopt) {
               // The order matters: the CAR is on disk, then the catalog names it
               // as the original, and only then its ZIPs and older CARs go.
