@@ -751,6 +751,7 @@ test("ZIPs on another disk are copied only while the reserve stays free", async 
   const { cfg, dir, seed, run, inputs } = await makePublisher(t);
   const zip = await seed("100", "100=one");
   Object.assign(cfg, noSpace);
+  const { root } = cfg.storage;
   cfg.storage.root = "/dev";
   const refused = await run();
   assert.equal(refused.stage, "blocked");
@@ -762,6 +763,7 @@ test("ZIPs on another disk are copied only while the reserve stays free", async 
   assert.deepEqual(inputs, []);
   assert.ok(existsSync(zip));
   Reflect.deleteProperty(cfg, "garbageCollection");
+  cfg.storage.root = root;
   const next = await run();
   assert.equal(next.stage, "published", next.error);
 });
@@ -1499,26 +1501,26 @@ test("a crash at any step leaves every record in its ZIP or in a checked CAR", a
   assert.ok(await cached());
   db.exec("DROP TRIGGER crash");
 
-  // The catalog names it. The node stops before each of the deletions.
-  for (const kept of [3, 2, 1]) {
-    let checks = 0;
-    const allow = left() - kept;
-    Object.defineProperty(cfg, "garbageCollection", {
-      configurable: true,
-      get: () => {
-        if (
-          db.prepare("SELECT schema_version AS v FROM meta").get()!.v === 2 &&
-          (left() <= kept || ++checks > allow + 2)
-        )
-          throw Error("crash");
-        return undefined;
-      },
-    });
-    assert.match((await run()).error!, /crash/);
-    assert.equal(left(), kept);
-    assert.ok(await cached());
-  }
+  // The catalog names it. The node stops right before the deletions, and then
+  // after them, before the catalog has noted them.
+  Object.defineProperty(cfg, "garbageCollection", {
+    configurable: true,
+    get: () => {
+      if (db.prepare("SELECT schema_version AS v FROM meta").get()!.v === 2)
+        throw Error("crash");
+      return undefined;
+    },
+  });
+  assert.match((await run()).error!, /crash/);
+  assert.equal(left(), 3);
+  assert.ok(await cached());
   Reflect.deleteProperty(cfg, "garbageCollection");
+  db.exec(`CREATE TRIGGER crash BEFORE UPDATE OF has_zip ON car_inputs
+    BEGIN SELECT RAISE(ABORT, 'crash'); END`);
+  assert.match((await run()).error!, /crash/);
+  assert.equal(left(), 0);
+  assert.ok(await cached());
+  db.exec("DROP TRIGGER crash");
   inputs.length = 0;
   faults.crashAt = "upload";
   assert.match((await run()).error!, /crash/);
