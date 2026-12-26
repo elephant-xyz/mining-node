@@ -775,7 +775,7 @@ test("a catalog writes, syncs and moves its log into the file outside the main t
     DatabaseSync.prototype,
     "exec",
     function (this: DatabaseSync, sql: string) {
-      onMain.push(sql);
+      if (!sql.startsWith("PRAGMA")) onMain.push(sql);
       return Reflect.apply(exec, this, [sql]);
     },
   );
@@ -848,6 +848,9 @@ test("the main thread learns why its catalog thread refused a write, and a stopp
   catalog["db"].exec(
     "CREATE TRIGGER no_cids BEFORE INSERT ON cids BEGIN SELECT RAISE(ABORT, 'no cids'); END",
   );
+  await assert.rejects(catalog.insertCid((() => {}) as never), {
+    name: "DataCloneError",
+  });
   await assert.rejects(catalog.insertCid("cid"), (e) => {
     assert.ok(!(e instanceof Blocked));
     return /no cids/.test((e as Error).message);
@@ -855,11 +858,13 @@ test("the main thread learns why its catalog thread refused a write, and a stopp
 
   // Interrupted after its first chunk.
   catalog["db"].exec(
-    `CREATE TRIGGER stop BEFORE UPDATE ON slots WHEN OLD.slot_id = '${makeSyntheticWork(5999, COMMIT_A, 1).slotId}'
+    `CREATE TRIGGER stop BEFORE UPDATE ON slots
+     WHEN (SELECT COUNT(*) FROM slots) < 3000
      BEGIN SELECT RAISE(ABORT, 'stop'); END`,
   );
   await assert.rejects(catalog.switchPin(COMMIT_B), /stop/);
   assert.ok(catalog["rawMeta"]().op_json);
+  assert.equal(catalog["count"]("SELECT COUNT(*) AS c FROM slots"), 4000);
 
   // The thread waits for this lock until it is stopped.
   const lock = new DatabaseSync(catalogDbPath(dir));

@@ -422,17 +422,17 @@ export class SharedPublisherCatalog {
     // The thread's next message would answer both.
     if (this.writing) throw Error("The catalog is still writing");
     this.writing = true;
-    const { worker, ended } = (this.thread ??= startWriter(this.work));
-    worker.ref();
-    worker.postMessage(call);
     try {
+      const { worker, ended } = (this.thread ??= startWriter(this.work));
+      worker.ref();
+      worker.postMessage(call);
       const [reply] = await Promise.race([once(worker, "message"), ended]);
       const { result, error, blocked } = reply as WriteReply;
       if (error) throw blocked ? new Blocked(error.message) : error;
       return result;
     } finally {
       this.writing = false;
-      worker.unref();
+      this.thread?.worker.unref();
     }
   }
 
@@ -473,10 +473,11 @@ export class SharedPublisherCatalog {
 
     let db: DatabaseSync | undefined;
     try {
-      // A reader does not move the log into the file if it closes last.
+      // Closing last moves the log into the file, so a reader on the main
+      // thread must not be able to.
       db = new DatabaseSync(dbPath, {
         timeout: 5000,
-        readOnly: !createIfMissing,
+        readOnly: isMainThread && !createIfMissing,
       });
       const initSchema = () => {
         db!.exec("BEGIN IMMEDIATE;");
@@ -495,8 +496,9 @@ export class SharedPublisherCatalog {
       };
 
       // Restate remembers what was committed here, so a power cut must not
-      // undo it. A publish pass commits rarely enough for full syncs.
-      if (createIfMissing) db.exec(DURABLE + BULK);
+      // undo it. A publish pass commits rarely enough for full syncs. A reader
+      // needs them too, if it may move the log.
+      db.exec(createIfMissing ? DURABLE + BULK : "PRAGMA fullfsync = ON;");
 
       if (!info || info.size === 0) {
         initSchema();
@@ -2068,6 +2070,16 @@ export class SharedPublisherCatalog {
   }
 
   listRetainedWorks(start: number, count: number): CatalogRetainedPage {
+    // One read transaction, so the count belongs to the page.
+    this.db.exec("BEGIN");
+    try {
+      return this.retainedPage(start, count);
+    } finally {
+      this.db.exec("COMMIT");
+    }
+  }
+
+  private retainedPage(start: number, count: number): CatalogRetainedPage {
     const total = this.count("SELECT COUNT(*) AS c FROM works");
     if (start >= total) return { items: [], nextOffset: null, total };
 
