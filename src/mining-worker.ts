@@ -89,10 +89,12 @@ export function paced(cli: Cli, gate: Gate): Cli {
       const response = await cli(args, timeout, env);
       const report = response.report as {
         error_kind?: string;
+        http_status?: number;
         retry_after?: string;
         retry_after_seconds?: number;
       };
       if (response.ok) status = 200;
+      else if (report?.http_status === 403) status = 403;
       else if (report?.error_kind === "rate_limited") {
         status = 429;
         retryAfter =

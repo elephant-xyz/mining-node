@@ -351,7 +351,14 @@ type LocalSiteEntry = {
   pendingChallenge?: number;
   pendingGroups?: Map<string, number>;
   pendingPostChallenges?: Set<PendingPostChallenge>;
+  /** HTTP 403 answers since the last success, without those during a hold. */
+  refusals?: number;
+  refusedUntil?: number;
 };
+
+// One record can be off limits. This many refusals in a row, for any records,
+// mean that the site refuses this node.
+const REFUSALS = 5;
 
 /**
  * In-process site pacer that runs the same pure `permit()` / `report()` state
@@ -561,8 +568,13 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                 throw Error("Site paused");
               const now = Date.now();
               const leaseId = ownPrefix + randomUUID();
+              // After a hold one request finds out whether the site answers.
+              const pacing =
+                (entry.refusals ?? 0) < REFUSALS
+                  ? c.pacing
+                  : { ...c.pacing, concurrency: 1 };
               const decide = (state?: State) =>
-                permit(state, c.pacing, now, leaseId, c.leaseMs);
+                permit(state, pacing, now, leaseId, c.leaseMs);
               // Save the count before granting, so a crash cannot forget it.
               // The grant itself is decided afterwards: a cooldown or a
               // challenge can arrive during the call.
@@ -622,6 +634,22 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
           const entry = sites.get(c.site);
           if (!entry?.state?.leases[id]) return;
           const now = Date.now();
+          // Requests that were under way when a hold began say nothing new.
+          const news = now >= (entry.refusedUntil ?? 0);
+          if (news && status >= 200 && status < 400) entry.refusals = 0;
+          if (status === 403) {
+            if (news) entry.refusals = (entry.refusals ?? 0) + 1;
+            const extra = (entry.refusals ?? 0) - REFUSALS;
+            if (!news || extra < 0) status = 500;
+            else {
+              const seconds = Math.min(86400, 900 * 2 ** extra);
+              entry.refusedUntil = now + seconds * 1000;
+              retryAfter = String(seconds);
+              console.warn(
+                `${c.site} refuses this node (HTTP 403): on hold for ${seconds / 60} minutes`,
+              );
+            }
+          }
           const group = c.pacing.group?.name;
           const until = cooldown(status, now, retryAfter);
           report(entry.state, id, status, now, retryAfter);

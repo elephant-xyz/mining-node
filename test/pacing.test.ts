@@ -616,6 +616,62 @@ test("createLocalPacer preserves hydrated crashed leases and writes through 429 
   });
 });
 
+test("a site is held after five refusals in a row, then gets one request after each doubled hold until it answers", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  let next = 0;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/sync")) ({ next } = JSON.parse(String(init?.body)));
+      return Response.json(null);
+    },
+  );
+  const real = Date.now;
+  let skipped = 0;
+  t.mock.method(Date, "now", () => real() + skipped);
+  const held = () => Math.round((next - Date.now()) / 60_000);
+  // Every county and source of the site shares the count.
+  const local = createLocalPacer("http://localhost", 1e12);
+  const target = {
+    county: "a",
+    site: "portal",
+    pacing: { minGapMs: 0, concurrency: 3, clearChallenge: 0, fixedGap: true },
+  };
+  const a = local.gate(target, async () => {});
+  const b = local.gate({ ...target, county: "b" }, async () => {});
+  const ask = async (status: number, gate = a) =>
+    gate.release(await gate.acquire(), status);
+
+  for (const status of [403, 403, 403, 403, 200, 403, 403, 404, 403, 403])
+    await ask(status);
+  assert.equal(next, 0);
+
+  const underWay = await b.acquire();
+  await ask(403, b);
+  assert.equal(held(), 15);
+  await b.release(underWay, 403);
+  await assert.rejects(() => a.acquire(), /Site paused/);
+
+  skipped += next - Date.now();
+  const probe = await a.acquire();
+  let second = false;
+  const waiting = b.acquire().then((id) => {
+    second = true;
+    return id;
+  });
+  waiting.catch(() => {});
+  await new Promise((done) => setTimeout(done, 150));
+  assert.equal(second, false);
+  await a.release(probe, 403);
+  assert.equal(held(), 30);
+  await assert.rejects(waiting, /Site paused/);
+
+  skipped += next - Date.now();
+  await ask(200);
+  await Promise.all([a.acquire(), b.acquire(), b.acquire()]);
+});
+
 test("createLocalPacer picks up external Restate cooldowns after refreshMs and flushes the daily count on close", async (t) => {
   const posts: Array<[string, unknown]> = [];
   let remoteSite: unknown = null;
