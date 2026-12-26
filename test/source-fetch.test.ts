@@ -39,6 +39,7 @@ import {
   setupSharedNode,
   sha256,
   tmpRoot,
+  watchSyncs,
   writeOwner,
   type HarnessHooks,
   type RuntimeHarness,
@@ -1451,6 +1452,30 @@ test("a new transform gets deleted ZIPs back into the same records, after every 
   assert.equal((await n.status()).prepared, 5);
   await advance();
   assert.equal(n.fetched.length, 6);
+});
+
+test("the deletion of an old ZIP is on the disk before a new one takes its place", async (t) => {
+  const seen: string[] = [];
+  const n = await pinal(t, {
+    ids: ["1"],
+    fetch: async () => {
+      seen.push("downloaded");
+      return { ok: true, report: {} };
+    },
+  });
+  await n.advance();
+  await cleanUp(n, "1");
+  n.db.update(records).set({ cleanupPhase: "deleting" }).run();
+  await adopt(n, withRolls);
+  n.db.update(records).set({ cleanupPhase: "deleted" }).run();
+  const place = join(n.root, recordOf(n, "1").location);
+  watchSyncs(t, () => seen.push("synced"));
+  seen.length = 0;
+
+  await advanceSourceBatched(n.h, n.c, withRolls, "assessor");
+
+  assert.ok(existsSync(place));
+  assert.deepEqual(seen.slice(0, 2), ["synced", "downloaded"]);
 });
 
 test("a rate limit while catching up holds the source without counting against the parcel", async (t) => {
