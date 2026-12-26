@@ -1055,17 +1055,18 @@ export function sharedPublisher(deps: {
     return begins;
   }
 
-  /** The Atlas page, asked again from GitHub itself unless it lists `cid`. */
+  /** The Atlas page. The public copy will do only if it lists `cid`. */
   async function atlasPage(
     atlas: AtlasClient,
     { publish, groupKey: gKey }: FencedAssignment,
     path: string,
     cid: string | undefined,
   ) {
-    const page = await atlas.page(publish.atlasRepo, path);
-    return cid && page?.groups?.[gKey]?.cid === cid
-      ? page
-      : atlas.page(publish.atlasRepo, path, true);
+    if (cid) {
+      const page = await atlas.page(publish.atlasRepo, path);
+      if (page?.groups?.[gKey]?.cid === cid) return page;
+    }
+    return atlas.page(publish.atlasRepo, path, true);
   }
 
   const isPendingAhead = (
@@ -1286,7 +1287,7 @@ export function sharedPublisher(deps: {
           return cid && !keep.has(cid);
         })
       ) {
-        const head = await liveAtlas().page(publish.atlasRepo, atlasPath);
+        const head = await liveAtlas().page(publish.atlasRepo, atlasPath, true);
         const cid = head?.groups?.[gKey]?.cid;
         if (cid) keep.add(cid);
       }
