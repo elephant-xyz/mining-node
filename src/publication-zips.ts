@@ -1,4 +1,4 @@
-import { appendFileSync, rmSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import {
   adoptedZipPath,
   ArtifactIntegrityError,
@@ -112,13 +112,7 @@ export async function gatherZips(
   let added = 0;
   let lines = "";
   const write = () => {
-    try {
-      appendFileSync(input.list, lines);
-    } catch (e) {
-      // On a full disk the next try needs its space.
-      rmSync(input.list, { force: true });
-      throw e;
-    }
+    appendFileSync(input.list, lines);
     lines = "";
   };
   const missing: string[] = [];
