@@ -756,11 +756,14 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
     h.sent.find((s) => s.method === "sharedPublishDone")!.input,
   );
 
+  const checks = t.mock.method(SharedPublisherCatalog.prototype, "checkTaken");
   // Two more arrive before the second turn, which still stops at 100,005.
   await seed(6);
   await seed(7);
 
   const dryFailed = await tick(h, pubKey);
+  // It goes on where the first one stopped, so nothing can be lost.
+  assert.equal(checks.mock.callCount(), 0);
   assert.equal(dryFailed.stage, "failed");
   assert.equal(dryFailed.pinCursor, 100_005);
   assert.equal(baseCli.uploads.length, 0);
@@ -776,6 +779,7 @@ test("ingests in bounded pages with frozen high-water mark, preserves dryRun acr
   const dryRecovered = await statusOf(h, pubKey);
   assert.equal(dryRecovered.stage, "dry-run");
   assert.equal(dryRecovered.pinCursor, 100_007);
+  assert.equal(checks.mock.callCount(), 1);
   assert.equal(baseCli.uploads.length, 0);
   assert.equal(atlasObj.proposals.length, 0);
 
@@ -971,6 +975,13 @@ test("stops when new outputs took the places of lost ones", async (t) => {
   assert.match(sameCount.error ?? "", /lost outputs/);
 
   await add("400");
+  // A newer version of it that was not taken either is no excuse.
+  await seedValidatedOutput({
+    root,
+    runId: "run-3",
+    recordKey: "300",
+    payload: "parcel-300-v2",
+  });
   const more = await run();
   assert.equal(more.stage, "blocked");
   assert.equal(more.pinCursor, 2);

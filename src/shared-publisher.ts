@@ -466,51 +466,34 @@ async function countKeptOutputs(
 ) {
   // Can be ahead of Restate's cursor, if the node stopped in between.
   const { pinCursor } = catalog.readMeta();
-  const listed = outputsOf(group, plan.configCommit);
   const total = countOutputs(listDb(), group, plan.configCommit);
   if (total < pinCursor)
     throw lostOutputs(
       listDb,
       `The county database has ${total} outputs of ${group}, but ${pinCursor} were already taken from it; restore its latest copy`,
     );
-  for (let from = 0; from < pinCursor; from += INGEST_PAGE_SIZE) {
-    const db = listDb();
-    const to = Math.min(from + INGEST_PAGE_SIZE, pinCursor);
-    const page = db
-      .select({
-        position: publications.position,
-        slotId: publications.slotId,
-        workId: publications.workId,
-        datasetId: publications.datasetId,
-        transformId: publications.transformId,
-      })
-      .from(publications)
-      .where(and(listed, positions(from, to)))
-      .all();
-    if (page.length !== to - from)
-      throw lostOutputs(
-        listDb,
-        `The county database is missing outputs of ${group} before ${pinCursor}; restore its latest copy`,
-      );
-    for (const { position, slotId, workId, ...producer } of page) {
-      if (
-        !isPlannedProducer(plan, group, producer) ||
-        catalog.stagedWorkId(slotId) === workId
-      )
-        continue;
-      // Without the hint SQLite reads the rest of the list for every output.
-      const later = db.get(sql`
-        SELECT 1 FROM ${publications} INDEXED BY publications_slot
-        WHERE ${listed} AND ${eq(publications.slotId, slotId)}
-          AND ${positions(position + 1, pinCursor)}`);
-      if (!later)
-        throw lostOutputs(
-          listDb,
-          `The county database lost outputs of ${group}: number ${position} was not taken, but the cursor is at ${pinCursor}; restore its latest copy`,
-        );
-    }
-    await breathe();
-  }
+  if (!pinCursor) return total;
+  const { kept, lost } = await catalog.checkTaken(
+    listDb().$client,
+    group,
+    plan.configCommit,
+    pinCursor,
+    (plan.publications[group] ?? []).map((id) => [
+      plan.transforms[id]?.dataset,
+      id,
+    ]),
+  );
+  if (kept !== pinCursor)
+    throw lostOutputs(
+      listDb,
+      `The county database is missing outputs of ${group} before ${pinCursor}; restore its latest copy`,
+    );
+  if (lost !== null)
+    throw lostOutputs(
+      listDb,
+      `The county database lost outputs of ${group}: number ${lost} was not taken, but the cursor is at ${pinCursor}; restore its latest copy`,
+    );
+  listDb();
   return total;
 }
 
@@ -1359,6 +1342,13 @@ export function sharedPublisher(deps: {
       });
   }
 
+  /**
+   * Where a turn stopped with more to take. If the next one goes on there in
+   * the same process, no taken output can have been lost in between: a copy of
+   * a county database is only restored while the node is stopped.
+   */
+  const ended = new Map<string, number>();
+
   const catalogOpener =
     (
       key: string,
@@ -2128,7 +2118,8 @@ export function sharedPublisher(deps: {
 
     // Step 2: Bounded paged ingestion of the active pin's validated outputs.
     // Set inside the steps: a replayed one has not looked at the database.
-    let verifiedPrefix = false;
+    let verifiedPrefix = ended.get(ctx.key) === s.pinCursor;
+    ended.delete(ctx.key);
     const ingestPage = async (
       catalog: SharedPublisherCatalog,
       pageOffset: number,
@@ -2216,6 +2207,7 @@ export function sharedPublisher(deps: {
     }
 
     if (s.pinCursor < targetOffset) {
+      if (verifiedPrefix) ended.set(ctx.key, s.pinCursor);
       s.stage = "ingesting";
       s.updatedAt = await ctx.date.now();
       ctx.set("status", s);
