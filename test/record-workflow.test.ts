@@ -422,7 +422,7 @@ async function withPermits(
       commit: COMMIT_A,
     });
   });
-  const n = await pinal(t, cli, hooks);
+  const n = await pinal(t, cli, hooks, { transformConcurrency: false });
   n.plan.sources.permits = { mode: "list", host: "permits.pinal.example.org" };
   n.plan.datasets.permits = { sources: ["permits"] };
   n.plan.transforms.tax = { dataset: "permits" };
@@ -438,8 +438,16 @@ async function withPermits(
 
 test("a dataset's long queue leaves half of the places to the other dataset", async (t) => {
   const started: string[] = [];
-  const n = await withPermits(t, (row) => {
-    if (!started.includes(row)) started.push(row);
+  const finish: (() => void)[] = [];
+  // The oldest record finishes once all 8 places are taken, so that all take
+  // equally long, however busy the machine is.
+  const n = await withPermits(t, async (row) => {
+    if (started.includes(row)) return;
+    started.push(row);
+    const finished = new Promise<void>((resolve) => finish.push(resolve));
+    if (started.length === 60) for (const end of finish.splice(0)) end();
+    else if (finish.length === 8) finish.shift()!();
+    await finished;
   });
   await n.parcels(40);
   await n.permits(20);
@@ -451,9 +459,9 @@ test("a dataset's long queue leaves half of the places to the other dataset", as
   assert.equal(permits(started.slice(0, 8)), 4);
   assert.equal(permits(started), 20);
   assert.equal(started.length, 60);
-  // With exactly half of the places they are through after 40 of the 60. Who
-  // finishes first varies a little, but in a common queue they would be last.
-  assert.ok(started.slice(52).every((row) => row.startsWith("parcel")));
+  // With half of the places they are through after 40 of the 60. In a common
+  // queue they would be last.
+  assert.equal(permits(started.slice(0, 40)), 20);
 });
 
 test("killed records do not count as running, so their dataset keeps its places", async (t) => {
