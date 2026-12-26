@@ -4,7 +4,7 @@ import { chmod, lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import type { Worker } from "node:worker_threads";
+import { Worker } from "node:worker_threads";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
@@ -17,7 +17,8 @@ import {
 import { createArtifactStore } from "../src/artifact-store.ts";
 import { adoptConfig, switchPlan } from "../src/config-change.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
-import { deleteInput } from "../src/input-cleanup.ts";
+import { jobHere } from "../src/county-jobs.ts";
+import { deleteInputs, releaseInput } from "../src/input-cleanup.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import {
   createTransformLimiter,
@@ -712,47 +713,57 @@ test("an input ZIP is only deleted by its owner, unread, unchanged and in its ow
   const n = await pinal(t, transformCli().cli);
   const [id] = await n.seed(["P-1"]);
   const zip = n.zip(id);
-  const deps = {
-    db: n.db,
-    fips: n.plan.fips,
-    artifacts: createArtifactStore({ provider: "filesystem", root: n.root }),
-    verify: async () => {},
+  const attempt = async (now: number, verify = async () => {}) => {
+    await deleteInputs(
+      {
+        db: n.db,
+        job: jobHere(() => n.db),
+        fips: n.plan.fips,
+        artifacts: createArtifactStore({
+          provider: "filesystem",
+          root: n.root,
+        }),
+        verify,
+      },
+      [id, "s-unknown"],
+      1000,
+      () => now,
+    );
+    const { cleanupPhase, cleanupAttempt, cleanupError } = n.record(id);
+    return [cleanupPhase, cleanupAttempt, cleanupError !== null];
   };
-  const attempt = (now: number, verify = deps.verify) =>
-    deleteInput({ ...deps, verify }, id, 1000, now);
+  const release = () => n.db.transaction((tx) => releaseInput(tx, id, 1));
 
-  assert.deepEqual(await deleteInput(deps, "s-unknown", 1000, 1), {
-    outcome: "missing",
-  });
-  const waiting = await attempt(1);
-  assert.equal(waiting.outcome, "retained");
-  assert.equal(waiting.retainedBy?.length, 3);
-
+  assert.equal(release(), false);
+  assert.deepEqual(await attempt(1), [null, null, false]);
   const readers = n.db.select().from(steps).all();
   n.db.delete(steps).run();
-  assert.equal((await attempt(1)).outcome, "retained");
+  assert.equal(release(), false, "nothing proves that it was read");
   n.db.insert(steps).values(readers).run();
 
   n.db.update(steps).set({ status: "completed" }).run();
-  assert.equal(
-    (await attempt(1, () => Promise.reject(Error("moved")))).outcome,
-    "owner_changed",
-  );
+  assert.equal(release(), true);
+  assert.deepEqual(await attempt(1, () => Promise.reject(Error("moved"))), [
+    "deleting",
+    null,
+    false,
+  ]);
   const { location } = n.record(id);
   n.db
     .update(records)
     .set({ location: location.replace(/s-./, "s-0") })
     .run();
-  assert.equal((await attempt(1)).outcome, "retry_scheduled");
+  assert.deepEqual(await attempt(1), ["deleting", 1, true]);
   n.db.update(records).set({ location }).run();
-  assert.equal((await attempt(1000)).outcome, "backoff");
+  assert.deepEqual(await attempt(1000), ["deleting", 1, true], "too early");
   await writeFile(zip, "changed");
-  assert.equal((await attempt(1001)).outcome, "retry_scheduled");
+  assert.deepEqual(await attempt(1001), ["deleting", 2, true]);
   assert.match(n.record(id).cleanupError!, /mismatch/i);
   assert.equal(existsSync(zip), true);
   await rm(zip);
-  assert.equal((await attempt(9999)).outcome, "already_missing");
-  assert.equal((await attempt(9999)).outcome, "already_deleted");
+  assert.deepEqual(await attempt(9999), ["deleted", 3, false]);
+  assert.equal(n.record(id).cleanupAlreadyMissing, true);
+  assert.deepEqual(await attempt(9999), ["deleted", 3, false]);
 });
 
 test("the feeder waits until the county's old progress has been moved", async (t) => {
@@ -1411,28 +1422,43 @@ test("RecordFeeder/drain deletes ZIPs while a long wave goes on, each only after
   assert.equal(gone().length, total);
 });
 
-test("RecordFeeder/drain ends no wave while its deletions still run, even if one of them breaks", async (t) => {
+test("RecordFeeder/drain finishes deletions whose results were lost, and leaves their queries to the county's thread", async (t) => {
+  if (!threadsMayWrite()) return t.skip("no thread may write");
   const n = await pinal(t, transformCli().cli);
   const ids = await n.seed(
     Array.from({ length: DRAIN_CONCURRENCY + 4 }, (_, i) => "P-" + i),
   );
-  const left = () => ids.filter((id) => existsSync(n.zip(id))).length;
-  const syncs = watchSyncs(t, () => {
-    syncs.mock.restore();
-    // The next query is the first one of the first deletion.
-    const prepare = t.mock.method(DatabaseSync.prototype, "prepare", () => {
-      prepare.mock.restore();
-      throw Error("disk I/O error");
-    });
-  });
-
-  await assert.rejects(n.drain, (e: Error) =>
-    /disk I\/O error/.test(String(e.cause ?? e)),
+  const cleanups = () => ids.map((id) => n.record(id).cleanupPhase);
+  const { postMessage } = Worker.prototype;
+  const post = t.mock.method(
+    Worker.prototype,
+    "postMessage",
+    function (this: Worker, message: { name?: string }) {
+      if (message.name === "saveDeletions") return void this.terminate();
+      return postMessage.call(this, message);
+    },
   );
-  assert.equal(left(), 1);
+  let onMain = 0;
+  const { prepare } = DatabaseSync.prototype;
+  const prepared = t.mock.method(
+    DatabaseSync.prototype,
+    "prepare",
+    function (this: DatabaseSync, query: string) {
+      if (query.includes("cleanup_phase")) onMain++;
+      return prepare.call(this, query);
+    },
+  );
 
+  await assert.rejects(n.drain, /database thread stopped/);
+  prepared.mock.restore();
+  assert.equal(onMain, 0);
+  assert.ok(ids.every((id) => !existsSync(n.zip(id))));
+  assert.deepEqual(new Set(cleanups()), new Set(["deleting"]));
+
+  post.mock.restore();
   await n.drain();
-  assert.equal(left(), 0);
+  assert.deepEqual(new Set(cleanups()), new Set(["deleted"]));
+  assert.ok(ids.every((id) => n.record(id).cleanupAlreadyMissing));
 });
 
 test("RecordFeeder/drain pauses a blocked transform immediately mid-wave while completing siblings", async (t) => {

@@ -28,6 +28,7 @@ import {
 } from "./county-db.ts";
 import { pinnedCli, scriptsOf, type CountyPlan } from "./county-plan.ts";
 import { datasets, records, steps } from "./county-schema.ts";
+import type { CountyJob } from "./county-jobs.ts";
 import { deleteInputs, releaseInput } from "./input-cleanup.ts";
 import {
   asRecord,
@@ -686,6 +687,7 @@ export function datasetAssembler(deps: {
   verify: (c: SharedCounty) => Promise<void>;
   resolve: ResolveCli;
   countyDb: (fips: string) => CountyDb;
+  job: CountyJob;
   feedRecords: (
     ctx: r.ObjectContext,
     msg: { c: SharedCounty; plan: CountyPlan },
@@ -1512,6 +1514,7 @@ export function datasetAssembler(deps: {
                   await deleteInputs(
                     {
                       db,
+                      job: deps.job,
                       fips: plan.fips,
                       artifacts: deps.artifacts,
                       verify: checkOwner,

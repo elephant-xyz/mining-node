@@ -13,6 +13,7 @@ import {
 } from "../src/catch-up.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { records, requests, steps } from "../src/county-schema.ts";
+import { jobHere } from "../src/county-jobs.ts";
 import { deleteInputs, releaseInput } from "../src/input-cleanup.ts";
 import { sourceArchiveKey, sourceRecordKey } from "../src/input-state.ts";
 import { watchSyncs } from "./shared-input-harness.ts";
@@ -131,7 +132,7 @@ test("a ZIP goes only under a sync that began after its release, and no two clea
   const phase = () => db.select().from(records).get()!.cleanupPhase;
   const cleanup = (verify = async () => {}) =>
     deleteInputs(
-      { db, fips: FIPS, artifacts: store, verify },
+      { db, job: jobHere(() => db), fips: FIPS, artifacts: store, verify },
       [archiveId],
       1000,
       () => 20,
