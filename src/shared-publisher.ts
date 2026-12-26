@@ -187,6 +187,8 @@ export type SharedPublisherStatus = DueState & {
   failingSince?: number;
   retryAttempt?: number;
   nextRetryAt?: number;
+  /** The schedule under which the retry was planned. */
+  retrySchedule?: string;
   counts: SharedPublisherCounts;
   // Read from the catalog on request; missing if the catalog cannot be read.
   mined?: CatalogMinedCounts;
@@ -914,6 +916,7 @@ export function sharedPublisher(deps: {
         delayMs = Math.min(MAX_BACKOFF_MS, retryMs * 2 ** (s.retryAttempt - 1));
       }
       s.nextRetryAt = at + delayMs;
+      s.retrySchedule = JSON.stringify(assignment.publish.schedule ?? null);
       ctx.objectSendClient(self, ctx.key).nudge(
         {
           expectedOwner: assignment.config.owner,
@@ -2035,6 +2038,15 @@ export function sharedPublisher(deps: {
 
     if (s.inFlightIngest && s.inFlightIngest.configCommit !== plan.configCommit)
       delete s.inFlightIngest;
+    // A new schedule can put a group on hold, so an earlier retry must not run.
+    if (
+      s.retrySchedule !== undefined &&
+      s.retrySchedule !== JSON.stringify(publish.schedule ?? null)
+    ) {
+      delete s.retryAttempt;
+      delete s.nextRetryAt;
+      delete s.retrySchedule;
+    }
     const isRetryDue =
       (s.stage === "failed" || s.stage === "building") &&
       s.nextRetryAt !== undefined &&

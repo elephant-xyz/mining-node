@@ -637,6 +637,47 @@ const noSpace = {
   },
 };
 
+test("a retry runs under the schedule it failed under, and a changed one decides anew", async (t) => {
+  const { seed, h, cfg, faults, inputs } = await makePublisher(t);
+  const nudge = async () => {
+    await h.invoke("SharedPublisher", "04021~county", "nudge", {});
+    return h.invoke<SharedPublisherStatus>(
+      "SharedPublisher",
+      "04021~county",
+      "status",
+      {},
+    );
+  };
+  const publish = cfg.counties.pinal.publish!;
+  const hourly = publish.schedule;
+  await seed("100", "100=one");
+  await nudge();
+  faults.crashAt = "hash";
+  let builds = 0;
+  faults.before = async (command) => {
+    if (command === "hash") builds++;
+  };
+  h.advanceClock(3600_000);
+  const failed = await nudge();
+  assert.equal(failed.stage, "failed");
+  const wait = failed.nextRetryAt! - failed.updatedAt!;
+  assert.ok(wait < 3600_000);
+  h.advanceClock(wait);
+  assert.equal((await nudge()).stage, "failed");
+  assert.equal(builds, 2, "the schedule is the same");
+
+  publish.schedule = { ...hourly!, cron: "0 0 1 1 *" } as typeof hourly;
+  h.advanceClock(2 * 3600_000);
+  const held = await nudge();
+  assert.equal(builds, 2, "on hold");
+  assert.equal(held.nextRetryAt, undefined);
+
+  publish.schedule = hourly;
+  delete faults.crashAt;
+  assert.equal((await nudge()).stage, "published");
+  assert.deepEqual(inputs, [["100=one"]]);
+});
+
 for (const step of ["hash", "hash+", "export-tables"])
   test(`a build refused for lack of space at ${step} keeps every file and succeeds in the next hourly run`, async (t) => {
     const { dir, seed, run, h, atlas, faults, inputs, uploads, mined } =
