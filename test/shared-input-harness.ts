@@ -1395,12 +1395,25 @@ export async function stepDelayed(
   await drainAll(h, { maxSteps });
 }
 
+/** A pass waits only a second for a county to move to its plan. */
+export async function reconcile(h: RuntimeHarness) {
+  for (let slow = true; slow;) {
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    const { counties } = await h.invoke<{ counties: Record<string, string> }>(
+      "HarvestFleet",
+      "studio",
+      "status",
+    );
+    slow = Object.values(counties).some((c) => c.startsWith("switching to"));
+  }
+}
+
 export async function pinAndAdvance(
   h: RuntimeHarness,
   c: SharedInputCountyConfig & { county: string },
   sources: string[] = ["assessor"],
 ) {
-  await h.invoke("HarvestFleet", "studio", "reconcile");
+  await reconcile(h);
   const pinned = await h.invoke<CountyPlan>(
     "HarvestFleet",
     "studio",
