@@ -239,6 +239,18 @@ function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
     db.select().from(sources).where(eq(sources.configCommit, MOVING)).get()
   )
     return false;
+  // A move to other groups ended here, but was given up before it was pinned.
+  const joins = db
+    .select()
+    .from(datasets)
+    .where(eq(datasets.configCommit, configCommit))
+    .all();
+  for (const { datasetId, transforms } of joins)
+    if (
+      Object.hasOwn(previous.datasets, datasetId) &&
+      !isDeepStrictEqual(transforms, metaOf(previous, datasetId).transforms)
+    )
+      return false;
   const workOf = (p: CountyPlan) => [
     Object.fromEntries(
       Object.entries(p.sources).map(([id, { mode, host }]) => [
@@ -679,6 +691,11 @@ async function moveRequests(
   });
 }
 
+const metaOf = (plan: CountyPlan, datasetId: string) =>
+  datasetsForSource(plan, plan.datasets[datasetId].sources[0]).find(
+    (d) => d.datasetId === datasetId,
+  )!;
+
 async function moveJoin(
   move: Move,
   plan: CountyPlan,
@@ -695,10 +712,7 @@ async function moveJoin(
     .all();
   const current = continueFrom(rows, to, previous, (d) => d.updatedAt ?? 0);
   const from = current?.configCommit;
-  const meta = datasetsForSource(
-    plan,
-    plan.datasets[datasetId].sources[0],
-  ).find((d) => d.datasetId === datasetId)!;
+  const meta = metaOf(plan, datasetId);
   const ofDataset = eq(datasets.datasetId, datasetId);
   // First, so a page stored under this version meanwhile has every step.
   db.update(datasets)

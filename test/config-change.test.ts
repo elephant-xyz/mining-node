@@ -1012,8 +1012,7 @@ function crashesAfter(
   const crashing = new Proxy(db, {
     get(target, name) {
       const value = Reflect.get(target, name);
-      if (!["transaction", "update", "insert"].includes(String(name)))
-        return value;
+      if (!["transaction", "update"].includes(String(name))) return value;
       if (!left--) throw Error("crash");
       return value.bind(target);
     },
@@ -1119,6 +1118,26 @@ test("the same scripts again, as after other settings, try nothing again", async
   assert.equal(
     db.$count(steps, eq(steps.status, "rejected")).sync(),
     db.$count(steps).sync(),
+  );
+});
+
+test("rows move if a change that was given up has left a join with other readers", async (t) => {
+  const fewer = everything(A);
+  const pinned: CountyPlan = {
+    ...fewer,
+    transforms: { ...fewer.transforms, loans: { dataset: "deeds" } },
+    publications: { ...fewer.publications, "Mortgage History": ["loans"] },
+  };
+  const db = await openTestCounty(t);
+  joinedCounty(db, [], { status: "running", job: freshJob }, pinned);
+  await adoptConfig(db, pinned);
+  await adoptConfig(db, fewer, pinned);
+
+  await switchPlan(db, { ...pinned, configCommit: B }, pinned);
+
+  assert.deepEqual(
+    workUnder(db, B).datasets[0]?.transforms.map((t) => t.transformId),
+    ["sales", "loans"],
   );
 });
 

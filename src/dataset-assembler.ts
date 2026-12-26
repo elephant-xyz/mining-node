@@ -953,6 +953,8 @@ export function datasetAssembler(deps: {
           const madeByOthers =
             job.joinedBy !== undefined ||
             (job.madeBy ?? plan.configCommit) !== scriptsOf(plan);
+          if (madeByOthers && job.rebuildAttempts && job.phase !== "commit")
+            return void (await failAttempt("Other scripts join it again"));
 
           if (job.phase === "stage") {
             if (job.sourceIdx < sources.length) {
@@ -1123,7 +1125,7 @@ export function datasetAssembler(deps: {
               (asmRes.value.count !== job.declaredCount ||
                 asmRes.value.indexSha256 !== job.indexSha256)
             )
-              return void (await (madeByOthers ? failAttempt : failClosed)(
+              return void (await failClosed(
                 `Assembly rebuild diverged from original run ${runId}: count ${asmRes.value.count}/${job.declaredCount}, index ${asmRes.value.indexSha256.slice(0, 12)}/${job.indexSha256?.slice(0, 12) ?? "missing"}`,
               ));
             job.declaredCount = asmRes.value.count;

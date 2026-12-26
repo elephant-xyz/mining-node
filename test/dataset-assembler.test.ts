@@ -1455,7 +1455,7 @@ test("a rebuild that new scripts take over is made again as a new run", async (t
   await s.run();
   await s.drain();
   await s.retryAfter(1000);
-  assertGoneOn(s, 60, 3);
+  assertGoneOn(s, 60, 2);
 });
 
 test("a join that stopped for good starts again with new scripts", async (t) => {
