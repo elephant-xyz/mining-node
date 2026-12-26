@@ -427,7 +427,7 @@ export function githubAtlas(
         parent,
         path,
         group,
-        page,
+        page: { ...current, groups: page.groups },
         current,
         message: pr.title,
       });

@@ -264,7 +264,7 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
     mayAdd: "yes",
   });
   assert.ok(atlasObj.proposals[0].content.includes(String(cid)));
-  assert.match(String(mayReplaceForeign), /did not publish/);
+  assert.match(String(mayReplaceForeign), /replaceGroups does not name/);
   assert.equal(rest.length, 0);
 
   // Close PR #1 -> next due run re-proposes PR #2.

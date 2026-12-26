@@ -1472,11 +1472,13 @@ export function sharedPublisher(deps: {
                     expectedProgress(s, { allowClearedPending: true }),
                     async (catalog) => catalog.hasCid(listed),
                   ));
-                await verifyBeforeSideEffect(
-                  assignment,
-                  true,
-                  own ? null : listed,
-                );
+                // `allowReplace` also needs its records in the CAR: the next
+                // publish checks that.
+                if (!own && namedForReplacement(assignment) !== listed)
+                  throw new Blocked(
+                    `publish.replaceGroups does not name ${listed}`,
+                  );
+                await verifyBeforeSideEffect(assignment, true);
               },
             });
           } catch (e) {

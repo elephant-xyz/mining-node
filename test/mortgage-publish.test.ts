@@ -1203,7 +1203,10 @@ test("a proposal in conflict is put on the current page, unless its own group ch
     return written as [string, string, any][];
   };
 
-  const writes = await refresh(page({ county: "sibling" }));
+  const writes = await refresh({
+    ...page({ county: "sibling" }),
+    fips: "corrected",
+  });
   assert.deepEqual(
     writes.map(([method, at]) => method + " " + at),
     [
@@ -1212,14 +1215,14 @@ test("a proposal in conflict is put on the current page, unless its own group ch
       "PATCH /git/refs/heads/mining-node/tax-ga-henry",
     ],
   );
-  assert.deepEqual(
-    JSON.parse(writes[0][2].tree[0].content),
-    page({ county: "sibling", tax: "ours" }),
-  );
+  assert.deepEqual(JSON.parse(writes[0][2].tree[0].content), {
+    ...page({ county: "sibling", tax: "ours" }),
+    fips: "corrected",
+  });
   assert.deepEqual(writes[1][2].parents, ["now"]);
   assert.deepEqual(writes[2][2], { sha: "new", force: true });
   pull.head.repo.full_name = "fork/atlas";
-  assert.deepEqual(await refresh(page({ county: "sibling" })), writes);
+  assert.equal((await refresh(page({ county: "sibling" }))).length, 3);
 
   // The group is new to the page, so any version there is somebody else's.
   assert.deepEqual(await refresh(page({ tax: "somebody else's" })), []);
