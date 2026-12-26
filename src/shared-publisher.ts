@@ -640,7 +640,7 @@ export function sharedPublisher(deps: {
   atlas?: AtlasClient;
   limitPublish?: <T>(fn: () => Promise<T>) => Promise<T>;
   /** Gives the place of a build to the next one while `fn` runs. */
-  outsidePublish?: <T>(fn: () => Promise<T>) => Promise<T>;
+  outsidePublish?: <T>(fn: () => Promise<T>, heavyNext: boolean) => Promise<T>;
   limitUpload?: LimitUpload;
   /** The node goes down: no command starts any more, and no step fails. */
   stopping?: AbortSignal;
@@ -1162,6 +1162,9 @@ export function sharedPublisher(deps: {
         s.lastBuild.cid !== newest.cid &&
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
+        // A build this catalog knows was followed by the newest CAR. Its
+        // attempt goes when an older proposal ends.
+        builds.isFull(s.lastBuild.cid) &&
         (await catalog.changedInputs()) > 0 &&
         (await isCached(s.lastBuild.cid))
       )
@@ -2361,8 +2364,7 @@ export function sharedPublisher(deps: {
       type Run = <T>(fn: () => Promise<T>) => Promise<T>;
       const here: Run = (fn) => fn();
       const limit: Run = limited ? runPublishLimited : here;
-      const outside: Run =
-        (limited && pre.cleanup && deps.outsidePublish) || here;
+      const outside = (limited && pre.cleanup && deps.outsidePublish) || here;
       return limit(() => {
         const build = async (catalog: SharedPublisherCatalog) => {
           let meta = catalog.readMeta();
@@ -2901,7 +2903,7 @@ export function sharedPublisher(deps: {
                   async () => true,
                 );
             }
-          });
+          }, !exported && !left.size);
           if (left.size)
             return {
               ok: true as const,

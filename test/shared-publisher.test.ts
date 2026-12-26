@@ -3152,8 +3152,16 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
     ),
   });
   let built = 0;
+  let busy = 0;
+  let mostBusy = 0;
   const cli: Cli = async (args, timeout, env) => {
+    const heavy = ["hash", "export-tables"].includes(args[0]);
+    if (heavy) {
+      mostBusy = Math.max(mostBusy, ++busy);
+      await wait(200);
+    }
     const result = await fake(args, timeout, env);
+    if (heavy) busy--;
     if (args[0] === "hash") built++;
     return result;
   };
@@ -3249,6 +3257,8 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   go();
   await Promise.all(runs);
   assert.equal(mostDeleting, 1);
+  // The tables, which come after the deletion, need a place again.
+  assert.equal(mostBusy, 1);
   for (const zip of zips) await assert.rejects(stat(zip), { code: "ENOENT" });
   assert.equal(uploads.length, 2 * groups.length);
 });
