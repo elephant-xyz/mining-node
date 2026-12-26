@@ -2947,7 +2947,7 @@ export function sharedPublisher(deps: {
               // The order matters: the CAR is on disk, then the catalog names it
               // as the original, and only then its ZIPs and older CARs go.
               if (!resend) {
-                const missing = new Set(left);
+                const unproven = new Set<string>();
                 // The new version of a slot does not prove that the CAR has the
                 // old one, so a ZIP of that stays.
                 if (recheck)
@@ -2957,7 +2957,7 @@ export function sharedPublisher(deps: {
                         join(deps.storage.root, archive.location),
                       )
                     )
-                      missing.add(workId);
+                      unproven.add(workId);
                   }, "replaced");
                 // Its attempt can have records of an earlier configuration too.
                 const totalRecords = await catalog.commitNewestCar(
@@ -2975,7 +2975,7 @@ export function sharedPublisher(deps: {
                     changedCount: summary.changedCount - left.size,
                   },
                   now,
-                  missing,
+                  recheck ? unproven : left,
                 );
                 summary = { ...summary, totalRecords };
               }

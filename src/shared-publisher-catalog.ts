@@ -813,6 +813,7 @@ export class SharedPublisherCatalog {
     missing: ReadonlySet<string> = new Set(),
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
+    const before = inherit && this.readAttempt(inherit);
     const attempt: CatalogOp & { kind: "snapshot-attempt" } = {
       kind: "snapshot-attempt",
       meta: { cid: car.cid, ...snapshot },
@@ -853,20 +854,26 @@ export class SharedPublisherCatalog {
         MUTATE_CHUNK_SIZE,
         (r) => r.slot_id,
         (rows) => {
-          // The first newest CAR has the published records from its base. Later
-          // ones cannot tell that of an output that was missing then.
-          for (const row of rows) {
-            for (const id of [row.work_id, !inherit && row.published_work_id])
-              if (id && !missing.has(id)) take.run(id);
-            if (!missing.size) continue;
-            // Listed here, because after a crash only this knows what is
-            // missing. The rest of the list comes from the CAR before.
+          for (const { slot_id, work_id, published_work_id } of rows) {
+            const deferred = work_id !== null && missing.has(work_id);
+            const isNew = work_id && !deferred && take.run(work_id).changes > 0;
+            // The first newest CAR has the published records from its base.
+            // Later ones cannot tell that of an output that was missing then.
+            if (
+              !inherit &&
+              published_work_id &&
+              !missing.has(published_work_id)
+            )
+              take.run(published_work_id);
+            // The rest of the list is that of the CAR before.
             const listed =
-              row.work_id && missing.has(row.work_id)
-                ? !inherit && row.published_work_id
-                : row.work_id;
-            if (listed) list.run(car.cid, row.slot_id, listed);
-            attempt.afterSlot = row.slot_id;
+              isNew || !before
+                ? deferred
+                  ? published_work_id
+                  : work_id
+                : null;
+            if (listed) list.run(car.cid, slot_id, listed);
+            attempt.afterSlot = slot_id;
           }
         },
       );

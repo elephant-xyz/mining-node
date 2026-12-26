@@ -1919,6 +1919,16 @@ test("a checked CAR replaces its ZIPs before the upload, and a failed upload sen
 const inParts = (cfg: object, bytes: number) =>
   Object.assign(cfg, { buildInputGB: bytes / 1e9 });
 
+/** The outputs that the record list of a CAR names. */
+const listedIn = (db: DatabaseSync, cid: string) =>
+  db
+    .prepare(
+      "SELECT archive_sha256 AS sha FROM attempt_slots JOIN works USING (work_id) WHERE cid = ?",
+    )
+    .all(cid)
+    .map(({ sha }) => sha)
+    .sort();
+
 /** Runs as the fleet does: again right after a part. */
 const allParts = async (run: () => Promise<SharedPublisherStatus>) => {
   let s = await run();
@@ -2064,15 +2074,31 @@ test("the record list of a part names what is in it, also after a crash and with
   const records = ["100=two", "200=x"];
   assert.equal(await readCar(dir, cid), records.join());
   assert.equal(slotCount, 2);
-  const listed = db
-    .prepare(
-      "SELECT archive_sha256 AS sha FROM attempt_slots JOIN works USING (work_id) WHERE cid = ?",
-    )
-    .all(cid);
-  assert.deepEqual(
-    listed.map(({ sha }) => sha).sort(),
-    records.map(sha256).sort(),
-  );
+  assert.deepEqual(listedIn(db, cid), records.map(sha256).sort());
+});
+
+test("the record list keeps the version that a CAR has if a new configuration no longer makes it", async (t) => {
+  const { seed, run, repin, report, dir, atlas, network } =
+    await makePublisher(t);
+  await seed("100", "100=old");
+  atlas.setPrStatus((await run()).pending!.pr, "merged");
+  await run();
+  await seed("100", "100=new");
+  network.offline = true;
+  assert.match((await run()).error!, /offline/);
+  network.offline = false;
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  t.after(() => db.close());
+  // It never went out, so its records go out with the next one.
+  db.exec("UPDATE newest_car SET upload_started = 0");
+  report.transforms = { rewritten: { dataset: "parcels" } };
+  report.publications = { County: ["rewritten"] };
+  await repin(COMMIT_B, ["parcel_identifier"]);
+  await seed("300", "300=third", undefined, "rewritten");
+  const { cid } = (await run()).pending!;
+  const records = ["100=new", "300=third"];
+  assert.equal(await readCar(dir, cid), records.join());
+  assert.deepEqual(listedIn(db, cid), records.map(sha256).sort());
 });
 
 test("adopted records go into the first part together", async (t) => {
