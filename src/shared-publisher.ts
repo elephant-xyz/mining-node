@@ -3017,7 +3017,9 @@ export function sharedPublisher(deps: {
         return openCatalog(expectedProgress(s), (catalog) =>
           build(catalog)
             .catch((e) => {
-              throw newestBuild ? new StoppedAfterBuild(e, newestBuild) : e;
+              throw newestBuild && !deps.stopping?.aborted
+                ? new StoppedAfterBuild(e, newestBuild)
+                : e;
             })
             .finally(() =>
               rm(rebuiltDir, { recursive: true, force: true }).catch(() => {}),
