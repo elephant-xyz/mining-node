@@ -1208,7 +1208,7 @@ async function seedAdoptedPublishRuns(o: {
           publishedAt: o.adoptedAt,
         }
       : undefined;
-    catalog.saveLegacyAdoption({
+    await catalog.saveLegacyAdoption({
       adoption: {
         checked: true,
         adopted: {
@@ -1226,11 +1226,11 @@ async function seedAdoptedPublishRuns(o: {
       const builds = catalog.carBuilds(
         JSON.stringify(["elephant-xyz/atlas", `${o.fips}~${o.group}`, ["id"]]),
       );
-      builds.record(last.cid, last.snapshotHash, true);
-      builds.finish(last);
+      await builds.record(last.cid, last.snapshotHash, true);
+      await builds.finish(last);
     }
   } finally {
-    catalog.close();
+    await catalog.close();
   }
   return { legacyWork, sharedWork };
 }
@@ -1710,16 +1710,14 @@ test("cleans adopted publish-runs after legacy-validated compaction and matches 
       published: ["2026-01-01-0001.zip"],
     });
   await rm(join(uncompactedShared, "legacy-validated", "2026-01-01-0001.zip"));
-  const catalog = (await SharedPublisherCatalog.open(uncompactedShared, {
-    createIfMissing: false,
-  }))!;
+  const catalog = (await SharedPublisherCatalog.open(uncompactedShared))!;
   try {
     const builds = catalog.carBuilds(
       JSON.stringify(["elephant-xyz/atlas", "12031~mortgage", ["id"]]),
     );
-    builds.record("bafyopen", "snap-open", true);
+    await builds.record("bafyopen", "snap-open", true);
   } finally {
-    catalog.close();
+    await catalog.close();
   }
   const res2 = await collectGarbage({
     root: root2,
@@ -1756,7 +1754,7 @@ test("cleans adopted publish-runs once a merged CAR replaced their copies, not b
         NOW,
       );
     } finally {
-      catalog.close();
+      await catalog.close();
     }
     await rm(join(sharedWork, "legacy-validated", name));
     const res = await collectGarbage({
@@ -1830,7 +1828,7 @@ async function seedAdoptedMortgagePublish(o: {
     createIfMissing: true,
   }))!;
   try {
-    catalog.saveLegacyAdoption({
+    await catalog.saveLegacyAdoption({
       adoption: {
         checked: true,
         adopted: {
@@ -1843,7 +1841,7 @@ async function seedAdoptedMortgagePublish(o: {
       publishedLegacyNames: Object.keys(o.loans).map((k) => `${k}.zip`),
     });
   } finally {
-    catalog.close();
+    await catalog.close();
   }
   return { legacyWork, sharedWork };
 }

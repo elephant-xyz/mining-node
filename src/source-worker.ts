@@ -65,7 +65,16 @@ import { localCliFailure, short } from "./mortgage-publish.ts";
 import { day, schedule, type Window } from "./schedule.ts";
 
 export type { SharedCounty } from "./fetch-record.ts";
-type Retry = { date: string; run: string; due: number; attempt: number };
+type Retry = {
+  date: string;
+  run: string;
+  due: number;
+  attempt: number;
+  /** When its last turn ended. */
+  triedAt?: number;
+  /** Its last turn closed the gate of the site. */
+  held?: boolean;
+};
 
 export type SourceWorkerStatus = {
   sourceId?: string;
@@ -109,12 +118,19 @@ export type SourceProgress = SourceWorkerStatus & {
   relisting?: boolean;
 };
 
-/** Puts the newest day first, and days before `through` aside. */
+/**
+ * Puts the newest day first, and days before `through` aside. While a day
+ * closes the gate of the site, all take turns: the one tried longest ago first.
+ */
 function sortRetries(p: SourceProgress, through = ""): SourceProgress {
   const old = (r: Retry) => r.date < through && r.run.includes("-backfill-");
   // An older release that replays a turn saves the two apart.
-  const all = [...(p.retries ?? []), ...(p.parked ?? [])].sort((a, b) =>
-    b.date.localeCompare(a.date),
+  const all = [...(p.retries ?? []), ...(p.parked ?? [])];
+  const turns = all.some((r) => r.held && !old(r));
+  all.sort(
+    (a, b) =>
+      (turns ? (a.triedAt ?? 0) - (b.triedAt ?? 0) : 0) ||
+      b.date.localeCompare(a.date),
   );
   const parked = all.filter(old);
   const retries = all.filter((r) => !old(r));
@@ -131,6 +147,8 @@ type Outcome = {
   stopped?: SiteStop;
 };
 
+const askedSite = (one: FetchResult) =>
+  one.outcome !== "stopped" || !one.stopped.unasked;
 type Listing = { listed: boolean; stopped?: SiteStop };
 
 const LIST_CHUNK = 1000;
@@ -437,7 +455,7 @@ export function sourceWorker(
           async () =>
             countyMigrated(deps.root, plan.fips) &&
             // Nor may a call do anything that carries an old plan.
-            isCurrentVersion(deps.db(plan.fips), configCommit),
+            isCurrentVersion(deps.db(plan.fips), plan),
         ))
       )
         return;
@@ -571,10 +589,8 @@ export function sourceWorker(
       const fetchRows = async (runId: string): Promise<Outcome> => {
         const run = { sourceId, configCommit, runId };
         const catchingUp = runId === CATCH_UP_RUN;
-        const picked = await step("pick", () => ({
-          // Keeps each start apart from an earlier one of the same row.
-          turn: crypto.randomUUID(),
-          rows: deps
+        const picked = await step("pick", () => {
+          const next = deps
             .db(plan.fips)
             .select({
               index: requests.recordIndex,
@@ -589,17 +605,30 @@ export function sourceWorker(
             )
             .orderBy(requests.nextRetryAt, requests.recordIndex)
             .limit(resolved.batchSize ?? TURN_ROWS)
-            .all()
-            .flatMap(({ index, due }) => ((due ?? 0) <= now ? index : [])),
-        }));
+            .all();
+          // New rows go alone. A site can hold the source at each failed row,
+          // and the run is only left for the next one once all were tried.
+          const fresh = catchingUp
+            ? []
+            : next.filter(({ due }) => due === null);
+          const rows = fresh.length
+            ? fresh
+            : next.filter(({ due }) => (due ?? 0) <= now);
+          return {
+            // Keeps each start apart from an earlier one of the same row.
+            turn: crypto.randomUUID(),
+            rows: rows.map(({ index }) => index),
+          };
+        });
         const waiting = picked.rows;
         let fetched = 0;
         let stopped: SiteStop | undefined;
+        let asked = false;
         let halted: string | undefined;
         if (batched) {
           if (waiting.length && !(await deps.paused(ctx))) {
             const signal = ctx.request().attemptCompletedSignal;
-            ({ fetched, stopped, halted } = await ctx.run(
+            ({ fetched, stopped, asked, halted } = await ctx.run(
               "fetch-batch",
               async () => {
                 const began = Date.now();
@@ -612,6 +641,7 @@ export function sourceWorker(
                 const atSite = new Set<number>();
                 let done = 0;
                 let batchStopped: SiteStop | undefined;
+                let batchAsked = false;
                 let batchHalted: string | undefined;
                 const fill = () => {
                   if (
@@ -649,6 +679,7 @@ export function sourceWorker(
                 const settle = (one: FetchResult) => {
                   active.delete(one.recordIndex);
                   atSite.delete(one.recordIndex);
+                  batchAsked ||= askedSite(one);
                   if (one.outcome === "fetched") done++;
                   else if (one.outcome === "halted") batchHalted = one.error;
                   else if (
@@ -664,6 +695,7 @@ export function sourceWorker(
                 return {
                   fetched: done,
                   stopped: batchStopped,
+                  asked: batchAsked,
                   halted: batchHalted,
                 };
               },
@@ -694,6 +726,7 @@ export function sourceWorker(
             if (!active.size) break;
             const one = await firstOf([...active.values()]);
             active.delete(one.recordIndex);
+            asked ||= askedSite(one);
             if (one.outcome === "fetched") {
               fetched++;
               if (!catchingUp) s.prepared = (s.prepared ?? 0) + 1;
@@ -720,6 +753,8 @@ export function sourceWorker(
         }
         if (halted)
           throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
+        // An older release journaled the batch without `asked`.
+        if (asked !== false) delete stopped?.unasked;
         if (catchingUp) return { more: false, retryOnly: false, stopped };
         // A list can have more than a million rows left.
         const left = await step("left", async () => {
@@ -783,6 +818,19 @@ export function sourceWorker(
         delete s.proxyFailures;
         delete s.proxyRoute;
         if (run.stopped) {
+          if (run.stopped.unasked) {
+            isRetry = undefined;
+            // The turn before can have closed the gate with its last request.
+            const tried = (r?: Retry) => r?.triedAt ?? 0;
+            const last = retries.reduce<Retry | undefined>(
+              (a, b) => (tried(b) > tried(a) ? b : a),
+              undefined,
+            );
+            if (last) last.held = true;
+          } else if (retry) {
+            retry.triedAt = end;
+            retry.held = true;
+          }
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
@@ -795,6 +843,7 @@ export function sourceWorker(
             date,
             run: runId,
             attempt: run.retryOnly ? attempt + 1 : 0,
+            triedAt: end,
             // Rows carry their own back-off; a failed listing has none.
             due: run.retryOnly
               ? (run.due ?? end + Math.min(86400000, retryMs * 2 ** attempt))

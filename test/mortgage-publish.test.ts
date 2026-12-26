@@ -1130,6 +1130,134 @@ test("the legacy operator endpoint cannot publish a CLI county", async (t) => {
   );
 });
 
+test("a proposal in conflict is put on the current page, unless its own group changed there", async () => {
+  const path = "counties/GA/henry.json";
+  const page = (groups: Record<string, string>) => ({
+    county: "henry",
+    state: "GA",
+    fips: "13151",
+    groups: Object.fromEntries(
+      Object.entries(groups).map(([group, cid]) => [
+        group,
+        { cid, schema: "s", tables: "t" },
+      ]),
+    ),
+  });
+  const pages: Record<string, unknown> = {
+    parent: page({}),
+    head: page({ tax: "ours" }),
+  };
+  const pull = {
+    number: 7,
+    html_url: "https://github.com/o/atlas/pull/7",
+    state: "open",
+    mergeable: false as boolean | null,
+    draft: false,
+    title: "GA/henry: tax group",
+    body: "Tax",
+    head: {
+      sha: "head",
+      ref: "mining-node/tax-ga-henry",
+      repo: { full_name: "o/atlas" },
+    },
+    base: { ref: "main" },
+  };
+  let written: unknown[] = [];
+  let branch = "head";
+  const send = (async (url: string, init: RequestInit = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const [, repo, at] = /^\/repos\/(\w+\/atlas)(.*)$/.exec(pathname)!;
+    if (init.method) {
+      assert.equal(repo, pull.head.repo.full_name);
+      written.push([init.method, at, JSON.parse(String(init.body))]);
+      return Response.json({ sha: "new" });
+    }
+    const file = pages[searchParams.get("ref")!];
+    const content = Buffer.from(JSON.stringify(file ?? 0)).toString("base64");
+    const answers: Record<string, unknown> = {
+      "/pulls/7": pull,
+      "/git/commits/head": { parents: [{ sha: "parent" }] },
+      "/git/commits/now": { tree: { sha: "tree" } },
+      "/git/ref/heads/main": { object: { sha: "now" } },
+      ["/git/ref/heads/" + pull.head.ref]: { object: { sha: branch } },
+      ["/contents/" + path]: file && { content },
+    };
+    assert.ok(at in answers, at);
+    return Response.json(answers[at] ?? {}, {
+      status: answers[at] ? 200 : 404,
+    });
+  }) as typeof fetch;
+  let verify = async (_listed?: string) => {};
+  const refresh = async (now: unknown, cid = "ours") => {
+    pages.now = now;
+    written = [];
+    await githubAtlas("token", send).refresh!({
+      repo: "o/atlas",
+      url: pull.html_url,
+      path,
+      group: "tax",
+      cid,
+      verify: (listed) => verify(listed),
+    });
+    // oxlint-disable-next-line typescript/no-explicit-any -- bodies of many shapes
+    return written as [string, string, any][];
+  };
+
+  const writes = await refresh({
+    ...page({ county: "sibling" }),
+    fips: "corrected",
+  });
+  assert.deepEqual(
+    writes.map(([method, at]) => method + " " + at),
+    [
+      "POST /git/trees",
+      "POST /git/commits",
+      "PATCH /git/refs/heads/mining-node/tax-ga-henry",
+    ],
+  );
+  assert.deepEqual(JSON.parse(writes[0][2].tree[0].content), {
+    ...page({ county: "sibling", tax: "ours" }),
+    fips: "corrected",
+  });
+  assert.deepEqual(writes[1][2].parents, ["now"]);
+  assert.deepEqual(writes[2][2], { sha: "new", force: true });
+  pull.head.repo.full_name = "fork/atlas";
+  assert.equal((await refresh(page({ county: "sibling" }))).length, 3);
+
+  // The group is new to the page, so any version there is somebody else's.
+  assert.deepEqual(await refresh(page({ tax: "somebody else's" })), []);
+  assert.deepEqual(await refresh(page({ county: "sibling" }), "other"), []);
+  // The page was removed: its other groups must not come back.
+  pages.parent = page({ county: "sibling" });
+  pages.head = page({ county: "sibling", tax: "ours" });
+  assert.deepEqual(await refresh(undefined), []);
+  // This node may no longer replace the group.
+  pages.parent = page({ tax: "foreign" });
+  pages.head = page({ tax: "ours" });
+  verify = async (listed) => {
+    throw Error("must not replace " + listed);
+  };
+  await assert.rejects(refresh(page({ tax: "foreign" })), /replace foreign/);
+  assert.deepEqual(written, []);
+  verify = async () => {};
+  pages.parent = page({});
+  // Somebody pushed meanwhile.
+  branch = "newer";
+  assert.ok(
+    (await refresh(page({ county: "sibling" }))).every(([m]) => m === "POST"),
+  );
+  branch = "head";
+  const open = { state: "open", mergeable: false, draft: false };
+  for (const change of [
+    { mergeable: null },
+    { draft: true },
+    { state: "closed" },
+  ]) {
+    Object.assign(pull, open, change);
+    assert.deepEqual(await refresh(page({ county: "sibling" })), []);
+  }
+});
+
 test("Atlas verification creates an isolated draft and never writes an existing branch", async () => {
   const branch =
     "mining-node-e2e/check-49/mining-node/property_improvement-ca-sacramento";

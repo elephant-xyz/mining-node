@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -34,6 +35,7 @@ import {
 } from "../src/shared-publisher.ts";
 import { SharedPublisherCatalog } from "../src/shared-publisher-catalog.ts";
 import {
+  moveRowsNext,
   addUnplanned,
   cliFlag,
   COMMIT_A,
@@ -253,6 +255,19 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
   assert.equal((await tick(h, pubKey, 3480000)).stage, "unchanged");
   assert.equal(atlasObj.statusCalls, statusCallsBeforeIdle + 1);
   assert.equal(atlasObj.proposals.length, 1);
+  // The page can have changed meanwhile, and nothing new would propose again.
+  const [{ cid, mayReplaceForeign, ...refreshed }, ...rest] =
+    atlasObj.refreshed;
+  assert.deepEqual(refreshed, {
+    repo: "elephant-xyz/atlas",
+    url: "https://github.com/elephant-xyz/atlas/pull/1",
+    path: "counties/AZ/pinal.json",
+    group: "sales_history",
+    mayAdd: "yes",
+  });
+  assert.ok(atlasObj.proposals[0].content.includes(String(cid)));
+  assert.match(String(mayReplaceForeign), /replaceGroups does not name/);
+  assert.equal(rest.length, 0);
 
   // Close PR #1 -> next due run re-proposes PR #2.
   atlasObj.setPrStatus(
@@ -427,7 +442,7 @@ test("an adopted record is left out once its named newer version is published, a
   // If the group gets an identity, no old version is merged as a new one.
   const catalog = (await SharedPublisherCatalog.open(work))!;
   assert.equal(await catalog.changedInputs(), 0);
-  catalog.close();
+  await catalog.close();
   // A mistake can be corrected: the old ZIPs are still there.
   await name({ ...all, "old-3.zip": "o-rejected" });
   assert.deepEqual(await publish(), ["old-3", "parcel-1", "parcel-2"]);
@@ -1167,6 +1182,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     again: false,
   });
 
+  moveRowsNext(root, "04021");
   activePlanReport = pinalPlanReport(COMMIT_B);
   cfg = cfgAt(2);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
@@ -1224,6 +1240,7 @@ test("replaces slots with unchanged counts, ignores late old-pin outputs, retain
     sourceId: "assessor",
     again: false,
   });
+  moveRowsNext(root, "04021");
   activePlanReport = pinalPlanReport(COMMIT_A);
   cfg = cfgAt(3);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 3);
@@ -1341,6 +1358,7 @@ test("preserves unsuperseded open pending and published records across repins wh
     sourceId: "assessor",
     again: false,
   });
+  moveRowsNext(root, "04021");
   activePlanReport = pinalPlanReport(COMMIT_B);
   cfg = cfgAt(2);
   await writeOwner(join(root, "progress", "owners", "pinal.json"), "studio", 2);
@@ -1840,6 +1858,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
       sourceId: "assessor",
       again: false,
     });
+    moveRowsNext(root, "04021");
     activePlanReport = pinalPlanReport(COMMIT_B);
     cfg = cfgAt(2);
     await writeOwner(
@@ -1935,6 +1954,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
       sourceId: "assessor",
       again: false,
     });
+    moveRowsNext(root, "04021");
     activePlanReport = pinalPlanReport(COMMIT_B);
     cfg = cfgAt(2);
     await writeOwner(
@@ -2090,6 +2110,7 @@ test("reconciles lost proposal updates across repins, handles concurrent merge/c
       sourceId: "assessor",
       again: false,
     });
+    moveRowsNext(root, "04021");
     activePlanReport = pinalPlanReport(COMMIT_B);
     cfg = cfgAt(2);
     await writeOwner(
@@ -2897,7 +2918,7 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
   let maxActiveBuilds = 0;
   const gates: (() => void)[] = [];
   const waitForBuilds = async (count: number) => {
-    for (let i = 0; i < 100 && gates.length < count; i++) await wait(10);
+    for (let i = 0; i < 1000 && gates.length < count; i++) await wait(10);
     assert.equal(gates.length, count, `expected ${count} builds in flight`);
   };
   const releaseAll = () => {
@@ -3001,6 +3022,23 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
 
   const cappedRuns = runAll(keys.slice(0, 4));
   await waitForBuilds(2);
+  // The other two still read their outputs, and need their locks for that.
+  const stageOf = (key: string) =>
+    (
+      h.stores.get("SharedPublisher::" + key)?.get("status") as
+        | SharedPublisherStatus
+        | undefined
+    )?.stage;
+  const lockOf = (g: string) =>
+    join(root, "publish-shared", "04021", groupKey(g), ".lock");
+  for (
+    let i = 0;
+    i < 1000 &&
+    (keys.slice(0, 4).some((key) => stageOf(key) !== "building") ||
+      groups.slice(0, 4).filter((g) => existsSync(lockOf(g))).length !== 2);
+    i++
+  )
+    await wait(10);
   await wait(30);
   assert.equal(maxActiveBuilds, 2);
 
@@ -3142,7 +3180,7 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
   for (let n = 0; n < 300 && (built < groups.length || !deleting); n++) {
     h.advanceClock(60_000);
     await pass();
-    await wait(10);
+    await wait(50);
   }
   assert.equal(built, groups.length);
   assert.deepEqual(uploads, []);

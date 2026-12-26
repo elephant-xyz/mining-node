@@ -23,6 +23,7 @@ import {
   transformConsumerId,
   transformOutputKey,
 } from "../src/input-state.ts";
+import type { CountyPlan } from "../src/county-plan.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import type { TransformNonProducingOutcome } from "../src/dataset-dispatch.ts";
 import type {
@@ -51,6 +52,7 @@ import {
   tmpRoot,
   validateOk,
   type HarnessHooks,
+  writeOwner,
 } from "./shared-input-harness.ts";
 
 type Step = typeof steps.$inferInsert;
@@ -138,7 +140,7 @@ async function countyOnB(
     listPath,
     ["parcel_id", ...(missing.length ? missing : ["done"]), ""].join("\n"),
   );
-  const { h, c, cfg, runtime } = await setupSharedNode(
+  const { h, c, cfg, runtime, ownerFile } = await setupSharedNode(
     root,
     joined ? "hillsborough" : "pinal",
     {
@@ -240,6 +242,23 @@ async function countyOnB(
     during,
     answers,
     run,
+    /** What the fleet does when only scripts changed. */
+    async newScripts(commit: string) {
+      active.plan = pinalPlan(commit);
+      h.advanceClock(25 * HOUR);
+      const generation = cfg.counties.pinal.generation + 1;
+      cfg.counties.pinal = { ...cfg.counties.pinal, generation };
+      await writeOwner(ownerFile, "studio", generation);
+      await h.invoke("HarvestFleet", "studio", "reconcile");
+      active.plan = (await h.invoke<{ plan: CountyPlan }>(
+        "HarvestFleet",
+        "studio",
+        "pinnedPlan",
+        "pinal",
+      ))!.plan;
+      c.generation = generation;
+      return { generation, configCommit: commit };
+    },
     preview: (extra: Record<string, unknown>) =>
       ask<RedoPreview>("preview", extra),
     start: (extra: Record<string, unknown>) => ask<RedoResult>("start", extra),
@@ -791,6 +810,43 @@ test("a config change halfway: what is left runs with the new version, what is r
   assert.equal(n.step(redone, "tax").madeCommit, COMMIT_B);
   assert.equal(n.step(redone, "county").madeCommit, COMMIT_A);
   assert.equal(n.step(open, "tax").madeCommit, null);
+});
+
+test("finished records are made and downloaded again with new scripts, though the rows stay under their version", async (t) => {
+  const n = await countyOnB(t);
+  const one = n.parcel("one", { commit: COMMIT_B });
+  const two = n.parcel("two", { commit: COMMIT_B, cleaned: true });
+  await adoptConfig(n.db, n.active.plan);
+  const now = await n.newScripts(COMMIT_C);
+  assert.deepEqual(
+    [n.active.plan.configCommit, n.active.plan.scriptsCommit],
+    [COMMIT_B, COMMIT_C],
+  );
+  await assert.rejects(
+    n.preview({ ...now, transform: "tax", configCommit: COMMIT_B }),
+    rejectsWith(409, /active config version is c+, not b+/),
+  );
+  const { records: found, downloads } = await n.preview({
+    ...now,
+    transform: "tax",
+  });
+  assert.deepEqual([found, downloads], [2, 1]);
+
+  await n.start({ ...now, transform: "tax" });
+  assert.deepEqual(await n.download(), ["two"]);
+  assert.deepEqual(await n.run(), ["one: tax", "two from download 1: tax"]);
+
+  assert.deepEqual(
+    n.outputs().map((o) => [o.configCommit, o.listedUnder, o.position]),
+    [0, 1].map((position) => [COMMIT_C, COMMIT_B, position]),
+  );
+  for (const id of [one, two]) {
+    const { madeCommit, configCommit } = n.step(id, "tax");
+    assert.deepEqual([madeCommit, configCommit], [COMMIT_C, COMMIT_B]);
+    assert.equal(n.step(id, "county").madeCommit, COMMIT_B);
+  }
+  assert.equal(n.record(two).fetchedCommit, COMMIT_C);
+  assert.equal((await n.preview({ ...now, transform: "tax" })).records, 0);
 });
 
 test("a start while the county switches to another config version says so", async (t) => {

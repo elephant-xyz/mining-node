@@ -40,9 +40,11 @@ import {
 
 const restateBin = process.env.RESTATE_SERVER;
 const PARCELS = 40;
+/** So many transforms run freely under the first version. */
+const FREE = 20;
 
 test(
-  "on real Restate, configuration changes in mid-run repeat nothing and lower no count",
+  "on real Restate, new scripts and a new plan in mid-run repeat nothing and lower no count",
   { skip: !restateBin, timeout: 600000 },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "config-change-restate-"));
@@ -58,6 +60,7 @@ test(
     const plan = pinalPlanReport(COMMIT_A);
     const fetched: string[] = [];
     const transformed: string[] = [];
+    const changed = Promise.withResolvers<void>();
     const publishing = fakePublishCli(plan);
     const cli: Cli = async (args, timeout, env) => {
       if (args.includes("--plan"))
@@ -73,8 +76,10 @@ test(
       const transform = cliFlag(args, "--transform");
       const input = cliFlag(args, "--input-zip");
       const commit = env!.ELEPHANT_CLI_CONFIGURATIONS_REF!;
-      transformed.push(`${transform} ${commit}`);
+      const nth = transformed.push(`${transform} ${commit}`);
       await wait(150);
+      // The change must come in mid-run, however long the first publish takes.
+      if (commit === COMMIT_A && nth > FREE) await changed.promise;
       await writeFile(cliFlag(args, "--output-zip"), `${transform} ${input}`);
       return fakeTransformReport({
         transform,
@@ -200,7 +205,9 @@ test(
     );
     await publish();
     await adopt(COMMIT_B);
-    await until("the rest", () => completed("property", COMMIT_B) === PARCELS);
+    changed.resolve();
+    // Only the scripts changed, so the rows stay under their version.
+    await until("the rest", () => completed("property", COMMIT_A) === PARCELS);
 
     // Work that was under way was either kept or left to the new version.
     assert.deepEqual(
@@ -224,7 +231,7 @@ test(
     );
     assert.ok(made[0].outputs >= 15);
     const second = await publish();
-    assert.equal(second.activePin, COMMIT_B);
+    assert.equal(second.activePin, COMMIT_A);
     assert.equal(second.counts.activeSlots, PARCELS);
     await until(
       "the ZIPs to be deleted",

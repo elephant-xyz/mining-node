@@ -160,7 +160,8 @@ type CatalogOp =
     }
   | {
       kind: "snapshot-attempt";
-      meta: AttemptMeta;
+      /** Without a count, that of the listed records is taken. */
+      meta: Omit<AttemptMeta, "slotCount"> & { slotCount: number | null };
       createdAt: number;
       /** The attempt whose records are in this CAR too. */
       inherit?: string;
@@ -354,13 +355,114 @@ function parseWork(row: WorkRow): CatalogWork {
   return work;
 }
 
+/**
+ * All that writes. On the main thread these methods hand their work to a
+ * thread that the open catalog has for itself: each commit waits for the disk,
+ * and moving the log into the file takes seconds. Arguments and results are
+ * copied.
+ */
+const WRITES = [
+  "clearAttempts",
+  "clearReplaced",
+  "commitNewestCar",
+  "finishBuild",
+  "ingestPage",
+  "insertCid",
+  "recordBuild",
+  "recoverPendingOp",
+  "retiredZips",
+  "saveLegacyAdoption",
+  "startOp",
+  "startUpload",
+] as const;
+
+type WriteCall = {
+  work: string;
+  method: (typeof WRITES)[number] | "close";
+  args: unknown[];
+};
+type WriteReply = { result?: unknown; error?: Error; blocked?: boolean };
+
+// A publish pass opens the catalog about ten times, and a new thread takes up
+// to a second on a busy machine. So two of them stay, with about 90 MiB each.
+const IDLE_WRITERS = 2;
+const idleWriters: ReturnType<typeof startWriter>[] = [];
+
+/** A thread that answers one message at a time. */
+function startWriter() {
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { catalogWriter: true },
+  });
+  let asked: PromiseWithResolvers<WriteReply> | undefined;
+  let stopped: Error | undefined;
+  let cause: unknown;
+  worker.on("message", (reply: WriteReply) => asked?.resolve(reply));
+  worker.on("error", (e) => (cause = e));
+  worker.on("exit", () => {
+    stopped = Error("The catalog thread stopped", { cause });
+    const idle = idleWriters.indexOf(writer);
+    if (idle >= 0) idleWriters.splice(idle, 1);
+    asked?.reject(stopped);
+  });
+  const writer = {
+    worker,
+    /** `null` ends the thread, which is no answer: it always rejects. */
+    async ask(message: WriteCall | null) {
+      if (stopped) throw stopped;
+      worker.ref();
+      try {
+        worker.postMessage(message);
+        asked = Promise.withResolvers();
+        return await asked.promise;
+      } finally {
+        asked = undefined;
+        worker.unref();
+      }
+    },
+  };
+  return writer;
+}
+
+/**
+ * One caller at a time, as before: it holds the lock of the work directory and
+ * waits for each write, so the two connections never write at the same time.
+ */
 export class SharedPublisherCatalog {
+  private readonly work: string;
   private readonly db: DatabaseSync;
   private readonly newer: Record<string, string>;
+  private thread?: ReturnType<typeof startWriter>;
+  private writing?: Promise<WriteReply>;
 
-  private constructor(db: DatabaseSync, newer: Record<string, string>) {
+  private constructor(
+    work: string,
+    db: DatabaseSync,
+    newer: Record<string, string>,
+  ) {
+    this.work = work;
     this.db = db;
     this.newer = newer;
+    if (isMainThread)
+      for (const method of WRITES)
+        Object.assign(this, {
+          [method]: (...args: unknown[]) => this.inThread(method, args),
+        });
+  }
+
+  private async inThread(method: WriteCall["method"], args: unknown[]) {
+    // The thread's next message would answer both.
+    if (this.writing) throw Error("The catalog is still writing");
+    // Its thread may work for another catalog by now.
+    if (!this.db.isOpen) throw Error("The catalog is closed");
+    this.thread ??= idleWriters.pop() ?? startWriter();
+    this.writing = this.thread.ask({ work: this.work, method, args });
+    try {
+      const { result, error, blocked } = await this.writing;
+      if (error) throw blocked ? new Blocked(error.message) : error;
+      return result;
+    } finally {
+      this.writing = undefined;
+    }
   }
 
   static async open(
@@ -400,7 +502,12 @@ export class SharedPublisherCatalog {
 
     let db: DatabaseSync | undefined;
     try {
-      db = new DatabaseSync(dbPath, { timeout: 5000 });
+      // Closing last moves the log into the file, so a reader on the main
+      // thread must not be able to.
+      db = new DatabaseSync(dbPath, {
+        timeout: 5000,
+        readOnly: isMainThread && !createIfMissing,
+      });
       const initSchema = () => {
         db!.exec("BEGIN IMMEDIATE;");
         try {
@@ -419,7 +526,7 @@ export class SharedPublisherCatalog {
 
       // Restate remembers what was committed here, so a power cut must not
       // undo it. A publish pass commits rarely enough for full syncs. A reader
-      // needs them too: closing last, it moves the log into the file.
+      // needs them too, if it may move the log.
       db.exec(createIfMissing ? DURABLE + BULK : "PRAGMA fullfsync = ON;");
 
       if (!info || info.size === 0) {
@@ -461,19 +568,30 @@ export class SharedPublisherCatalog {
       wrapSqliteError(e);
     }
 
-    const catalog = new SharedPublisherCatalog(db, options?.newer ?? {});
+    const catalog = new SharedPublisherCatalog(work, db, options?.newer ?? {});
     try {
-      if (createIfMissing) await catalog.recoverPendingOp();
+      if (createIfMissing && catalog.rawMeta().op_json)
+        await catalog.recoverPendingOp();
       if (expected) catalog.verifyExpectedProgress(expected);
     } catch (e) {
-      catalog.close();
+      await catalog.close();
       wrapSqliteError(e);
     }
     return catalog;
   }
 
-  close() {
+  /** The thread closes last, as that moves the log into the file. */
+  async close() {
     this.db.close();
+    const { thread, work } = this;
+    if (!thread) return;
+    await this.writing?.catch(() => {});
+    try {
+      const { error } = await thread.ask({ work, method: "close", args: [] });
+      if (!error && idleWriters.length < IDLE_WRITERS)
+        return void idleWriters.push(thread);
+    } catch {}
+    await thread.ask(null).catch(() => {});
   }
 
   // A successful identity-aware build is the proof needed to compact its
@@ -507,31 +625,14 @@ export class SharedPublisherCatalog {
         "CAR identity or Atlas destination changed. Restore the original publication settings.",
       );
     return {
-      // Outputs replaced in a CAR may only go if the CAR before had them.
-      record: (
+      record: async (
         cid: string,
         snapshot: string,
         accounted: boolean,
         baseChecked = true,
       ) => {
         if (!scope) throw new Blocked("Missing CAR identity");
-        this.tx(() => {
-          this.db
-            .prepare(
-              `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
-               ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
-            )
-            .run(cid, snapshot, scope, Number(accounted));
-          // Once there is a newest CAR, it lists what may go.
-          if (!baseChecked || this.newestCar()) return;
-          this.db
-            .prepare(
-              `INSERT OR IGNORE INTO replaced_works
-               SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
-               WHERE ${REPLACED}`,
-            )
-            .run(cid);
-        });
+        await this.recordBuild(cid, snapshot, scope, accounted, baseChecked);
       },
       // A full build holds exactly its input snapshot. A build with record
       // keys can also hold records of the CAR it started from.
@@ -556,18 +657,48 @@ export class SharedPublisherCatalog {
             )
             .get(last.cid, last.snapshotHash),
         ),
-      finish: (last: CatalogLastMeta) =>
-        this.db
-          .prepare(
-            "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
-          )
-          .run(last.cid, last.snapshotHash),
+      finish: (last: CatalogLastMeta) => this.finishBuild(last),
       attempts: () =>
         this.db
           .prepare("SELECT cid FROM attempts")
           .all()
           .map((r) => String(r.cid)),
     };
+  }
+
+  private async recordBuild(
+    cid: string,
+    snapshot: string,
+    scope: string,
+    accounted: boolean,
+    baseChecked: boolean,
+  ) {
+    this.tx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO car_builds(cid,snapshot_hash,scope,accounted) VALUES(?,?,?,?)
+           ON CONFLICT DO UPDATE SET accounted = MAX(accounted, excluded.accounted)`,
+        )
+        .run(cid, snapshot, scope, Number(accounted));
+      // Outputs replaced in a CAR may only go if the CAR before had them.
+      // Once there is a newest CAR, it lists what may go.
+      if (!baseChecked || this.newestCar()) return;
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO replaced_works
+           SELECT ?, w.* FROM slots s JOIN works w ON w.work_id = s.published_work_id
+           WHERE ${REPLACED}`,
+        )
+        .run(cid);
+    });
+  }
+
+  private async finishBuild(last: CatalogLastMeta) {
+    this.db
+      .prepare(
+        "UPDATE car_builds SET compacted=1 WHERE cid=? AND snapshot_hash=?",
+      )
+      .run(last.cid, last.snapshotHash);
   }
 
   newestCar(): NewestCar | null {
@@ -597,12 +728,20 @@ export class SharedPublisherCatalog {
   }
 
   // The next CAR takes what the one it starts from lacks. That is the newest
-  // CAR, or before the first of those the published one.
+  // CAR, or before the first of those the published one. A published output is
+  // current again if a new configuration does not make its successor. But if
+  // the newest CAR has that successor, the old one must not replace it.
   private changed() {
     const lacks = (id: string) =>
       `NOT EXISTS (SELECT 1 FROM car_inputs c WHERE c.id = ${id})`;
     return this.newestCar()
-      ? { slot: lacks(CURRENT), legacy: lacks("'legacy/' || name") }
+      ? {
+          slot: `(${lacks(CURRENT)} AND NOT (${CURRENT} = s.published_work_id
+            AND EXISTS (SELECT 1 FROM attempt_slots a
+              WHERE a.cid = (SELECT cid FROM newest_car) AND a.slot_id = s.slot_id
+                AND a.work_id <> s.published_work_id)))`,
+          legacy: lacks("'legacy/' || name"),
+        }
       : {
           slot: `${CURRENT} IS NOT s.published_work_id`,
           legacy: "is_published = 0",
@@ -632,18 +771,61 @@ export class SharedPublisherCatalog {
   }
 
   /**
+   * The outputs that do not fit into `bytes`. Those that came first go in first,
+   * so a later one replaces an earlier one, as between two builds. The order of
+   * adopted records is not known, so all of them go in at once. One input
+   * always fits.
+   */
+  async worksBeyond(
+    bytes: number,
+    mode: "changes" | "effective",
+  ): Promise<ReadonlySet<string>> {
+    const beyond = new Set<string>();
+    if (bytes === Infinity) return beyond;
+    const { slot, legacy } = this.inputsOf(mode);
+    let taken = this.db
+      .prepare(
+        `SELECT TOTAL(bytes) AS bytes FROM legacy_records WHERE ${legacy}`,
+      )
+      .get()!.bytes as number;
+    const works: { id: string; bytes: number; age: number }[] = [];
+    await this.forEachKeysetChunk<(typeof works)[number] & { slot_id: string }>(
+      `SELECT s.slot_id, w.work_id AS id, w.archive_bytes AS bytes, w.rowid AS age
+       FROM slots s JOIN works w ON w.work_id = ${CURRENT}
+       WHERE s.slot_id > ? AND ${slot} ORDER BY s.slot_id LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (row) => row.slot_id,
+      (rows) => {
+        works.push(...rows);
+      },
+    );
+    for (const work of works.sort((a, b) => a.age - b.age)) {
+      if (taken && taken + work.bytes > bytes) beyond.add(work.id);
+      taken += work.bytes;
+    }
+    return beyond;
+  }
+
+  /**
    * Makes a checked CAR on disk the original of all current records, except
-   * the `unproven` ones. From then on their ZIPs may go, and only this lists
-   * what the CAR contains. Returns the number of records in its attempt.
+   * the `missing` ones. From then on their ZIPs may go, and only this lists
+   * what the CAR contains. The ZIPs of the `unproven` ones stay, as the CAR may
+   * lack them. Returns the number of records in its attempt.
    */
   async commitNewestCar(
     car: Omit<NewestCar, "uploadStarted">,
-    snapshot: Omit<AttemptMeta, "cid">,
+    snapshot: Omit<AttemptMeta, "cid" | "slotCount"> & {
+      slotCount: number | null;
+    },
     createdAt: number,
+    missing: ReadonlySet<string> = new Set(),
     unproven: ReadonlySet<string> = new Set(),
   ): Promise<number> {
     const inherit = this.newestCar()?.cid;
-    const attempt: CatalogOp = {
+    const before = inherit && this.readAttempt(inherit);
+    const lacked = inherit ? this.changed().slot : "1";
+    const attempt: CatalogOp & { kind: "snapshot-attempt" } = {
       kind: "snapshot-attempt",
       meta: { cid: car.cid, ...snapshot },
       createdAt,
@@ -668,26 +850,53 @@ export class SharedPublisherCatalog {
       const take = this.db.prepare(
         "INSERT OR IGNORE INTO car_inputs (id) VALUES (?)",
       );
+      const list = this.db.prepare(
+        "INSERT OR REPLACE INTO attempt_slots (cid, slot_id, work_id) VALUES (?, ?, ?)",
+      );
       await this.forEachKeysetChunk<{
         slot_id: string;
         work_id: string | null;
         published_work_id: string | null;
+        lacked: number;
       }>(
-        `SELECT slot_id, published_work_id,
-                COALESCE(staged_work_id, pending_work_id, published_work_id) AS work_id
-         FROM slots WHERE slot_id > ? ORDER BY slot_id LIMIT ?`,
+        `SELECT s.slot_id, s.published_work_id, ${CURRENT} AS work_id,
+                ${lacked} AS lacked
+         FROM slots s WHERE s.slot_id > ? ORDER BY s.slot_id LIMIT ?`,
         "",
         MUTATE_CHUNK_SIZE,
         (r) => r.slot_id,
         (rows) => {
-          for (const row of rows)
-            for (const id of [row.work_id, row.published_work_id])
-              if (id && !unproven.has(id)) take.run(id);
+          for (const { slot_id, work_id, published_work_id, lacked } of rows) {
+            const deferred = work_id !== null && missing.has(work_id);
+            const isNew = work_id && lacked && !deferred;
+            if (isNew) take.run(work_id);
+            // The first newest CAR has the published records from its base.
+            // Later ones cannot tell that of an output that was missing then.
+            if (
+              !inherit &&
+              published_work_id &&
+              !missing.has(published_work_id)
+            )
+              take.run(published_work_id);
+            // The rest of the list is that of the CAR before.
+            const listed =
+              isNew || !before
+                ? deferred
+                  ? published_work_id
+                  : work_id
+                : null;
+            if (listed) list.run(car.cid, slot_id, listed);
+            attempt.afterSlot = slot_id;
+          }
         },
       );
       this.db.exec(
         "INSERT OR IGNORE INTO car_inputs (id) SELECT 'legacy/' || name FROM legacy_records",
       );
+      const keep = this.db.prepare(
+        "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
+      );
+      for (const id of unproven) keep.run(id);
       this.db
         .prepare(
           `INSERT INTO newest_car (id, cid, records, atlas_cid) VALUES (1, ?, ?, ?)
@@ -710,7 +919,7 @@ export class SharedPublisherCatalog {
   }
 
   /** From now until its proposal the newest CAR goes out as it is. */
-  startUpload(cid: string) {
+  async startUpload(cid: string) {
     this.db
       .prepare("UPDATE newest_car SET upload_started = 1 WHERE cid = ?")
       .run(cid);
@@ -726,33 +935,37 @@ export class SharedPublisherCatalog {
     retireLegacy: (name: string, rec: CatalogLegacyRecord) => Promise<void>,
     concurrency = 1,
   ) {
-    const page = this.db.prepare(
-      `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
+    const page = `SELECT c.id, w.*, l.name, l.sha256, l.bytes FROM car_inputs c
        LEFT JOIN works w ON w.work_id = c.id
        LEFT JOIN legacy_records l
          ON l.name = CASE WHEN c.id LIKE 'legacy/%' THEN substr(c.id, 8) END
-       WHERE c.has_zip = 1 LIMIT ?`,
-    );
-    const done = this.db.prepare(
-      "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
-    );
+       WHERE c.has_zip = 1 LIMIT ?`;
     while (true) {
-      const rows = page.all(RETIRE_CHUNK_SIZE) as (WorkRow & {
-        id: string;
-        name: string | null;
-        sha256: string;
-        bytes: number;
-      })[];
+      const rows = await rowsAside<
+        WorkRow & {
+          id: string;
+          name: string | null;
+          sha256: string;
+          bytes: number;
+        }
+      >(this.db, page, [RETIRE_CHUNK_SIZE]);
       if (!rows.length) return;
       await runBounded(rows, concurrency, async (row) => {
         if (row.name) await retireLegacy(row.name, row);
         else if (row.work_id) await retireWork(parseWork(row));
       });
-      this.tx(() => {
-        for (const { id } of rows) done.run(id);
-        this.pruneWorkIds(rows.map((row) => row.id));
-      });
+      await this.retiredZips(rows.map((row) => row.id));
     }
+  }
+
+  private async retiredZips(ids: readonly string[]) {
+    const done = this.db.prepare(
+      "UPDATE car_inputs SET has_zip = 0 WHERE id = ?",
+    );
+    this.tx(() => {
+      for (const id of ids) done.run(id);
+      this.pruneWorkIds(ids);
+    });
   }
 
   private tx<T>(fn: () => T): T {
@@ -779,8 +992,8 @@ export class SharedPublisherCatalog {
 
   /**
    * Reads each page in a thread of its own: from a busy disk that takes long,
-   * and the downloads wait for the main thread. Only this connection sees what
-   * its open transaction has changed.
+   * and the downloads wait for the main thread. The thread that writes reads
+   * them itself: only its connection sees what its transaction has changed.
    */
   private async forEachKeysetChunk<Row>(
     sql: string,
@@ -793,9 +1006,9 @@ export class SharedPublisherCatalog {
     let after = startAfter;
     while (true) {
       const page = [...params, after, chunkSize];
-      const rows = this.db.isTransaction
-        ? (this.db.prepare(sql).all(...page) as Row[])
-        : await rowsAside<Row>(this.db, sql, page);
+      const rows = isMainThread
+        ? await rowsAside<Row>(this.db, sql, page)
+        : (this.db.prepare(sql).all(...page) as Row[]);
       if (!rows.length) break;
       const lastKey = keyOf(rows[rows.length - 1]);
       await onChunk(rows, lastKey);
@@ -987,7 +1200,11 @@ export class SharedPublisherCatalog {
     );
   }
 
-  insertCid(cid: string) {
+  async insertCid(cid: string) {
+    this.addCid(cid);
+  }
+
+  private addCid(cid: string) {
     this.db.prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)").run(cid);
   }
 
@@ -1026,6 +1243,10 @@ export class SharedPublisherCatalog {
       [cid],
     );
     // No proposal is open here, so the other CARs were never merged.
+    if (this.hasRow("SELECT 1 FROM replaced_works")) await this.clearReplaced();
+  }
+
+  private async clearReplaced() {
     this.db.exec("DELETE FROM replaced_works");
   }
 
@@ -1087,12 +1308,20 @@ export class SharedPublisherCatalog {
     });
   }
 
+  // Atlas can name an uploaded CAR at any time. So the others, such as the
+  // parts of a large build, must not push it out.
   private async pruneExcessAttempts() {
     const old = this.db
       .prepare(
-        "SELECT cid FROM attempts ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+        `SELECT cid FROM (
+           SELECT cid, ROW_NUMBER() OVER (
+             PARTITION BY cid IN (SELECT cid FROM cids)
+             ORDER BY created_at DESC, rowid DESC) AS age FROM attempts
+         ) WHERE age > ? AND cid IS NOT ?`,
       )
-      .all(MAX_RETAINED_ATTEMPTS) as { cid: string }[];
+      .all(MAX_RETAINED_ATTEMPTS, this.newestCar()?.cid ?? null) as {
+      cid: string;
+    }[];
     for (const { cid } of old) await this.clearAttempts({ cid });
   }
 
@@ -1260,7 +1489,7 @@ export class SharedPublisherCatalog {
             "UPDATE legacy_records SET is_published = is_pending, is_pending = 0;",
           );
           if (pending) {
-            this.insertCid(pending.cid);
+            this.addCid(pending.cid);
             const last: CatalogLastMeta = {
               pr: op.pr ?? pending.pr,
               cid: pending.cid,
@@ -1321,7 +1550,7 @@ export class SharedPublisherCatalog {
                  is_pending = 0`,
               )
               .run(op.cid);
-            this.insertCid(attempt.cid);
+            this.addCid(attempt.cid);
             const last: CatalogLastMeta = {
               pr: op.pr,
               cid: attempt.cid,
@@ -1461,7 +1690,7 @@ export class SharedPublisherCatalog {
                  END`,
               )
               .run(op.cid);
-            this.insertCid(attempt.cid);
+            this.addCid(attempt.cid);
             const pending: CatalogPendingMeta = {
               pr: op.pr,
               cid: attempt.cid,
@@ -1528,7 +1757,7 @@ export class SharedPublisherCatalog {
           this.db.exec(
             "UPDATE legacy_records SET is_published = 1, is_pending = 0;",
           );
-          this.insertCid(op.cid);
+          this.addCid(op.cid);
           const last: CatalogLastMeta = {
             pr: op.pr,
             cid: op.cid,
@@ -1580,7 +1809,7 @@ export class SharedPublisherCatalog {
     };
   }
 
-  saveLegacyAdoption(input: {
+  async saveLegacyAdoption(input: {
     adoption: CatalogLegacyAdoption;
     legacyRecords?: Record<string, CatalogLegacyRecord>;
     publishedLegacyNames?: readonly string[];
@@ -1608,8 +1837,7 @@ export class SharedPublisherCatalog {
           );
         }
       }
-      if (input.cids)
-        for (const cid of input.cids) if (cid) this.insertCid(cid);
+      if (input.cids) for (const cid of input.cids) if (cid) this.addCid(cid);
       this.db
         .prepare(
           `UPDATE meta
@@ -1633,15 +1861,15 @@ export class SharedPublisherCatalog {
     return this.readMeta();
   }
 
-  ingestPage(input: {
+  async ingestPage(input: {
     pageOffset: number;
     pageLength: number;
     items: readonly { idx: number; slot: CatalogWork }[];
-  }): {
+  }): Promise<{
     nextCursor: number;
     ingestedWorks: number;
     activeSlots: number;
-  } {
+  }> {
     return this.tx(() => {
       const meta = this.rawMeta();
       const already = meta.pin_cursor;
@@ -1961,6 +2189,16 @@ export class SharedPublisherCatalog {
   }
 
   listRetainedWorks(start: number, count: number): CatalogRetainedPage {
+    // One read transaction, so the count belongs to the page.
+    this.db.exec("BEGIN");
+    try {
+      return this.retainedPage(start, count);
+    } finally {
+      this.db.exec("COMMIT");
+    }
+  }
+
+  private retainedPage(start: number, count: number): CatalogRetainedPage {
     const total = this.count("SELECT COUNT(*) AS c FROM works");
     if (start >= total) return { items: [], nextOffset: null, total };
 
@@ -2033,7 +2271,31 @@ if (!isMainThread && workerData?.countMined) {
   try {
     counts = await catalog?.minedCounts();
   } finally {
-    catalog?.close();
+    await catalog?.close();
   }
   parentPort!.postMessage(counts);
+}
+
+if (!isMainThread && workerData?.catalogWriter) {
+  let catalog: SharedPublisherCatalog | undefined;
+  parentPort!.on("message", async (call: WriteCall | null) => {
+    if (!call) {
+      await catalog?.close();
+      return parentPort!.close();
+    }
+    let reply: WriteReply;
+    try {
+      if (call.method === "close") {
+        await catalog?.close();
+        catalog = undefined;
+        return parentPort!.postMessage({});
+      }
+      catalog ??= (await SharedPublisherCatalog.open(call.work))!;
+      const write = catalog[call.method] as (...args: unknown[]) => unknown;
+      reply = { result: await Reflect.apply(write, catalog, call.args) };
+    } catch (e) {
+      reply = { error: e as Error, blocked: e instanceof Blocked };
+    }
+    parentPort!.postMessage(reply);
+  });
 }

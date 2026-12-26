@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { DatabaseSync, StatementSync } from "node:sqlite";
 import { test } from "node:test";
+import { Blocked } from "../src/mortgage-publish.ts";
 import {
   catalogDbPath,
   SharedPublisherCatalog,
@@ -93,7 +94,7 @@ test(
     const catalog = (await SharedPublisherCatalog.open(work))!;
     t.after(() => catalog.close());
 
-    catalog.saveLegacyAdoption({ adoption: { checked: true } });
+    await catalog.saveLegacyAdoption({ adoption: { checked: true } });
     await catalog.switchPin(COMMIT_A);
 
     const pageCpuMs: number[] = [];
@@ -103,7 +104,7 @@ test(
         slot: makeSyntheticWork(offset + i, COMMIT_A, 1),
       }));
       const cpu0 = process.cpuUsage();
-      const res = catalog.ingestPage({
+      const res = await catalog.ingestPage({
         pageOffset: offset,
         pageLength: PAGE,
         items,
@@ -116,7 +117,7 @@ test(
     }
 
     // Re-ingesting an already-ingested page is strictly idempotent.
-    const replay = catalog.ingestPage({
+    const replay = await catalog.ingestPage({
       pageOffset: 0,
       pageLength: PAGE,
       items: Array.from({ length: PAGE }, (_, i) => ({
@@ -204,7 +205,7 @@ test(
         idx: offset + i,
         slot: makeSyntheticWork(offset + i, COMMIT_B, 2),
       }));
-      catalog.ingestPage({ pageOffset: offset, pageLength: PAGE, items });
+      await catalog.ingestPage({ pageOffset: offset, pageLength: PAGE, items });
     }
 
     const summaryB = await catalog.computeSnapshotSummary();
@@ -263,15 +264,12 @@ test("counting the changes of a large group lets other work run", async (t) => {
 test("every catalog commit is synced to disk, since Restate remembers how far it got", async (t) => {
   const work = await mkdtemp(join(tmpdir(), "shared-pub-durable-"));
   t.after(() => rm(work, { recursive: true, force: true }));
-  // Whoever closes the file last writes the log into it, also a reader.
-  for (const createIfMissing of [true, true, false]) {
-    const catalog = (await SharedPublisherCatalog.open(work, {
-      createIfMissing,
-    }))!;
+  for (let i = 0; i < 2; i++) {
+    const catalog = (await SharedPublisherCatalog.open(work))!;
     const db = catalog["db"];
     assert.equal(db.prepare("PRAGMA synchronous").get()!.synchronous, 2);
     assert.equal(db.prepare("PRAGMA fullfsync").get()!.fullfsync, 1);
-    catalog.close();
+    await catalog.close();
   }
 });
 
@@ -280,9 +278,9 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
   t.after(() => rm(work, { recursive: true, force: true }));
 
   const cat1 = (await SharedPublisherCatalog.open(work))!;
-  cat1.saveLegacyAdoption({ adoption: { checked: true } });
+  await cat1.saveLegacyAdoption({ adoption: { checked: true } });
   await cat1.switchPin(COMMIT_A);
-  cat1.ingestPage({
+  await cat1.ingestPage({
     pageOffset: 0,
     pageLength: 4,
     items: Array.from({ length: 4 }, (_, i) => ({
@@ -306,7 +304,7 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
     "https://github.com/elephant-xyz/atlas/pull/1",
     1000,
   );
-  cat1.close();
+  await cat1.close();
 
   // Simulate crash mid-way through switch-pin (2 of 4 staged slots cleared, op_json still pending).
   const raw = new DatabaseSync(catalogDbPath(work));
@@ -333,13 +331,13 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
   const retained = cat2.listRetainedWorks(0, 10);
   assert.equal(retained.total, 4);
   for (const item of retained.items) assert.deepEqual(item.states, ["pending"]);
-  cat2.close();
+  await cat2.close();
 
   // Replacing catalog with a fresh empty DB while Restate expects prior progress is rejected.
   const freshDir = await mkdtemp(join(tmpdir(), "shared-pub-fresh-"));
   t.after(() => rm(freshDir, { recursive: true, force: true }));
   const emptyCat = (await SharedPublisherCatalog.open(freshDir))!;
-  emptyCat.close();
+  await emptyCat.close();
   await assert.rejects(
     () =>
       SharedPublisherCatalog.open(freshDir, {
@@ -360,19 +358,19 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
   await writeFile(catalogDbPath(initCrashDir), "");
   const healed = (await SharedPublisherCatalog.open(initCrashDir))!;
   assert.equal(healed.readMeta().pinCursor, 0);
-  healed.close();
+  await healed.close();
 
   // Recovery of promote-attempt after attempts were already cleared does not zero legacy flags.
   const legacyDir = await mkdtemp(join(tmpdir(), "shared-pub-leg-rec-"));
   t.after(() => rm(legacyDir, { recursive: true, force: true }));
   const lcat = (await SharedPublisherCatalog.open(legacyDir))!;
-  lcat.saveLegacyAdoption({
+  await lcat.saveLegacyAdoption({
     adoption: { checked: true },
     legacyRecords: { "a.zip": { sha256: "f".repeat(64), bytes: 10 } },
     publishedLegacyNames: ["a.zip"],
     cids: ["bagu-leg-1"],
   });
-  lcat.close();
+  await lcat.close();
   const lraw = new DatabaseSync(catalogDbPath(legacyDir));
   lraw.exec(
     `UPDATE meta SET op_json = '${JSON.stringify({
@@ -387,7 +385,7 @@ test("recovers interrupted multi-chunk catalog operations on reopen and rejects 
   const lsum = await lcat2.computeSnapshotSummary();
   assert.equal(lsum.totalRecords, 1);
   assert.equal(lsum.changedCount, 0);
-  lcat2.close();
+  await lcat2.close();
 });
 
 test("a CAR rebuild reads only changes since the confirmed publication, including still pending work", async (t) => {
@@ -395,7 +393,7 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
   t.after(() => rm(dir, { recursive: true, force: true }));
   const catalog = (await SharedPublisherCatalog.open(dir))!;
   t.after(() => catalog.close());
-  catalog.saveLegacyAdoption({ adoption: { checked: true } });
+  await catalog.saveLegacyAdoption({ adoption: { checked: true } });
   await catalog.switchPin(COMMIT_A);
   const add = (idx: number, id: number, version: number) =>
     catalog.ingestPage({
@@ -403,8 +401,8 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
       pageLength: 1,
       items: [{ idx, slot: makeSyntheticWork(id, COMMIT_A, version) }],
     });
-  add(0, 1, 1);
-  add(1, 2, 1);
+  await add(0, 1, 1);
+  await add(1, 2, 1);
   const published = await catalog.computeSnapshotSummary();
   await catalog.recoverPublishedFromEffective({
     cid: "base",
@@ -412,7 +410,7 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
     snapshotHash: published.snapshotHash,
     publishedAt: 1,
   });
-  add(2, 2, 2);
+  await add(2, 2, 2);
   await catalog.recordAttemptFromEffective(
     {
       cid: "pending",
@@ -424,7 +422,7 @@ test("a CAR rebuild reads only changes since the confirmed publication, includin
   );
   await catalog.commitAttemptToPending("pending", "pr", 2);
   await catalog.switchPin(COMMIT_B);
-  catalog.ingestPage({
+  await catalog.ingestPage({
     pageOffset: 0,
     pageLength: 1,
     items: [{ idx: 0, slot: makeSyntheticWork(3, COMMIT_B, 1) }],
@@ -447,9 +445,12 @@ async function seedCatalog(catalog: SharedPublisherCatalog, count: number) {
       bytes: 100 + i,
     };
   }
-  catalog.saveLegacyAdoption({ adoption: { checked: true }, legacyRecords });
+  await catalog.saveLegacyAdoption({
+    adoption: { checked: true },
+    legacyRecords,
+  });
   await catalog.switchPin(COMMIT_A);
-  catalog.ingestPage({
+  await catalog.ingestPage({
     pageOffset: 0,
     pageLength: count,
     items: Array.from({ length: count }, (_, i) => ({
@@ -458,6 +459,29 @@ async function seedCatalog(catalog: SharedPublisherCatalog, count: number) {
     })),
   });
 }
+
+test("the count of new outputs looks up each version in the record list, not the list for each", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-lookup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  t.after(() => catalog.close());
+  const count = 20_000;
+  await seedCatalog(catalog, count);
+  catalog.carBuilds("scope");
+  await catalog.commitNewestCar(
+    { cid: "newest", records: count, atlasCid: null },
+    { snapshotHash: "hash", slotCount: count, changedCount: count },
+    1000,
+  );
+  // All published, and none noted as contained.
+  catalog["db"].exec(`
+    UPDATE slots SET published_work_id = staged_work_id, staged_work_id = NULL;
+    DELETE FROM car_inputs WHERE id NOT LIKE 'legacy/%'`);
+  const start = performance.now();
+  assert.equal(await catalog.changedInputs(), count);
+  // Milliseconds, or half a minute if every row reads the whole list.
+  assert.ok(performance.now() - start < 5000);
+});
 
 test("forEachSlot and forEachLegacyRecord support bounded concurrency with deterministic error handling and drained in-flight work", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "catalog-bounded-"));
@@ -602,13 +626,13 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
   t.after(() => rm(dir2, { recursive: true, force: true }));
   const cat2 = (await SharedPublisherCatalog.open(dir2))!;
   t.after(() => cat2.close());
-  cat2.saveLegacyAdoption({ adoption: { checked: true } });
+  await cat2.saveLegacyAdoption({ adoption: { checked: true } });
   for (const [commit, ver] of [
     [COMMIT_A, 1],
     [COMMIT_B, 2],
   ] as const) {
     await cat2.switchPin(commit);
-    cat2.ingestPage({
+    await cat2.ingestPage({
       pageOffset: 0,
       pageLength: 6,
       items: Array.from({ length: 6 }, (_, i) => ({
@@ -618,7 +642,7 @@ test("retireTakenZips and retireReplaced support bounded concurrency without mar
     });
     const s = await cat2.computeSnapshotSummary();
     if (ver === 2)
-      cat2.carBuilds("scope").record("cid-v2", s.snapshotHash, true);
+      await cat2.carBuilds("scope").record("cid-v2", s.snapshotHash, true);
     await cat2.recoverPublishedFromEffective({
       cid: `cid-v${ver}`,
       pr: `pr/${ver}`,
@@ -683,7 +707,7 @@ test("a walk over the catalog reads outside the main thread, and only the first 
   t.after(() => catalog.close());
   const ingest = async (commit: string, version: number, count: number) => {
     await catalog.switchPin(commit);
-    catalog.ingestPage({
+    await catalog.ingestPage({
       pageOffset: 0,
       pageLength: count,
       items: Array.from({ length: count }, (_, i) => ({
@@ -741,7 +765,7 @@ test("a walk over the catalog reads outside the main thread, and only the first 
       .prepare("SELECT COUNT(*) AS c FROM replaced_works WHERE cid = ?")
       .get(cid)!.c;
   const { snapshotHash } = await catalog.computeSnapshotSummary();
-  catalog.carBuilds("scope").record("cid-2", snapshotHash, true);
+  await catalog.carBuilds("scope").record("cid-2", snapshotHash, true);
   assert.equal(replaced("cid-2"), 3);
   await catalog.commitNewestCar(
     { cid: "cid-2", records: 8, atlasCid: null },
@@ -750,6 +774,186 @@ test("a walk over the catalog reads outside the main thread, and only the first 
   );
   assert.deepEqual(await walk(), [0, 0, 3, 8]);
   // From now on the CAR lists what may go, so finding this is wasted time.
-  catalog.carBuilds("scope").record("cid-3", "hash-3", true);
+  await catalog.carBuilds("scope").record("cid-3", "hash-3", true);
   assert.equal(replaced("cid-3"), 0);
+});
+
+test("a catalog writes, syncs and moves its log into the file outside the main thread", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-writer-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  const builds = catalog.carBuilds("scope");
+  const { run } = StatementSync.prototype;
+  const { exec } = DatabaseSync.prototype;
+  const onMain: string[] = [];
+  t.mock.method(
+    StatementSync.prototype,
+    "run",
+    function (this: StatementSync, ...params: unknown[]) {
+      onMain.push(this.sourceSQL);
+      return Reflect.apply(run, this, params);
+    },
+  );
+  t.mock.method(
+    DatabaseSync.prototype,
+    "exec",
+    function (this: DatabaseSync, sql: string) {
+      if (sql !== "PRAGMA fullfsync = ON;") onMain.push(sql);
+      return Reflect.apply(exec, this, [sql]);
+    },
+  );
+  const propose = async (cid: string) => {
+    const { snapshotHash, totalRecords, changedCount } =
+      await catalog.computeSnapshotSummary();
+    await builds.record(cid, snapshotHash, true);
+    await catalog.recordAttemptFromEffective(
+      { cid, snapshotHash, slotCount: totalRecords, changedCount },
+      1000,
+    );
+    await catalog.commitAttemptToPending(cid, "pr-" + cid, 2000);
+  };
+
+  await seedCatalog(catalog, 6);
+  await propose("cid-1");
+  await catalog.updatePendingFromEffective("hash", 12, 12);
+  const { last } = await catalog.promotePendingToPublished(3000);
+  await builds.finish(last!);
+  await catalog.retireReplaced("cid-1", async () => {});
+  await propose("cid-2");
+  await catalog.clearPending();
+  await catalog.commitNewestCar(
+    { cid: "cid-3", records: 12, atlasCid: null },
+    { snapshotHash: "hash", slotCount: 12, changedCount: 0 },
+    4000,
+  );
+  await catalog.startUpload("cid-3");
+  assert.equal(catalog.newestCar()!.uploadStarted, 1);
+  await catalog.insertCid("cid-3");
+  assert.equal(catalog.hasCid("cid-3"), true);
+  await catalog.promoteAttemptToPublished("cid-3", 5000);
+  await catalog.retireTakenZips(
+    async () => {},
+    async () => {},
+  );
+  assert.equal(catalog.hasTakenZips(), false);
+  // Closing last moves the log into the file: not the main thread, also if
+  // only a reader is left.
+  const reader = (await SharedPublisherCatalog.open(dir, {
+    createIfMissing: false,
+  }))!;
+  const { worker } = catalog["thread"]!;
+  const post = t.mock.method(worker, "postMessage", (message: unknown) => {
+    assert.equal(catalog["db"].isOpen, false);
+    post.mock.restore();
+    worker.postMessage(message);
+  });
+  await catalog.close();
+  assert.equal(post.mock.callCount(), 1);
+  assert.deepEqual(onMain, []);
+  const log = catalogDbPath(dir) + "-wal";
+  const { size } = await stat(log);
+  await reader.close();
+  assert.equal((await stat(log)).size, size);
+  await (await SharedPublisherCatalog.open(dir))!.close();
+  await assert.rejects(stat(log), { code: "ENOENT" });
+});
+
+test("the main thread learns why its catalog thread refused a write, and a stopped one leaves the operation to the next open", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catalog-stopped-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  await seedCatalog(catalog, 6000);
+  const page = { pageOffset: 6001, pageLength: 0, items: [] };
+  await assert.rejects(catalog.ingestPage(page), (e) => {
+    assert.ok(e instanceof Blocked, String(e));
+    return /cursor 6000 is behind/.test(e.message);
+  });
+  catalog["db"].exec(
+    "CREATE TRIGGER no_cids BEFORE INSERT ON cids BEGIN SELECT RAISE(ABORT, 'no cids'); END",
+  );
+  await assert.rejects(catalog.insertCid((() => {}) as never), {
+    name: "DataCloneError",
+  });
+  await assert.rejects(catalog.insertCid("cid"), (e) => {
+    assert.ok(!(e instanceof Blocked));
+    return /no cids/.test((e as Error).message);
+  });
+
+  // Interrupted after its first chunk.
+  catalog["db"].exec(
+    `CREATE TRIGGER stop BEFORE UPDATE ON slots
+     WHEN (SELECT COUNT(*) FROM slots) < 3000
+     BEGIN SELECT RAISE(ABORT, 'stop'); END`,
+  );
+  await assert.rejects(catalog.switchPin(COMMIT_B), /stop/);
+  assert.ok(catalog["rawMeta"]().op_json);
+  assert.equal(catalog["count"]("SELECT COUNT(*) AS c FROM slots"), 4000);
+
+  // The thread waits for this lock until it is stopped.
+  const lock = new DatabaseSync(catalogDbPath(dir));
+  lock.exec("DROP TRIGGER stop; BEGIN IMMEDIATE");
+  const write = catalog.insertCid("cid");
+  await assert.rejects(catalog.insertCid("cid"), /still writing/);
+  const stopped = catalog["thread"]!.worker.terminate();
+  lock.exec("COMMIT");
+  lock.close();
+  await assert.rejects(write, /catalog thread stopped/);
+  await stopped;
+  await assert.rejects(catalog.insertCid("cid"), /catalog thread stopped/);
+  await catalog.close();
+
+  const next = (await SharedPublisherCatalog.open(dir))!;
+  assert.equal(next.readMeta().activePin, COMMIT_B);
+  assert.equal(next.readMeta().activeSlots, 0);
+
+  // The thread opens the catalog itself, and may find it unusable.
+  await next.close();
+  const last = (await SharedPublisherCatalog.open(dir))!;
+  last["db"].exec("UPDATE meta SET schema_version = 99");
+  await assert.rejects(last.clearPending(), (e) => e instanceof Blocked);
+  last["db"].exec("UPDATE meta SET schema_version = 1");
+  await last.clearPending();
+  await last.close();
+});
+
+test("the next catalog takes over the thread of a closed one, which cannot use it any more, and a stopped one is not handed on", async (t) => {
+  const dirs: string[] = [];
+  const write = async () => {
+    const dir = await mkdtemp(join(tmpdir(), "catalog-reuse-"));
+    dirs.push(dir);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const catalog = (await SharedPublisherCatalog.open(dir))!;
+    await catalog.insertCid(dir);
+    return catalog;
+  };
+  const threadOf = (catalog: SharedPublisherCatalog) =>
+    catalog["thread"]!.worker.threadId;
+  // Each open catalog has a thread for itself, and two stay for later.
+  const open = [await write(), await write(), await write()];
+  const threads = open.map(threadOf);
+  assert.equal(new Set(threads).size, 3);
+  for (const catalog of open) await catalog.close();
+  const next = [await write(), await write()];
+  assert.deepEqual(
+    next.map(threadOf).toSorted(),
+    threads.slice(0, 2).toSorted(),
+  );
+
+  // Not into the catalog that has the thread now.
+  await assert.rejects(open[0].insertCid("late"), /is closed/);
+  assert.equal(next.filter((c) => c.hasCid("late")).length, 0);
+
+  // One stops in use, one while it is idle.
+  const [first, second] = next.map((c) => c["thread"]!.worker);
+  await first.terminate();
+  for (const catalog of next) await catalog.close();
+  await second.terminate();
+  const last = await write();
+  assert.ok(!threads.includes(threadOf(last)));
+  await last.close();
+  for (const dir of dirs) {
+    const catalog = (await SharedPublisherCatalog.open(dir))!;
+    assert.equal(catalog.hasCid(dir), true);
+    await catalog.close();
+  }
 });

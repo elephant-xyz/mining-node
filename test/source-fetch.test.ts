@@ -7,10 +7,11 @@ import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
 import { CliTransportError } from "../src/cli-serve.ts";
-import { adoptConfig } from "../src/config-change.ts";
+import { adoptConfig, switchPlan } from "../src/config-change.ts";
 import { openCountyDb, threadsMayWrite } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
+  county,
   datasets,
   records,
   requests,
@@ -610,6 +611,33 @@ test("a crash after the ZIP is stored neither fetches the row again nor loses it
   assert.equal(n.db.select().from(steps).all().length, 6);
 });
 
+test("a stored ZIP that new scripts find is not taken for one of theirs", async (t) => {
+  let crash = true;
+  const n = await pinal(t, {
+    ids: ["1"],
+    source: { pacing },
+    hooks: {
+      beforeRun: (service, _key, name) => {
+        if (service === "FetchRecord" && name === "save" && crash) {
+          crash = false;
+          throw Error("crash");
+        }
+      },
+    },
+  });
+  await assert.rejects(n.advance(), /crash/);
+  n.db.update(county).set({ configCommit: COMMIT_A }).run();
+  const next = { ...plan, configCommit: COMMIT_B };
+  const now = await switchPlan(n.db, next, plan);
+  assert.equal(now.scriptsCommit, COMMIT_B);
+
+  await advanceSource(n.h, n.c, now, "assessor");
+
+  assert.deepEqual(n.fetched, ["1"]);
+  // So a redo of old downloads takes it.
+  assert.equal(recordOf(n, "1").fetchedCommit, null);
+});
+
 test("saving a record twice changes nothing, and a record whose ZIP is being deleted takes no more steps", async (t) => {
   let again = false;
   const n = await pinal(t, {
@@ -958,6 +986,172 @@ test("raising backfill.through parks older failed days, and lowering it brings t
   assert.deepEqual(done.retries, []);
   assert.equal(done.cursor, "2026-11-30");
   assert.equal(n.db.select().from(records).all().length, 4);
+});
+
+test("records that the site always refuses do not keep the next day waiting", async (t) => {
+  // The site is on hold after five refusals, then takes one request a time.
+  let asked = 5;
+  const refused = ["r1", "r2", "r3", "r4", "r5", "r6"];
+  const n = await dated(
+    t,
+    { "2026-12-03": refused, "2026-12-02": ["good"] },
+    { backfill },
+    async (row) => {
+      if (asked-- <= 0) return limited(1);
+      return idOf(row) === "good" ? { ok: true, report: {} } : broken;
+    },
+  );
+  // Five records, the sixth, one of them again, and then the next day.
+  for (let i = 0; i < 4; i++) {
+    await n.advance();
+    asked = 1;
+    n.h.advanceClock(100_000);
+  }
+  assert.equal(n.fetched.at(-1), "good");
+  assert.deepEqual(
+    (await n.status()).retries?.map((r) => r.date),
+    ["2026-12-03"],
+  );
+});
+
+test("a failed day that always holds the site does not keep an older one from its retry", async (t) => {
+  let asked = 9;
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2"], "2026-12-02": ["once"] },
+    { backfill },
+    async () => (asked-- > 0 ? broken : limited(1)),
+  );
+  for (let i = 0; i < 3; i++) await n.advance();
+  assert.deepEqual(n.fetched, ["r1", "r2", "once"]);
+  for (let i = 0; i < 2; i++) {
+    asked = 1;
+    n.h.advanceClock(100_000);
+    await n.advance();
+  }
+  assert.equal(n.fetched.at(-1), "once");
+});
+
+test("a day that meets the closed gate, without a request to the site, keeps its turn", async (t) => {
+  // Each failed record closes the gate as the last request of its turn.
+  let asked = 4;
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2", "r3", "r4"], "2026-12-02": ["good"] },
+    { backfill, batchSize: 1 },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      return idOf(row) === "good" ? { ok: true, report: {} } : broken;
+    },
+  );
+  for (let i = 0; i < 3; i++) {
+    do await n.advance();
+    while (!(await n.status()).blockedUntil);
+    asked = 1;
+    n.h.advanceClock(100_000);
+  }
+  assert.equal(n.db.select().from(records).all().length, 1);
+});
+
+test("a failed day whose every record closes the gate does not keep an older one from its retry", async (t) => {
+  let asked = 9;
+  let served = false;
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2", "r3"], "2026-12-02": ["once"] },
+    { backfill, batchSize: 1 },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      served ||= asked < 1 && idOf(row) === "once";
+      return broken;
+    },
+  );
+  for (let i = 0; i < 8; i++) await n.advance();
+  for (let i = 0; i < 4; i++) {
+    asked = 1;
+    n.h.advanceClock(86_400_000);
+    do await n.advance();
+    while (!(await n.status()).blockedUntil);
+  }
+  assert.ok(served);
+});
+
+test("a failed day that closes the gate halfway through each turn takes no second probe in a row", async (t) => {
+  let asked = 99;
+  let probes: string[] = [];
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2", "r3"], "2026-12-02": ["s1", "s2", "s3"] },
+    { backfill, batchSize: 3 },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      probes.push(idOf(row)[0]);
+      return broken;
+    },
+  );
+  for (let i = 0; i < 6; i++) {
+    await n.advance();
+    n.h.advanceClock(10);
+  }
+  probes = [];
+  for (let i = 0; i < 8; i++) {
+    asked = 1;
+    n.h.advanceClock(86_400_000);
+    // The turn with the probe, and one that is turned away as a whole.
+    await n.advance();
+    n.h.advanceClock(100_000);
+    await n.advance();
+  }
+  assert.doesNotMatch(probes.join(""), /rrr|sss/);
+});
+
+test("while a day closes the gate, days that failed just now do not keep an older one from its retry", async (t) => {
+  // Three requests a day. Each record fails twice.
+  let asked = 0;
+  const tries = new Map<string, number>();
+  const days = Object.fromEntries(
+    Array.from({ length: 29 }, (_, i) => {
+      const date = `2026-12-${String(30 - i).padStart(2, "0")}`;
+      return [date, [date]];
+    }),
+  );
+  const n = await dated(
+    t,
+    days,
+    {
+      backfill: { startFrom: "2026-12-30", through: "2026-12-02" },
+      batchSize: 1,
+    },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      const id = idOf(row);
+      tries.set(id, (tries.get(id) ?? 0) + 1);
+      return tries.get(id)! > 2 ? { ok: true, report: {} } : broken;
+    },
+  );
+  for (let i = 0; i < 8; i++) {
+    asked = 3;
+    n.h.advanceClock(86_400_000);
+    do await n.advance();
+    while (!(await n.status()).blockedUntil);
+  }
+  assert.equal(tries.get("2026-12-30"), 3);
 });
 
 const hopeless = {

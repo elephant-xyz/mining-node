@@ -14,6 +14,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { countyDbs } from "../src/county-db.ts";
+import type { CountyPlan } from "../src/county-plan.ts";
 import {
   county,
   publications,
@@ -166,13 +167,13 @@ async function pinalNode(t: TestContext, parcels: string[]) {
       await changeCounties({ config, ingress }, counties(2));
       const planned = async () =>
         (
-          await post<{ plan: { configCommit: string } } | null>(
+          await post<{ plan: CountyPlan } | null>(
             "HarvestFleet/studio/pinnedPlan",
             "pinal",
           )
-        )?.plan.configCommit;
-      await until("the new version", async () => (await planned()) === commit);
-      assert.equal(db.select().from(county).get()!.configCommit, commit);
+        )?.plan.scriptsCommit;
+      await until("the new scripts", async () => (await planned()) === commit);
+      assert.equal(db.select().from(county).get()!.configCommit, COMMIT_A);
     },
     /** Publishes the tax records. Returns the published output per parcel. */
     async publish() {

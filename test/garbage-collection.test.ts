@@ -1088,7 +1088,7 @@ test("GarbageCollector passes active counties to default-enabled collectGarbage 
       createIfMissing: true,
     }))!;
     try {
-      cat.saveLegacyAdoption({
+      await cat.saveLegacyAdoption({
         adoption: {
           checked: true,
           adopted: {
@@ -1102,7 +1102,7 @@ test("GarbageCollector passes active counties to default-enabled collectGarbage 
         },
       });
     } finally {
-      cat.close();
+      await cat.close();
     }
     return { runsDir, prepDir, sharedDir };
   };

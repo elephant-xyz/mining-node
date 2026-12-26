@@ -19,7 +19,12 @@ import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
 import { isCurrentVersion, type CountyDb } from "./county-db.ts";
 import type { CountyJob } from "./county-jobs.ts";
-import { camoucatPython, pinnedCli, type CountyPlan } from "./county-plan.ts";
+import {
+  camoucatPython,
+  pinnedCli,
+  scriptsOf,
+  type CountyPlan,
+} from "./county-plan.ts";
 import { records, requests, steps } from "./county-schema.ts";
 import {
   buildConsumer,
@@ -126,7 +131,7 @@ export async function withSourceCli<T>(
     };
     const prepare = await prepareCommand({
       cli: paced(
-        pinnedCli(cli, configCommit),
+        pinnedCli(cli, scriptsOf(plan)),
         deps.gate(target, () => deps.verify(c, sourceId, sourceProxy)),
       ),
       script: [
@@ -150,7 +155,12 @@ export async function withSourceCli<T>(
 }
 
 type Download =
-  | { outcome: "fetched"; archive: StorageArchiveRef }
+  | {
+      outcome: "fetched";
+      archive: StorageArchiveRef;
+      /** Stored before, maybe with older scripts. */
+      found?: boolean;
+    }
   | { outcome: "failed"; error: string; attempts: number }
   | { outcome: "gone" }
   | { outcome: "stopped"; stopped: SiteStop };
@@ -197,6 +207,7 @@ export function saveDownload(
     return;
   }
   const archiveId = sourceArchiveKey(archiveKey(input));
+  const fetchedCommit = got.found ? undefined : plan.scriptsCommit;
   db.transaction(
     (tx) => {
       const found = tx.select().from(requests).where(thisRequest(input)).get();
@@ -222,10 +233,16 @@ export function saveDownload(
         return;
       }
       // Saved before a crash, or left to the county's next version.
-      if (!request || !isCurrentVersion(tx, configCommit)) return;
+      if (!request || !isCurrentVersion(tx, plan)) return;
       const { recordKey, row } = request;
       if (request.archiveId)
-        return storeCatchUp(tx, request.archiveId, got.archive, at);
+        return storeCatchUp(
+          tx,
+          request.archiveId,
+          got.archive,
+          at,
+          fetchedCommit,
+        );
       const known = tx
         .select()
         .from(records)
@@ -261,6 +278,7 @@ export function saveDownload(
             sha256,
             bytes,
             registeredAt: Math.max(at, (last?.at ?? 0) + 1),
+            fetchedCommit,
           })
           .run();
       }
@@ -296,7 +314,7 @@ export function createRecordFetcher(deps: FetchDeps) {
       : archiveKey(input);
     // A crash after storing the ZIP must not ask the site for it again.
     const stored = await deps.artifacts.storedSourceArchive(key);
-    if (stored) return { outcome: "fetched", archive: stored };
+    if (stored) return { outcome: "fetched", archive: stored, found: true };
     return withSourceCli(
       deps,
       input,
