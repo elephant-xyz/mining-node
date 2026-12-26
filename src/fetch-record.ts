@@ -155,7 +155,12 @@ export async function withSourceCli<T>(
 }
 
 type Download =
-  | { outcome: "fetched"; archive: StorageArchiveRef }
+  | {
+      outcome: "fetched";
+      archive: StorageArchiveRef;
+      /** Stored before, maybe with older scripts. */
+      found?: boolean;
+    }
   | { outcome: "failed"; error: string; attempts: number }
   | { outcome: "gone" }
   | { outcome: "stopped"; stopped: SiteStop };
@@ -202,6 +207,7 @@ export function saveDownload(
     return;
   }
   const archiveId = sourceArchiveKey(archiveKey(input));
+  const fetchedCommit = got.found ? undefined : plan.scriptsCommit;
   db.transaction(
     (tx) => {
       const found = tx.select().from(requests).where(thisRequest(input)).get();
@@ -235,7 +241,7 @@ export function saveDownload(
           request.archiveId,
           got.archive,
           at,
-          plan.scriptsCommit,
+          fetchedCommit,
         );
       const known = tx
         .select()
@@ -272,7 +278,7 @@ export function saveDownload(
             sha256,
             bytes,
             registeredAt: Math.max(at, (last?.at ?? 0) + 1),
-            fetchedCommit: plan.scriptsCommit,
+            fetchedCommit,
           })
           .run();
       }
@@ -308,7 +314,7 @@ export function createRecordFetcher(deps: FetchDeps) {
       : archiveKey(input);
     // A crash after storing the ZIP must not ask the site for it again.
     const stored = await deps.artifacts.storedSourceArchive(key);
-    if (stored) return { outcome: "fetched", archive: stored };
+    if (stored) return { outcome: "fetched", archive: stored, found: true };
     return withSourceCli(
       deps,
       input,

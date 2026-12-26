@@ -604,6 +604,24 @@ test("new scripts go on with the same list of outputs, and make the next CAR", a
   assert.doesNotMatch(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_A));
 });
 
+test("a run that began before the new scripts leaves their outputs to the next", async (t) => {
+  const p = await makePublisher(t);
+  await p.seed("100", "100=first");
+  await p.run();
+  const { status } = p.atlas.atlas;
+  p.atlas.atlas.status = async () => {
+    p.atlas.atlas.status = status;
+    await p.newScripts(COMMIT_B, ["parcel_identifier"]);
+    await p.seed("200", "200=new");
+    return "open";
+  };
+  assert.equal((await p.run()).counts.ingestedWorks, 1);
+  const next = await p.run();
+  assert.equal(next.stage, "published", next.error);
+  assert.deepEqual(p.inputs[1], ["200=new"]);
+  assert.match(p.atlas.proposals.at(-1)!.body, new RegExp(COMMIT_B));
+});
+
 test("rolling back a pin cannot replay a retired change over a newer confirmed CAR", async (t) => {
   const { seed, run, atlas, repin, uploads } = await makePublisher(t);
   const stored = await seed("100", "100=first");

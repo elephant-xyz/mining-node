@@ -176,12 +176,11 @@ export function setScripts(
 
 /**
  * False for work that still carries a configuration the county has left. Ask in
- * the transaction that writes, so nothing is stored under the old version. The
- * publisher only names the version of the rows: it reads what is there.
+ * the transaction that writes, so nothing is stored under the old version.
  */
 export function isCurrentVersion(
   db: Pick<CountyDb, "select">,
-  version: string | Pick<CountyPlan, "configCommit" | "scriptsCommit">,
+  version: Pick<CountyPlan, "configCommit" | "scriptsCommit">,
 ): boolean {
   const key = countyDbClient(db);
   let stmt = currentVersionQueries.get(key);
@@ -198,7 +197,6 @@ export function isCurrentVersion(
   }
   const row = stmt.get();
   if (!row?.now) return true;
-  if (typeof version === "string") return row.now === version;
   return (
     row.now === version.configCommit &&
     (row.scripts ?? row.now) === scriptsOf(version)

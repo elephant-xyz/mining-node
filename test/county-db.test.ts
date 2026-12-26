@@ -793,11 +793,11 @@ test("isCurrentVersion reuses its prepared statement per database connection and
     .run();
 
   const prepare = t.mock.method(db.$client, "prepare");
-  assert.equal(isCurrentVersion(db, commitA), true);
-  assert.equal(isCurrentVersion(db, commitB), false);
+  assert.equal(isCurrentVersion(db, { configCommit: commitA }), true);
+  assert.equal(isCurrentVersion(db, { configCommit: commitB }), false);
   db.transaction((tx) => {
-    assert.equal(isCurrentVersion(tx, commitA), true);
-    assert.equal(isCurrentVersion(tx, commitB), false);
+    assert.equal(isCurrentVersion(tx, { configCommit: commitA }), true);
+    assert.equal(isCurrentVersion(tx, { configCommit: commitB }), false);
   });
   const countyPrepares = prepare.mock.calls.filter((call) =>
     String(call.arguments[0]).includes("county"),
@@ -810,6 +810,6 @@ test("isCurrentVersion reuses its prepared statement per database connection and
 
   // Updating configCommit is immediately observed through the cached statement.
   db.update(county).set({ configCommit: commitB }).run();
-  assert.equal(isCurrentVersion(db, commitA), false);
-  assert.equal(isCurrentVersion(db, commitB), true);
+  assert.equal(isCurrentVersion(db, { configCommit: commitA }), false);
+  assert.equal(isCurrentVersion(db, { configCommit: commitB }), true);
 });

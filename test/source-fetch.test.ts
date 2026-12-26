@@ -7,10 +7,11 @@ import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
 import { CliTransportError } from "../src/cli-serve.ts";
-import { adoptConfig } from "../src/config-change.ts";
+import { adoptConfig, switchPlan } from "../src/config-change.ts";
 import { openCountyDb, threadsMayWrite } from "../src/county-db.ts";
 import type { CountyPlan } from "../src/county-plan.ts";
 import {
+  county,
   datasets,
   records,
   requests,
@@ -608,6 +609,33 @@ test("a crash after the ZIP is stored neither fetches the row again nor loses it
   assert.deepEqual(n.fetched, ["1", "2"]);
   assert.equal(n.db.select().from(records).all().length, 2);
   assert.equal(n.db.select().from(steps).all().length, 6);
+});
+
+test("a stored ZIP that new scripts find is not taken for one of theirs", async (t) => {
+  let crash = true;
+  const n = await pinal(t, {
+    ids: ["1"],
+    source: { pacing },
+    hooks: {
+      beforeRun: (service, _key, name) => {
+        if (service === "FetchRecord" && name === "save" && crash) {
+          crash = false;
+          throw Error("crash");
+        }
+      },
+    },
+  });
+  await assert.rejects(n.advance(), /crash/);
+  n.db.update(county).set({ configCommit: COMMIT_A }).run();
+  const next = { ...plan, configCommit: COMMIT_B };
+  const now = await switchPlan(n.db, next, plan);
+  assert.equal(now.scriptsCommit, COMMIT_B);
+
+  await advanceSource(n.h, n.c, now, "assessor");
+
+  assert.deepEqual(n.fetched, ["1"]);
+  // So a redo of old downloads takes it.
+  assert.equal(recordOf(n, "1").fetchedCommit, null);
 });
 
 test("saving a record twice changes nothing, and a record whose ZIP is being deleted takes no more steps", async (t) => {

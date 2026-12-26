@@ -2168,7 +2168,7 @@ export function sharedPublisher(deps: {
     // A change of the configuration moves the list: read none of it meanwhile.
     const listDb = () => {
       const db = deps.countyDbs.get(fips);
-      if (!isCurrentVersion(db, plan.configCommit))
+      if (!isCurrentVersion(db, plan))
         throw new AssignmentAborted("Configuration changed");
       return db;
     };

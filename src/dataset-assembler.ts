@@ -1032,6 +1032,7 @@ export function datasetAssembler(deps: {
               return void (await failStageOrAssemble(manifestRes.error));
 
             job.phase = "assemble";
+            job.madeBy = scriptsOf(plan);
             return void (await next());
           }
 
@@ -1063,8 +1064,7 @@ export function datasetAssembler(deps: {
                     return made;
                   await removeTree(outDir);
                 }
-                // Again, as other scripts may run now than when it was read.
-                await writeManifest();
+                if (madeByOthers) await writeManifest();
                 // A CLI that outlived a killed node may still write to its own.
                 for (const name of names)
                   if (name.startsWith(".assemble-"))
