@@ -2034,22 +2034,28 @@ export function sharedPublisher(deps: {
     // Switch active pin in one place. Reading the list again takes long for a
     // large group, so go on in it if the new version would take the same.
     if (s.activePin !== plan.configCommit) {
+      const { rereading } = s;
       if (s.activePin) s.rereading = true;
       ctx.set("status", s);
       const switched = await step("switch-pin", () =>
         openCatalog(expectedProgress(s), async (catalog) => {
-          const { pinCursor } = catalog.readMeta();
-          const { kept, lost, complete } = await checkTaken(
-            listDb(),
-            plan,
-            publicationGroup,
-            catalog,
-            pinCursor,
-          );
-          const same = kept === pinCursor && lost === null && !!complete;
-          // The cursor must never survive a power cut that these outputs do not.
-          if (same) await syncCountyDb(listDb());
-          listDb();
+          const { activePin, pinCursor } = catalog.readMeta();
+          let same = false;
+          // A switch that is done only has to be recorded, even if the county
+          // has another version by now.
+          if (pinCursor && activePin !== plan.configCommit) {
+            const { kept, lost, complete } = await checkTaken(
+              listDb(),
+              plan,
+              publicationGroup,
+              catalog,
+              pinCursor,
+            );
+            same = kept === pinCursor && lost === null && !!complete;
+            // The cursor must never survive a power cut that these outputs do not.
+            if (same) await syncCountyDb(listDb());
+            listDb();
+          }
           const meta = await catalog.switchPin(plan.configCommit, same);
           return {
             ok: true as const,
@@ -2068,7 +2074,8 @@ export function sharedPublisher(deps: {
       // The last result was about the previous version.
       s.stage = "ingesting";
       s.pinCursor = switched.pinCursor;
-      if (s.pinCursor) delete s.rereading;
+      // Unless the switch before this one has not read all of it yet.
+      if (s.pinCursor && !rereading) delete s.rereading;
       s.counts.ingestedWorks = switched.ingestedWorks;
       s.counts.activeSlots = switched.activeSlots;
       s.counts.uploadedSlots = 0;

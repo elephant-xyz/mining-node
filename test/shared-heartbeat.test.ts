@@ -31,6 +31,7 @@ import {
   records,
   sources,
   steps,
+  county,
 } from "../src/county-schema.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import {
@@ -2157,12 +2158,27 @@ test("real SharedPublisher + heartbeat: upload and publish count only records th
   db.exec(`UPDATE slots SET staged_work_id = NULL WHERE slot_id =
     (SELECT slot_id FROM slots WHERE staged_work_id IS NOT NULL LIMIT 1)`);
   db.close();
-  for (const step of [/^switch-pin$/, /^ingest-page:/]) {
+  const stopWhileReading = async (step: RegExp) => {
     await env.stopPublisherAfter(step);
     const reading = await env.beatOnce();
     assert.equal(reading.status, "RUNNING");
     assert.deepEqual(Object.keys(reading.stages!), ["prepare", "transform"]);
-  }
+  };
+  await stopWhileReading(/^switch-pin$/);
+  // The county leaves that version before the publisher knows that its catalog
+  // has started again. It must not go on from the old position later.
+  const setVersion = (configCommit: string) => {
+    const db = openCountyDb(env.root, "04021");
+    db.update(county).set({ configCommit }).run();
+    db.$client.close();
+  };
+  setVersion(COMMIT_A);
+  assert.equal((await env.runPublisher()).pinCursor, 0);
+  setVersion(COMMIT_B);
+  await stopWhileReading(/^ingest-page:/);
+  // Another version with the same list keeps the position, but not all is read.
+  await env.repin("c".repeat(40), 3);
+  await stopWhileReading(/^count-outputs$/);
   const repinned = await env.runPublisher();
   assert.equal(repinned.pending?.slotCount, 6);
   await expectDone(3);
