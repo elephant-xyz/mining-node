@@ -404,7 +404,8 @@ test(
       name: "BusyCounty",
       handlers: {
         run: async (ctx: r.Context) => {
-          for (let i = 0; i < 1000; i++) {
+          // More than fit into the time limit of the test: it needs them all along.
+          for (let i = 0; i < 5000; i++) {
             ctx
               .objectSendClient<{
                 done: (
