@@ -6,7 +6,6 @@ import { existsSync } from "node:fs";
 import fsPromises, {
   mkdir,
   mkdtemp,
-  readdir,
   readFile,
   rm,
   writeFile,
@@ -549,6 +548,13 @@ export async function setupSharedNode(
 
 export const cliFlag = (args: string[], k: string) => args[args.indexOf(k) + 1];
 
+/** The name and the path of each ZIP that `hash` gets, sorted by name. */
+export async function listedZips(args: string[]) {
+  const list = await readFile(cliFlag(args, "--input-list"), "utf8");
+  const lines = list.split("\n").slice(0, -1).sort();
+  return lines.map((line) => line.split("\t") as [string, string]);
+}
+
 export function toCliPlanReport(plan: CountyPlan) {
   return {
     command: "prepare",
@@ -665,11 +671,10 @@ export function fakePublishCli(planReport: unknown) {
       assert.ok(
         args.includes("--no-output-zip") && !args.includes("--output-zip"),
       );
-      const dir = args[1];
-      const files = (await readdir(dir)).sort();
+      const files = await listedZips(args);
       const contents: string[] = [];
-      for (const f of files)
-        contents.push(`${f}:${sha256(await readFile(join(dir, f)))}`);
+      for (const [name, path] of files)
+        contents.push(`${name}:${sha256(await readFile(path))}`);
       await writeFile(cliFlag(args, "--output-car"), contents.join("\n"));
       await writeFile(
         cliFlag(args, "--output-csv"),
