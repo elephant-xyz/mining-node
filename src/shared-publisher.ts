@@ -2414,7 +2414,14 @@ export function sharedPublisher(deps: {
           // can merge at any time while this group waits for its turn.
           let reconciledMerged:
             | { last?: SharedPublishLast; publishedSlots: number }
-            | undefined;
+            | undefined =
+            // This step noted the merge before, but did not get to its end.
+            s.pending && !meta.pending
+              ? {
+                  last: meta.last,
+                  publishedSlots: catalog.publishedSlotsCount(),
+                }
+              : undefined;
           if (
             !effectiveDryRun &&
             publishedCid &&
@@ -2422,14 +2429,13 @@ export function sharedPublisher(deps: {
             (publishedCid === meta.pending?.cid ||
               catalog.readAttempt(publishedCid))
           ) {
-            const pr = meta.pending?.pr;
             reconciledMerged =
               publishedCid === meta.pending?.cid
-                ? await catalog.promotePendingToPublished(now, pr)
+                ? await catalog.promotePendingToPublished(now)
                 : await catalog.promoteAttemptToPublished(
                     publishedCid,
                     now,
-                    pr,
+                    meta.pending?.pr,
                   );
             meta = catalog.readMeta();
             summary = await catalog.computeSnapshotSummary();

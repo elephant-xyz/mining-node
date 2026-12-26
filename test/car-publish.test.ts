@@ -2454,7 +2454,12 @@ test("a merge that only the catalog has noted does not stop the restarted upload
   };
   await assert.rejects(resume(), /stopped/);
   delete p.hooks.afterRun;
-  const s = await resume();
+  p.network.offline = true;
+  const failed = await resume();
+  assert.match(failed.error!, /offline/);
+  assert.deepEqual([failed.last!.cid, failed.pending], [open.cid, undefined]);
+  p.network.offline = false;
+  const s = await p.run();
   assert.equal(s.stage, "published", s.error);
   assert.equal(s.last!.cid, open.cid);
   assert.equal(
