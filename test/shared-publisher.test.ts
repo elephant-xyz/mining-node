@@ -260,8 +260,10 @@ test("fleet schedules canonical SharedPublisher per (FIPS, group), completes PR 
       url: "https://github.com/elephant-xyz/atlas/pull/1",
       path: "counties/AZ/pinal.json",
       group: "sales_history",
+      cid: atlasObj.refreshed[0]?.cid,
     },
   ]);
+  assert.ok(atlasObj.proposals[0].content.includes(atlasObj.refreshed[0].cid));
 
   // Close PR #1 -> next due run re-proposes PR #2.
   atlasObj.setPrStatus(

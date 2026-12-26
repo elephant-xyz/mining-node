@@ -231,12 +231,14 @@ export type AtlasClient = {
   // Whether a proposed pull request was merged, is still open, or was
   // closed without merging.
   status?(repo: string, url: string): Promise<"merged" | "open" | "closed">;
-  // Puts an open proposal that conflicts with the page on the current page.
+  // Puts an open proposal of `cid` that conflicts with the page on the current
+  // page. Never opens a pull request or a branch.
   refresh?(o: {
     repo: string;
     url: string;
     path: string;
     group: string;
+    cid: string;
   }): Promise<void>;
 };
 
@@ -312,21 +314,69 @@ export function githubAtlas(
       }
     }
     const home: string = fork.full_name;
-    const synced = await api(`/repos/${home}/git/ref/heads/${base}`);
-    if (synced?.object?.sha !== parent) {
-      // A fork whose main went its own way is reset to Atlas main.
-      const merged = await api(`/repos/${home}/merge-upstream`, {
-        method: "POST",
-        body: JSON.stringify({ branch: base }),
-      }).catch(() => null);
-      if (!merged)
-        await api(`/repos/${home}/git/refs/heads/${base}`, {
-          method: "PATCH",
-          body: JSON.stringify({ sha: parent, force: true }),
-        });
-    }
+    await syncFork(home, base, parent);
     return { home, owner: home.split("/")[0] };
   }
+  async function syncFork(home: string, base: string, parent: string) {
+    const synced = await api(`/repos/${home}/git/ref/heads/${base}`);
+    if (synced?.object?.sha === parent) return;
+    // A fork whose main went its own way is reset to Atlas main.
+    const merged = await api(`/repos/${home}/merge-upstream`, {
+      method: "POST",
+      body: JSON.stringify({ branch: base }),
+    }).catch(() => null);
+    if (!merged)
+      await api(`/repos/${home}/git/refs/heads/${base}`, {
+        method: "PATCH",
+        body: JSON.stringify({ sha: parent, force: true }),
+      });
+  }
+  // The group of `page` on top of the `current` page of commit `parent`.
+  async function commitPage(o: {
+    home: string;
+    parent: string;
+    path: string;
+    group: string;
+    page: CountyPage;
+    current?: CountyPage;
+    message: string;
+  }): Promise<string> {
+    const { page, current } = o;
+    if (current) {
+      // The content was built minutes ago. Keep what other groups merged since.
+      page.groups = Object.fromEntries(
+        Object.entries({
+          ...current.groups,
+          [o.group]: page.groups[o.group]!,
+        }).sort(([a], [b]) => (a < b ? -1 : 1)),
+      );
+    }
+    const git = `/repos/${o.home}/git/`;
+    const post = (to: string, body: unknown) =>
+      api(git + to, { method: "POST", body: JSON.stringify(body) });
+    const tree = await post("trees", {
+      base_tree: (await api(git + "commits/" + o.parent)).tree.sha,
+      tree: [
+        {
+          path: o.path,
+          mode: "100644",
+          type: "blob",
+          content: JSON.stringify(page, null, 2) + "\n",
+        },
+      ],
+    });
+    const { sha } = await post("commits", {
+      message: o.message,
+      tree: tree.sha,
+      parents: [o.parent],
+    });
+    return sha;
+  }
+  const moveBranch = (home: string, branch: string, sha: string) =>
+    api(`/repos/${home}/git/refs/heads/${branch}`, {
+      method: "PATCH",
+      body: JSON.stringify({ sha, force: true }),
+    });
   async function pull(repo: string, url: string) {
     const number = new RegExp(
       `^https://github\\.com/${repo.replace(/[.]/g, "\\.")}/pull/(\\d+)$`,
@@ -346,31 +396,42 @@ export function githubAtlas(
   }
   return {
     page: (repo, path) => publicPage(repo, path, send),
-    async refresh({ repo, url, path, group }) {
+    async refresh({ repo, url, path, group, cid }) {
       const pr = await pull(repo, url);
+      const home: string | undefined = pr.head.repo?.full_name;
       // GitHub needs a moment to find out; null means not yet.
-      if (pr.mergeable !== false || pr.draft) return;
+      if (!home || pr.state !== "open" || pr.mergeable !== false || pr.draft)
+        return;
+      const base: string = pr.base.ref;
+      const parent: string = (await api(`/repos/${repo}/git/ref/heads/${base}`))
+        .object.sha;
       const { parents } = await api(
-        `/repos/${repo}/git/commits/${pr.head.sha}`,
+        `/repos/${home}/git/commits/${pr.head.sha}`,
       );
-      const [ours, before, now] = await Promise.all(
-        [pr.head.sha, parents[0].sha, pr.base.ref].map((ref) =>
-          pageAt(repo, path, ref),
-        ),
-      );
-      const listed = now?.groups?.[group]?.cid;
+      const [page, before, current] = await Promise.all([
+        pageAt(home, path, pr.head.sha),
+        pageAt(home, path, parents[0].sha),
+        pageAt(repo, path, parent),
+      ]);
       // Another version of the group is for the next publish to decide on.
-      if (!ours || listed !== before?.groups?.[group]?.cid) return;
-      await this.propose!({
-        repo,
-        branch: pr.head.ref,
+      if (
+        page?.groups?.[group]?.cid !== cid ||
+        current?.groups?.[group]?.cid !== before?.groups?.[group]?.cid
+      )
+        return;
+      if (home !== repo) await syncFork(home, base, parent);
+      const sha = await commitPage({
+        home,
+        parent,
         path,
         group,
-        replaces: listed,
-        content: JSON.stringify(ours),
-        title: pr.title,
-        body: pr.body ?? "",
+        page,
+        current,
+        message: pr.title,
       });
+      const branch: string = pr.head.ref;
+      const ref = await api(`/repos/${home}/git/ref/heads/${branch}`);
+      if (ref?.object.sha === pr.head.sha) await moveBranch(home, branch, sha);
     },
     async status(repo, url) {
       const pr = await pull(repo, url);
@@ -414,38 +475,21 @@ export function githubAtlas(
           "Atlas verification branch already exists. Use a fresh verification ID.",
         );
       const page = JSON.parse(content) as CountyPage;
-      if (current) {
-        // The content was built minutes ago. Keep what other groups merged since.
-        page.groups = Object.fromEntries(
-          Object.entries({
-            ...current.groups,
-            [group]: page.groups[group]!,
-          }).sort(([a], [b]) => (a < b ? -1 : 1)),
-        );
-      }
-      const post = (to: string, body: unknown, method = "POST") =>
-        api(`/repos/${home}/git/${to}`, { method, body: JSON.stringify(body) });
-      const base_tree = (await api(`/repos/${home}/git/commits/${parent}`)).tree
-        .sha;
-      const tree = await post("trees", {
-        base_tree,
-        tree: [
-          {
-            path,
-            mode: "100644",
-            type: "blob",
-            content: JSON.stringify(page, null, 2) + "\n",
-          },
-        ],
-      });
-      const { sha } = await post("commits", {
+      const sha = await commitPage({
+        home,
+        parent,
+        path,
+        group,
+        page,
+        current,
         message: title,
-        tree: tree.sha,
-        parents: [parent],
       });
-      if (ref)
-        await post(`refs/heads/${branch}`, { sha, force: true }, "PATCH");
-      else await post("refs", { ref: "refs/heads/" + branch, sha });
+      if (ref) await moveBranch(home, branch, sha);
+      else
+        await api(`/repos/${home}/git/refs`, {
+          method: "POST",
+          body: JSON.stringify({ ref: "refs/heads/" + branch, sha }),
+        });
       if (open) {
         await api(`/repos/${repo}/pulls/${open.number}`, {
           method: "PATCH",

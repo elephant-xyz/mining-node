@@ -1155,27 +1155,31 @@ test("a proposal in conflict is put on the current page, unless its own group ch
     draft: false,
     title: "GA/henry: tax group",
     body: "Tax",
-    head: { sha: "head", ref: "mining-node/tax-ga-henry" },
+    head: {
+      sha: "head",
+      ref: "mining-node/tax-ga-henry",
+      repo: { full_name: "o/atlas" },
+    },
     base: { ref: "main" },
   };
   let written: unknown[] = [];
+  let branch = "head";
   const send = (async (url: string, init: RequestInit = {}) => {
     const { pathname, searchParams } = new URL(url);
-    const at = pathname.slice("/repos/o/atlas".length);
+    const [, repo, at] = /^\/repos\/(\w+\/atlas)(.*)$/.exec(pathname)!;
     if (init.method) {
+      assert.equal(repo, pull.head.repo.full_name);
       written.push([init.method, at, JSON.parse(String(init.body))]);
       return Response.json({ sha: "new" });
     }
     const file = pages[searchParams.get("ref")!];
     const content = Buffer.from(JSON.stringify(file ?? 0)).toString("base64");
     const answers: Record<string, unknown> = {
-      "": { default_branch: "main" },
       "/pulls/7": pull,
-      "/pulls": [pull],
       "/git/commits/head": { parents: [{ sha: "parent" }] },
       "/git/commits/now": { tree: { sha: "tree" } },
       "/git/ref/heads/main": { object: { sha: "now" } },
-      ["/git/ref/heads/" + pull.head.ref]: { object: { sha: "head" } },
+      ["/git/ref/heads/" + pull.head.ref]: { object: { sha: branch } },
       ["/contents/" + path]: file && { content },
     };
     assert.ok(at in answers, at);
@@ -1183,14 +1187,15 @@ test("a proposal in conflict is put on the current page, unless its own group ch
       status: answers[at] ? 200 : 404,
     });
   }) as typeof fetch;
-  const refresh = async (now: unknown) => {
-    pages.now = pages.main = now;
+  const refresh = async (now: unknown, cid = "ours") => {
+    pages.now = now;
     written = [];
     await githubAtlas("token", send).refresh!({
       repo: "o/atlas",
       url: pull.html_url,
       path,
       group: "tax",
+      cid,
     });
     // oxlint-disable-next-line typescript/no-explicit-any -- bodies of many shapes
     return written as [string, string, any][];
@@ -1203,7 +1208,6 @@ test("a proposal in conflict is put on the current page, unless its own group ch
       "POST /git/trees",
       "POST /git/commits",
       "PATCH /git/refs/heads/mining-node/tax-ga-henry",
-      "PATCH /pulls/7",
     ],
   );
   assert.deepEqual(
@@ -1211,11 +1215,26 @@ test("a proposal in conflict is put on the current page, unless its own group ch
     page({ county: "sibling", tax: "ours" }),
   );
   assert.deepEqual(writes[1][2].parents, ["now"]);
-  assert.deepEqual(writes[3][2], { title: pull.title, body: pull.body });
+  assert.deepEqual(writes[2][2], { sha: "new", force: true });
+  pull.head.repo.full_name = "fork/atlas";
+  assert.deepEqual(await refresh(page({ county: "sibling" })), writes);
 
+  // The group is new to the page, so any version there is somebody else's.
   assert.deepEqual(await refresh(page({ tax: "somebody else's" })), []);
-  for (const change of [{ mergeable: null }, { draft: true }]) {
-    Object.assign(pull, { mergeable: false, draft: false }, change);
+  assert.deepEqual(await refresh(page({ county: "sibling" }), "other"), []);
+  // Somebody pushed meanwhile.
+  branch = "newer";
+  assert.ok(
+    (await refresh(page({ county: "sibling" }))).every(([m]) => m === "POST"),
+  );
+  branch = "head";
+  const open = { state: "open", mergeable: false, draft: false };
+  for (const change of [
+    { mergeable: null },
+    { draft: true },
+    { state: "closed" },
+  ]) {
+    Object.assign(pull, open, change);
     assert.deepEqual(await refresh(page({ county: "sibling" })), []);
   }
 });
