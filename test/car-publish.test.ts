@@ -33,7 +33,6 @@ import type {
   SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
 import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
-import { platformCheckId, platformFeed } from "../src/updates.ts";
 import {
   moveRowsNext,
   addUnplanned,
@@ -53,6 +52,7 @@ import {
   pinalPlanReport,
   tmpRoot,
   type HarnessHooks,
+  stageUpdate,
 } from "./shared-input-harness.ts";
 
 test("CLI hash receives the confirmed root and composite key and emits only the merged CAR", async (t) => {
@@ -2671,39 +2671,6 @@ for (const at of ["beforeRun", "afterRun"] as const)
     assert.deepEqual(p.inputs, [["100=one"]]);
   });
 
-/** Stages a release, and says whether the node now stops for it. */
-async function stageUpdate(
-  t: TestContext,
-  { root, h }: Awaited<ReturnType<typeof makePublisher>>,
-) {
-  const { send } = process;
-  process.send = () => true;
-  process.env.MINING_RELEASES = join(root, "releases");
-  t.after(() => {
-    process.send = send;
-    delete process.env.MINING_RELEASES;
-  });
-  h.stores.set(
-    "NodeUpdater::studio",
-    new Map([
-      [
-        "platform",
-        {
-          result: "staged",
-          version: "9.9.9",
-          checkedAt: Date.now(),
-          checkId: platformCheckId(platformFeed()!),
-        },
-      ],
-    ]),
-  );
-  const fleet = h.stores.get("HarvestFleet::studio")!;
-  return async () => {
-    await h.invoke("HarvestFleet", "studio", "reconcile");
-    return Boolean((fleet.get("status") as { draining?: boolean }).draining);
-  };
-}
-
 test("an update cuts an upload in its first half hour only, and no build", async (t) => {
   const p = await makePublisher(t);
   const stops = await stageUpdate(t, p);
@@ -2735,22 +2702,28 @@ test("an update cuts an upload in its first half hour only, and no build", async
   ]);
 });
 
-test("an update cuts the upload of a CAR once, and the same CAR goes out after it", async (t) => {
-  const p = await makePublisher(t);
-  await p.seed("100", "100=one");
-  const resume = await crashedPass(p, "afterRun", "upload-artifacts");
-  const [built] = await carNames(p.dir);
-  const stops = await stageUpdate(t, p);
-  const seen: boolean[] = [];
-  p.faults.before = async (command) => {
-    if (command === "upload") seen.push(await stops());
-  };
-  const s = await resume();
-  assert.equal(s.stage, "published", s.error);
-  assert.equal(s.pending!.cid, built);
-  assert.deepEqual(p.inputs, [["100=one"]]);
-  assert.deepEqual(seen, [false, false]);
-});
+for (const again of [false, true])
+  test(`an update cuts the upload of a CAR once, and the same CAR goes out after it${again ? ", even if a later build gave it again" : ""}`, async (t) => {
+    const p = await makePublisher(t);
+    await p.seed("100", "100=one");
+    const resume = await crashedPass(p, "afterRun", "upload-artifacts");
+    const [built] = await carNames(p.dir);
+    if (again) {
+      const db = new DatabaseSync(join(p.dir, "catalog.sqlite"));
+      db.exec("UPDATE newest_car SET upload_started = 0");
+      db.close();
+    }
+    const stops = await stageUpdate(t, p);
+    const seen: boolean[] = [];
+    p.faults.before = async (command) => {
+      if (command === "upload") seen.push(await stops());
+    };
+    const s = await resume();
+    assert.equal(s.stage, "published", s.error);
+    assert.equal(s.pending!.cid, built);
+    assert.deepEqual(p.inputs, [["100=one"]]);
+    assert.deepEqual(seen, [false, false]);
+  });
 
 test("an update does not wait for an upload that has not begun", async (t) => {
   const p = await makePublisher(t, false, "County", ["County", "Tax"]);
@@ -4120,7 +4093,11 @@ test("a CAR whose upload failed is not packed", async (t) => {
  * Starts a publish and holds it in `during`. Restate drops every connection of a
  * node that does not answer for a while, but the node still works on the calls.
  */
-async function heldPublish(t: TestContext, during: "validate" | "upload") {
+async function heldPublish(
+  t: TestContext,
+  during: "validate" | "upload",
+  journal?: Map<string, unknown>,
+) {
   const p = await makePublisher(t);
   assert.equal((await p.run()).stage, "empty");
   await p.seed("100", "100=one");
@@ -4155,6 +4132,7 @@ async function heldPublish(t: TestContext, during: "validate" | "upload") {
         if (name === wanted) resolve();
       };
     });
+  p.hooks.journal = journal;
   const first = call("first", {}, connection);
   await held.promise;
   return {
@@ -4174,7 +4152,7 @@ for (const [during, name] of [
 ] as const)
   for (const finished of [false, true])
     test(`a call repeated after a connection lost during ${during} takes the ${finished ? "finished" : "running"} work over`, async (t) => {
-      const p = await heldPublish(t, during);
+      const p = await heldPublish(t, during, new Map());
       p.drop();
       if (finished) {
         const ended = p.step("afterRun", name);
@@ -4185,6 +4163,9 @@ for (const [during, name] of [
       const repeat = p.call("first");
       await joined;
       await setImmediate();
+      // The upload is as young as before.
+      if (!finished)
+        assert.equal(await (await stageUpdate(t, p))(), during === "upload");
       p.release();
       const status = await repeat;
       assert.equal(status.stage, "published", status.error);

@@ -1003,8 +1003,9 @@ export function sharedPublisher(deps: {
       deps.atWork?.set(ctx.key, 0);
       return true;
     });
-    // A repeated call does not run the step above again.
-    if (begins) deps.atWork?.set(ctx.key, 0);
+    // A repeated call does not run the step above again. It can join an upload
+    // that has begun.
+    if (begins && !deps.atWork?.has(ctx.key)) deps.atWork?.set(ctx.key, 0);
     return begins;
   }
 
@@ -3207,7 +3208,9 @@ export function sharedPublisher(deps: {
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
                 if (!ready.newest) return;
                 // The tables come second, when the CAR is there.
-                const again = catalog.newestCar()?.uploadStarted;
+                const again =
+                  catalog.hasCid(ready.cid) ||
+                  catalog.newestCar()?.uploadStarted;
                 deps.atWork?.set(ctx.key, again ? 0 : Date.now() + MAY_CUT_MS);
                 await catalog.startUpload(ready.cid);
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
