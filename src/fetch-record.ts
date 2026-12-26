@@ -5,7 +5,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import * as r from "@restatedev/restate-sdk";
-import { and, eq, max } from "drizzle-orm";
+import { and, eq, max, sql } from "drizzle-orm";
 import { pathFor } from "./archive.ts";
 import { StagedArtifactError, type ArtifactStore } from "./artifact-store.ts";
 import {
@@ -17,7 +17,12 @@ import {
 import { CliTransportError, failureReason } from "./cli-serve.ts";
 import { resolveSourceConfig, type SharedInputCountyConfig } from "./config.ts";
 import { CATCH_UP_RUN, catchUpTarget, storeCatchUp } from "./catch-up.ts";
-import { isCurrentVersion, syncCountyDb, type CountyDb } from "./county-db.ts";
+import {
+  countyDbClient,
+  isCurrentVersion,
+  syncCountyDb,
+  type CountyDb,
+} from "./county-db.ts";
 import type { CountyJob } from "./county-jobs.ts";
 import {
   camoucatPython,
@@ -177,6 +182,29 @@ const thisRequest = ({ plan, sourceId, runId, recordIndex }: FetchInput) =>
     eq(requests.runId, runId),
     eq(requests.recordIndex, recordIndex),
   );
+const prepareRequest = (db: Pick<CountyDb, "select">) =>
+  db
+    .select()
+    .from(requests)
+    .where(
+      and(
+        eq(requests.sourceId, sql.placeholder("sourceId")),
+        eq(requests.configCommit, sql.placeholder("configCommit")),
+        eq(requests.runId, sql.placeholder("runId")),
+        eq(requests.recordIndex, sql.placeholder("recordIndex")),
+      ),
+    )
+    .prepare();
+const requestQueries = new WeakMap<object, ReturnType<typeof prepareRequest>>();
+/** Asked for every record, so the statement is kept with its database. */
+function readRequest(db: Pick<CountyDb, "select">, input: FetchInput) {
+  const key = countyDbClient(db);
+  let query = requestQueries.get(key);
+  if (!query) requestQueries.set(key, (query = prepareRequest(db)));
+  const { plan, sourceId, runId, recordIndex } = input;
+  const { configCommit } = plan;
+  return query.get({ sourceId, configCommit, runId, recordIndex });
+}
 const archiveKey = (input: FetchInput) => ({
   fips: input.plan.fips,
   configCommit: input.plan.configCommit,
@@ -210,7 +238,7 @@ export function saveDownload(
   const fetchedCommit = got.found ? undefined : plan.scriptsCommit;
   db.transaction(
     (tx) => {
-      const found = tx.select().from(requests).where(thisRequest(input)).get();
+      const found = readRequest(tx, input);
       // After a redo was stopped, its number can go to another record.
       const recordId = basename(got.archive.location, ".zip");
       const request =
@@ -307,7 +335,7 @@ export function createRecordFetcher(deps: FetchDeps) {
   ): Promise<Download> {
     const { fips } = input.plan;
     const db = deps.db(fips);
-    const request = db.select().from(requests).where(thisRequest(input)).get();
+    const request = readRequest(db, input);
     if (!request) return { outcome: "gone" };
     const key = request.archiveId
       ? catchUpTarget(db, fips, request.archiveId)

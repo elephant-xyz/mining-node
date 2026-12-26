@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import fsPromises, { readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { eq, gt, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
@@ -360,14 +361,26 @@ test("a push-back while a ZIP is being stored starts nothing new and keeps the Z
   assert.ok((await n.status()).blockedUntil);
 });
 
-test("a turn takes 300 records", async (t) => {
+test("a turn takes 300 records, and asks for them with one statement", async (t) => {
   const ids = Array.from({ length: 301 }, (_, i) => String(i + 1));
   const n = await pinal(t, {
     ids,
     source: { pacing: { minGapMs: 0, concurrency: 50 } },
   });
+  const { prepare } = DatabaseSync.prototype;
+  const asked: string[] = [];
+  t.mock.method(
+    DatabaseSync.prototype,
+    "prepare",
+    function (this: DatabaseSync, query: string) {
+      if (/^select .* from "requests" .*"record_index" = \?/.test(query))
+        asked.push(query);
+      return prepare.call(this, query);
+    },
+  );
   await n.advanceBatched();
   assert.equal(n.fetched.length, 300);
+  assert.equal(asked.length, 1);
   await n.advanceBatched();
   assert.equal(n.fetched.length, 301);
 });
