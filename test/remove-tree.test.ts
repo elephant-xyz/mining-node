@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { removeTree } from "../src/remove-tree.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { removeTree, removeTreeNow } from "../src/remove-tree.ts";
 import { tmpRoot } from "./shared-input-harness.ts";
 
 test("removeTree deletes folders, a missing one too, and never what a link points to", async (t) => {
@@ -43,4 +45,30 @@ test("a folder that is not there does not wait for the deletion of others", asyn
     removeTree(join(root, "missing")).then(() => order.push("missing")),
   ]);
   assert.deepEqual(order, ["missing", "dir"]);
+});
+
+test("a slow deletion pauses again and again, and still deletes everything", async (t) => {
+  const root = await tmpRoot(t, "remove-tree-");
+  const dir = join(root, "dir");
+  await mkdir(dir);
+  for (let i = 0; i < 40_000; i += 1000)
+    await Promise.all(
+      Array.from({ length: 1000 }, (_, n) =>
+        writeFile(join(dir, `${i + n}.zip`), ""),
+      ),
+    );
+  let ended = false;
+  const removed = removeTreeNow(dir, true).finally(() => (ended = true));
+  let pauses = 0;
+  while (!ended) {
+    const processes = execFileSync("ps", ["-axo", "stat,command"], {
+      encoding: "utf8",
+    }).split("\n");
+    if (processes.some((p) => p.startsWith("T") && p.endsWith("-- " + dir)))
+      pauses++;
+    await wait(10);
+  }
+  await removed;
+  assert.ok(pauses > 0);
+  assert.equal(existsSync(dir), false);
 });
