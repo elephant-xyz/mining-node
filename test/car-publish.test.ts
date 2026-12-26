@@ -2408,6 +2408,114 @@ test("a CAR that waited long for its upload takes the new records just before it
   assert.equal((await run()).stage, "unchanged");
 });
 
+/** A group on Atlas with 100, and an open proposal that adds 200. */
+async function openProposal(p: Awaited<ReturnType<typeof makePublisher>>) {
+  await p.seed("100", "100=one");
+  p.atlas.setPrStatus((await p.run()).pending!.pr, "merged");
+  await p.seed("200", "200=two");
+  const s = await p.run();
+  assert.notEqual(s.last!.cid, s.pending!.cid);
+  return s.pending!;
+}
+
+for (const step of ["build-snapshot", "upload-artifacts"])
+  test(`a proposal that merges just before ${step} becomes the base of the next one`, async (t) => {
+    const p = await makePublisher(t);
+    const open = await openProposal(p);
+    await p.seed("300", "300=three");
+    let merged = false;
+    p.hooks.beforeRun = async (_service, _key, name) => {
+      if (name !== step || merged) return;
+      merged = true;
+      p.atlas.setPrStatus(open.pr, "merged");
+      await p.seed("400", "400=four");
+    };
+    slowUploads(t);
+    const s = await p.run();
+    assert.equal(s.stage, "published", s.error);
+    assert.deepEqual([s.last!.cid, s.last!.pr], [open.cid, open.pr]);
+    assert.notEqual(s.pending!.pr, open.pr);
+    assert.equal(
+      await readCar(p.dir, s.pending!.cid),
+      "100=one,200=two,300=three,400=four",
+    );
+  });
+
+test("a merge that only the catalog has noted does not stop the restarted upload", async (t) => {
+  const p = await makePublisher(t);
+  const open = await openProposal(p);
+  await p.seed("300", "300=three");
+  const resume = await crashedPass(p, "beforeRun", "upload-artifacts");
+  p.atlas.setPrStatus(open.pr, "merged");
+  await p.seed("400", "400=four");
+  slowUploads(t);
+  p.hooks.afterRun = (_service, _key, name) => {
+    if (name === "upload-artifacts") throw Error("stopped");
+  };
+  await assert.rejects(resume(), /stopped/);
+  delete p.hooks.afterRun;
+  p.network.offline = true;
+  const failed = await resume();
+  assert.match(failed.error!, /offline/);
+  assert.deepEqual([failed.last!.cid, failed.pending], [open.cid, undefined]);
+  p.network.offline = false;
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.last!.cid, open.cid);
+  assert.equal(
+    await readCar(p.dir, s.pending!.cid),
+    "100=one,200=two,300=three,400=four",
+  );
+});
+
+test("an outdated copy of the Atlas page does not block the group", async (t) => {
+  const p = await makePublisher(t);
+  const open = await openProposal(p);
+  const old = structuredClone([...p.atlas.pages][0][1]);
+  p.atlas.setPrStatus(open.pr, "merged");
+  await p.seed("300", "300=three");
+  const { page } = p.atlas.atlas;
+  p.atlas.atlas.page = async (repo, path, fresh) =>
+    fresh ? page(repo, path) : structuredClone(old);
+  const s = await p.run();
+  assert.equal(s.stage, "published", s.error);
+  assert.equal(s.last!.cid, open.cid);
+});
+
+for (const full of [false, true])
+  test(`another publisher's CID is not replaced ${full ? "by a full build" : "by a CAR"}, also if only GitHub itself lists it yet`, async (t) => {
+    const p = await makePublisher(t);
+    if (full) await p.repin(COMMIT_B);
+    const open = await openProposal(p);
+    const [path, old] = structuredClone([...p.atlas.pages][0]);
+    p.atlas.setPrStatus(open.pr, "merged");
+    p.atlas.pages.get(path)!.groups.county.cid = "other";
+    await p.seed("300", "300=three");
+    const { page } = p.atlas.atlas;
+    p.atlas.atlas.page = async (repo, at, fresh) =>
+      fresh ? page(repo, at) : structuredClone(old);
+    const s = await p.run();
+    assert.equal(s.stage, "blocked");
+    assert.match(s.error!, /baseline changed/);
+    assert.equal(p.atlas.proposals.length, 2);
+  });
+
+test("a foreign group that only GitHub itself lists yet stops the first CAR", async (t) => {
+  const p = await makePublisher(t);
+  const foreign = {
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: { county: { cid: "other", schema: "schema", tables: "tables" } },
+  };
+  p.atlas.atlas.page = async (_repo, _path, fresh) =>
+    fresh ? structuredClone(foreign) : null;
+  const zip = await p.seed("100", "100=one");
+  assert.match((await p.run()).error!, /set publish.allowReplace/);
+  assert.ok(existsSync(zip));
+  assert.deepEqual(p.inputs, []);
+});
+
 test("a CAR whose upload failed goes out unchanged, however long it waits", async (t) => {
   const { seed, run, network, inputs } = await makePublisher(t);
   await seed("100", "100=one");

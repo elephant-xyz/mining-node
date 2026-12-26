@@ -604,6 +604,24 @@ test("GitHub reports merged, open or closed for this repository's pull requests 
   );
 });
 
+test("a fresh Atlas page comes from the GitHub API, not from the cached copy", async () => {
+  const send = (async (url: string) =>
+    new URL(url).host === "api.github.com"
+      ? Response.json({
+          content: Buffer.from('{"groups":{"tax":{"cid":"new"}}}').toString(
+            "base64",
+          ),
+        })
+      : Response.json({
+          groups: { tax: { cid: "old" } },
+        })) as unknown as typeof fetch;
+  const { page } = githubAtlas("token", send);
+  const cid = async (fresh?: boolean) =>
+    (await page("o/atlas", "counties/FL/lake.json", fresh))?.groups.tax.cid;
+  assert.equal(await cid(), "old");
+  assert.equal(await cid(true), "new");
+});
+
 test("an open proposal keeps its validated records through later attempts and the next merge", async () => {
   const s = await setup();
   await s.addRun("r1", 1);
