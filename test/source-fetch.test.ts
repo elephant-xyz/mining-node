@@ -1004,6 +1004,31 @@ test("a failed day that always holds the site does not keep an older one from it
   assert.equal(n.fetched.at(-1), "once");
 });
 
+test("a day that meets the closed gate, without a request to the site, keeps its turn", async (t) => {
+  // Each failed record closes the gate as the last request of its turn.
+  let asked = 4;
+  const n = await dated(
+    t,
+    { "2026-12-03": ["r1", "r2", "r3", "r4"], "2026-12-02": ["good"] },
+    { backfill, batchSize: 1 },
+    async (row) => {
+      if (asked-- <= 0)
+        return {
+          ok: false,
+          report: { error_kind: "rate_limited", unasked: true },
+        };
+      return idOf(row) === "good" ? { ok: true, report: {} } : broken;
+    },
+  );
+  for (let i = 0; i < 3; i++) {
+    do await n.advance();
+    while (!(await n.status()).blockedUntil);
+    asked = 1;
+    n.h.advanceClock(100_000);
+  }
+  assert.equal(n.db.select().from(records).all().length, 1);
+});
+
 const hopeless = {
   "holds the site": () => limited(1),
   "breaks the listing": () => ({ ok: true, report: { count: 1 } }),

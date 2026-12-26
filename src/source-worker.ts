@@ -141,6 +141,8 @@ type Outcome = {
   stopped?: SiteStop;
 };
 
+const askedSite = (one: FetchResult) =>
+  one.outcome !== "stopped" || !one.stopped.unasked;
 type Listing = { listed: boolean; stopped?: SiteStop };
 
 const LIST_CHUNK = 1000;
@@ -615,11 +617,12 @@ export function sourceWorker(
         const waiting = picked.rows;
         let fetched = 0;
         let stopped: SiteStop | undefined;
+        let asked = false;
         let halted: string | undefined;
         if (batched) {
           if (waiting.length && !(await deps.paused(ctx))) {
             const signal = ctx.request().attemptCompletedSignal;
-            ({ fetched, stopped, halted } = await ctx.run(
+            ({ fetched, stopped, asked, halted } = await ctx.run(
               "fetch-batch",
               async () => {
                 const began = Date.now();
@@ -632,6 +635,7 @@ export function sourceWorker(
                 const atSite = new Set<number>();
                 let done = 0;
                 let batchStopped: SiteStop | undefined;
+                let batchAsked = false;
                 let batchHalted: string | undefined;
                 const fill = () => {
                   if (
@@ -669,6 +673,7 @@ export function sourceWorker(
                 const settle = (one: FetchResult) => {
                   active.delete(one.recordIndex);
                   atSite.delete(one.recordIndex);
+                  batchAsked ||= askedSite(one);
                   if (one.outcome === "fetched") done++;
                   else if (one.outcome === "halted") batchHalted = one.error;
                   else if (
@@ -684,6 +689,7 @@ export function sourceWorker(
                 return {
                   fetched: done,
                   stopped: batchStopped,
+                  asked: batchAsked,
                   halted: batchHalted,
                 };
               },
@@ -714,6 +720,7 @@ export function sourceWorker(
             if (!active.size) break;
             const one = await firstOf([...active.values()]);
             active.delete(one.recordIndex);
+            asked ||= askedSite(one);
             if (one.outcome === "fetched") {
               fetched++;
               if (!catchingUp) s.prepared = (s.prepared ?? 0) + 1;
@@ -740,6 +747,8 @@ export function sourceWorker(
         }
         if (halted)
           throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
+        // An older release journaled the batch without `asked`.
+        if (asked !== false) delete stopped?.unasked;
         if (catchingUp) return { more: false, retryOnly: false, stopped };
         // A list can have more than a million rows left.
         const left = await step("left", async () => {
@@ -803,7 +812,8 @@ export function sourceWorker(
         delete s.proxyFailures;
         delete s.proxyRoute;
         if (run.stopped) {
-          if (retry) retry.heldAt = end;
+          if (run.stopped.unasked) isRetry = undefined;
+          else if (retry) retry.heldAt = end;
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);

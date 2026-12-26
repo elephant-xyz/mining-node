@@ -54,7 +54,7 @@ async function setup(t: TestContext, continuous = false) {
   const portal = {
     foreign: false,
     merged: false,
-    limited: null as Record<string, string | number> | null,
+    limited: null as Record<string, string | number | boolean> | null,
     badList: "",
     held: false,
     bad: "",
@@ -451,6 +451,10 @@ test("a failed day whose retry is held lets the next day go first", async (t) =>
   s.portal.bad = "";
   s.tick(s.c.retryMs);
   s.portal.limited = { retry_after_seconds: 1 };
+  assert.ok((await s.advance("prepare")).blockedUntil);
+  // The next day meets the closed gate and did not have its turn yet.
+  s.portal.limited = { unasked: true };
+  s.tick(s.c.retryMs);
   assert.ok((await s.advance("prepare")).blockedUntil);
   s.portal.limited = null;
   s.tick(s.c.retryMs);

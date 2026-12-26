@@ -82,7 +82,11 @@ type Progress = WorkerStatus &
 export function paced(cli: Cli, gate: Gate): Cli {
   return async (args, timeout, env) => {
     const id = await gate.acquire().catch(() => null);
-    if (!id) return { ok: false, report: { error_kind: "rate_limited" } };
+    if (!id)
+      return {
+        ok: false,
+        report: { error_kind: "rate_limited", unasked: true },
+      };
     let status: number | "refused" = 500;
     let retryAfter: string | undefined;
     try {
@@ -246,10 +250,12 @@ export function miningWorker(deps: {
     result.fetched = run.fetched > 0;
     const end = await ctx.date.now();
     // Alternate retries with new batches so one bad record cannot stall a backfill.
-    s.retried = !!retry;
+    const unasked = run.stopped?.unasked;
+    if (!unasked) s.retried = !!retry;
     if (run.stopped) {
       // Nor can one day that is held each time keep the other retries waiting.
-      if (retry) retries.push(...retries.splice(retries.indexOf(retry), 1));
+      if (retry && !unasked)
+        retries.push(...retries.splice(retries.indexOf(retry), 1));
       s.blockedUntil =
         end + Math.max(c.retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
     } else {
