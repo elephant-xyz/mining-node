@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -3001,6 +3002,23 @@ test("in-process publishConcurrency caps simultaneous SharedPublisher builds acr
 
   const cappedRuns = runAll(keys.slice(0, 4));
   await waitForBuilds(2);
+  // The other two still read their outputs, and need their locks for that.
+  const stageOf = (key: string) =>
+    (
+      h.stores.get("SharedPublisher::" + key)?.get("status") as
+        | SharedPublisherStatus
+        | undefined
+    )?.stage;
+  const lockOf = (g: string) =>
+    join(root, "publish-shared", "04021", groupKey(g), ".lock");
+  for (
+    let i = 0;
+    i < 1000 &&
+    (keys.slice(0, 4).some((key) => stageOf(key) !== "building") ||
+      groups.slice(0, 4).filter((g) => existsSync(lockOf(g))).length !== 2);
+    i++
+  )
+    await wait(10);
   await wait(30);
   assert.equal(maxActiveBuilds, 2);
 

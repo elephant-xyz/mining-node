@@ -76,11 +76,10 @@ test(
       const transform = cliFlag(args, "--transform");
       const input = cliFlag(args, "--input-zip");
       const commit = env!.ELEPHANT_CLI_CONFIGURATIONS_REF!;
-      transformed.push(`${transform} ${commit}`);
+      const nth = transformed.push(`${transform} ${commit}`);
       await wait(150);
       // The change must come in mid-run, however long the first publish takes.
-      if (commit === COMMIT_A && transformed.length > FREE)
-        await changed.promise;
+      if (commit === COMMIT_A && nth > FREE) await changed.promise;
       await writeFile(cliFlag(args, "--output-zip"), `${transform} ${input}`);
       return fakeTransformReport({
         transform,

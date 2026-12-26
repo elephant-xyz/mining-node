@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -384,22 +383,43 @@ type WriteCall = {
 type WriteReply = { result?: unknown; error?: Error; blocked?: boolean };
 
 // A publish pass opens the catalog about ten times, and a new thread takes up
-// to a second on a busy machine. Two builds run at once.
+// to a second on a busy machine. So two of them stay, with about 90 MiB each.
 const IDLE_WRITERS = 2;
 const idleWriters: ReturnType<typeof startWriter>[] = [];
 
+/** A thread that answers one message at a time. */
 function startWriter() {
   const worker = new Worker(new URL(import.meta.url), {
     workerData: { catalogWriter: true },
   });
-  const { promise: ended, reject } = Promise.withResolvers<never>();
-  ended.catch(() => {});
+  let asked: PromiseWithResolvers<WriteReply> | undefined;
+  let stopped: Error | undefined;
   let cause: unknown;
+  worker.on("message", (reply: WriteReply) => asked?.resolve(reply));
   worker.on("error", (e) => (cause = e));
-  worker.on("exit", () =>
-    reject(Error("The catalog thread stopped", { cause })),
-  );
-  return { worker, ended };
+  worker.on("exit", () => {
+    stopped = Error("The catalog thread stopped", { cause });
+    const idle = idleWriters.indexOf(writer);
+    if (idle >= 0) idleWriters.splice(idle, 1);
+    asked?.reject(stopped);
+  });
+  const writer = {
+    worker,
+    /** `null` ends the thread, which is no answer: it always rejects. */
+    async ask(message: WriteCall | null) {
+      if (stopped) throw stopped;
+      worker.ref();
+      try {
+        worker.postMessage(message);
+        asked = Promise.withResolvers();
+        return await asked.promise;
+      } finally {
+        asked = undefined;
+        worker.unref();
+      }
+    },
+  };
+  return writer;
 }
 
 /**
@@ -411,7 +431,7 @@ export class SharedPublisherCatalog {
   private readonly db: DatabaseSync;
   private readonly newer: Record<string, string>;
   private thread?: ReturnType<typeof startWriter>;
-  private writing = false;
+  private writing?: Promise<WriteReply>;
 
   private constructor(
     work: string,
@@ -431,19 +451,16 @@ export class SharedPublisherCatalog {
   private async inThread(method: WriteCall["method"], args: unknown[]) {
     // The thread's next message would answer both.
     if (this.writing) throw Error("The catalog is still writing");
-    this.writing = true;
+    // Its thread may work for another catalog by now.
+    if (!this.db.isOpen) throw Error("The catalog is closed");
+    this.thread ??= idleWriters.pop() ?? startWriter();
+    this.writing = this.thread.ask({ work: this.work, method, args });
     try {
-      const { worker, ended } = (this.thread ??=
-        idleWriters.pop() ?? startWriter());
-      worker.ref();
-      worker.postMessage({ work: this.work, method, args } satisfies WriteCall);
-      const [reply] = await Promise.race([once(worker, "message"), ended]);
-      const { result, error, blocked } = reply as WriteReply;
+      const { result, error, blocked } = await this.writing;
       if (error) throw blocked ? new Blocked(error.message) : error;
       return result;
     } finally {
-      this.writing = false;
-      this.thread?.worker.unref();
+      this.writing = undefined;
     }
   }
 
@@ -565,16 +582,15 @@ export class SharedPublisherCatalog {
   /** The thread closes last, as that moves the log into the file. */
   async close() {
     this.db.close();
-    const { thread } = this;
+    const { thread, work } = this;
     if (!thread) return;
+    await this.writing?.catch(() => {});
     try {
-      await this.inThread("close", []);
-      if (idleWriters.length < IDLE_WRITERS)
+      const { error } = await thread.ask({ work, method: "close", args: [] });
+      if (!error && idleWriters.length < IDLE_WRITERS)
         return void idleWriters.push(thread);
     } catch {}
-    thread.worker.ref();
-    thread.worker.postMessage(null);
-    await thread.ended.catch(() => {});
+    await thread.ask(null).catch(() => {});
   }
 
   // A successful identity-aware build is the proof needed to compact its
