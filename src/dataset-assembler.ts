@@ -777,17 +777,22 @@ export function datasetAssembler(deps: {
             next: AssemblyJobState,
             fields?: Partial<typeof datasets.$inferInsert>,
           ) =>
-            ctx.run("save-job", () => {
-              // Newer scripts may still manage what stopped these for good.
-              const job =
-                next.phase === "failed" && !isCurrentVersion(db, plan)
-                  ? freshJob(next.attempts)
-                  : next;
-              db.update(datasets)
-                .set({ job, updatedAt: next.updatedAt, ...fields })
-                .where(thisDataset)
-                .run();
-            });
+            ctx.run("save-job", () =>
+              db.transaction(
+                (tx) => {
+                  // Newer scripts may manage what stopped these for good.
+                  const job =
+                    next.phase === "failed" && !isCurrentVersion(tx, plan)
+                      ? freshJob(next.attempts)
+                      : next;
+                  tx.update(datasets)
+                    .set({ job, updatedAt: next.updatedAt, ...fields })
+                    .where(thisDataset)
+                    .run();
+                },
+                { behavior: "immediate" },
+              ),
+            );
 
           if (row.status === "completed") {
             if (!job) return;

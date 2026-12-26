@@ -43,6 +43,7 @@ import { alias, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import { oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
 import {
   countyMigrated,
+  isCurrentVersion,
   openCountyDb,
   setScripts,
   syncCountyDb,
@@ -179,14 +180,21 @@ const lastRow = (db: CountyDb, table: typeof records | typeof requests) =>
     .from(table)
     .get()!.rowid;
 
-/** Whether a county's work can still be under several versions. */
+/**
+ * Whether a county's work can still be under several versions, or an earlier
+ * release changed its plan and left the row of other scripts behind.
+ */
 export function neverAdopted(
   { migrated, get }: Pick<CountyDbs, "migrated" | "get">,
-  fips: string,
+  plan: CountyPlan,
 ) {
+  const { fips } = plan;
   try {
+    if (!migrated(fips)) return false;
+    const db = get(fips);
     return (
-      migrated(fips) && !get(fips).select().from(county).get()?.configCommit
+      !db.select().from(county).get()?.configCommit ||
+      !isCurrentVersion(db, plan)
     );
   } catch (e) {
     // Going on might fetch old work again. The switch reports what is wrong and
@@ -207,6 +215,9 @@ export async function switchPlan(
   db.run(sql`PRAGMA cache_size = -262144`);
   if (!previous || !rowsCanStay(db, plan, previous)) {
     await adoptConfig(db, plan, previous);
+    // Rows that were under this version already did not move.
+    if (previous && scriptsOf(previous) !== scriptsOf(plan))
+      await tryStoppedAgain(db, plan);
     return plan;
   }
   const { configCommit } = previous;
@@ -232,7 +243,12 @@ function rowsCanStay(db: CountyDb, plan: CountyPlan, previous: CountyPlan) {
   )
     return false;
   const workOf = (p: CountyPlan) => [
-    Object.entries(p.sources).map(([id, { mode, host }]) => [id, mode, host]),
+    Object.fromEntries(
+      Object.entries(p.sources).map(([id, { mode, host }]) => [
+        id,
+        mode + host,
+      ]),
+    ),
     p.datasets,
     p.transforms,
     p.publications,

@@ -1122,6 +1122,29 @@ test("the same scripts again, as after other settings, try nothing again", async
   );
 });
 
+test("a new plan with the rows' own scripts again tries what others had failed", async (t) => {
+  const db = await openTestCounty(t);
+  halfway(db);
+  await adoptConfig(db, sacramento);
+  const now = await switchPlan(db, under(B), sacramento);
+  const tax = eq(steps.transformId, "tax");
+  db.update(steps).set({ status: "blocked" }).where(tax).run();
+  await switchPlan(db, withPermits(A), now);
+  assert.equal(db.$count(steps, eq(steps.status, "blocked")).sync(), 0);
+});
+
+test("a county whose plan an earlier release took back goes on", async (t) => {
+  const { db, pass, plan, tick } = await settledNode(t);
+  plan(sacramento);
+  await pass();
+  // What a rollback leaves: rows and plan of A, but the row of B's scripts.
+  await switchPlan(db, under(B), sacramento);
+  assert.equal(isCurrentVersion(db, sacramento), false);
+  tick(A_DAY); // Until then its sources are busy.
+  assert.deepEqual(versionsIn(await pass()), [A, undefined]);
+  assert.equal(isCurrentVersion(db, sacramento), true);
+});
+
 test("new scripts try the rejected steps of joined records again", async (t) => {
   const db = await openTestCounty(t);
   joinedCounty(db, ["deed-1"], { status: "completed" });
@@ -1350,8 +1373,16 @@ test("new scripts leave every row where it is and give failed work another try",
   const before = workUnder(db, A);
   plan(under(B));
 
-  // Its first pass may still be undone by a rollback.
+  // The release before could not go on from here after a rollback.
+  const releases = await mkdtemp(join(tmpdir(), "releases-"));
+  process.env.MINING_RELEASES = releases;
+  t.after(() => {
+    delete process.env.MINING_RELEASES;
+    return rm(releases, { recursive: true });
+  });
+  await writeFile(join(releases, "pending"), "");
   assert.match((await pass()).county!, /^switching/);
+  await rm(join(releases, "pending"));
   const { started, pinned } = await pass();
 
   const withNewScripts = { ...sacramento, scriptsCommit: B };
@@ -1380,7 +1411,6 @@ test("rows move once the plan changes, and keep the version that made them", asy
   const { db, pass, plan, configure, tick } = await settledNode(t);
   plan(under(B));
   await pass();
-  await pass();
   db.update(steps)
     .set({ status: "completed", madeCommit: B })
     .where(eq(steps.status, "ready"))
@@ -1404,7 +1434,6 @@ test("rows move once the plan changes, and keep the version that made them", asy
 test("going back to the scripts of the rows' own version works as well", async (t) => {
   const { db, pass, plan, configure, tick } = await settledNode(t);
   plan(under(B));
-  await pass();
   await pass();
   configure(3);
   tick(A_DAY);
@@ -1559,5 +1588,5 @@ test("a database that cannot be read does not count as switched", () => {
   const get = () => {
     throw Error("disk I/O error");
   };
-  assert.equal(neverAdopted({ migrated: () => true, get }, FIPS), true);
+  assert.equal(neverAdopted({ migrated: () => true, get }, sacramento), true);
 });

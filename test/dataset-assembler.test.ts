@@ -1243,6 +1243,8 @@ function assertJoinedOnce(s: Setup, count: number) {
     );
 }
 
+/** The next version changes nothing but the join script. */
+const newScripts = hillsboroughPlan(COMMIT_B);
 /** Where a change finds the join, and whose files are stored after it. */
 const CHANGED_DURING = [
   ["stage", (job) => job.sourceOffset === 25, COMMIT_B],
@@ -1250,27 +1252,37 @@ const CHANGED_DURING = [
   ["commit", (job) => job.committedRecords === 25, COMMIT_A],
   ["ack", (job) => job.ackOffset === 25, COMMIT_A],
 ] as [string, (job: AssemblyJobState) => boolean, string][];
-for (const [phase, half, madeBy] of CHANGED_DURING)
+/** Joins until then, changes the plan and goes on. Returns what was stored. */
+async function changeDuring(
+  s: Setup,
+  [phase, half]: (typeof CHANGED_DURING)[number],
+  next: CountyPlan,
+) {
+  await s.start(60);
+  const reached = () => {
+    const { job } = s.dataset();
+    return job?.phase === phase && half(job);
+  };
+  while (!reached()) await s.run();
+  const stored = s.joined().map(({ archiveId }) => archiveId);
+  s.h.sent.length = 0;
+
+  await s.adopt(next);
+  // A call that was still queued with the old plan.
+  const before = [s.dataset(), s.joined()];
+  await s.runWith(s.plan);
+  assert.deepEqual([s.dataset(), s.joined()], before);
+  assert.equal(s.h.sent.length, 0);
+
+  await s.run();
+  await s.drain();
+  return stored;
+}
+for (const moment of CHANGED_DURING) {
+  const [phase, , madeBy] = moment;
   test(`a configuration change during ${phase} still joins every parcel once`, async (t) => {
     const s = await setup(t, { cli: joinOfVersion });
-    await s.start(60);
-    const reached = () => {
-      const { job } = s.dataset();
-      return job?.phase === phase && half(job);
-    };
-    while (!reached()) await s.run();
-    const stored = s.joined().map(({ archiveId }) => archiveId);
-    s.h.sent.length = 0;
-
-    await s.adopt(changedPlan());
-    // A call that was still queued with the old plan.
-    const before = [s.dataset(), s.joined()];
-    await s.runWith(s.plan);
-    assert.deepEqual([s.dataset(), s.joined()], before);
-    assert.equal(s.h.sent.length, 0);
-
-    await s.run();
-    await s.drain();
+    const stored = await changeDuring(s, moment, changedPlan());
     assertJoinedOnce(s, 60);
     assert.equal(s.node.joins, 1);
     assert.deepEqual(
@@ -1284,6 +1296,15 @@ for (const [phase, half, madeBy] of CHANGED_DURING)
     for (const { location } of s.joined())
       assert.equal(storedCommit(location), madeBy);
   });
+  test(`new scripts during ${phase} do not start the join again`, async (t) => {
+    const s = await setup(t, { cli: joinOfScripts });
+    await s.adopt(s.plan);
+    await changeDuring(s, moment, newScripts);
+    assertGoneOn(s, 60, 1);
+    assert.equal(s.dataset().attempts, 1);
+    assert.equal(s.dataset().job?.madeBy, madeBy);
+  });
+}
 
 test("a changed join that lost its files is made again, except for the parcels it stored", async (t) => {
   const s = await setup(t, { cli: joinOfVersion });
@@ -1332,8 +1353,6 @@ test("a join that stopped for good goes on after a configuration change", async 
   assertJoinedOnce(s, 60);
 });
 
-/** The next version changes nothing but the join script. */
-const newScripts = hillsboroughPlan(COMMIT_B);
 function assertGoneOn(s: Setup, count: number, joins: number) {
   const { status, configCommit, job } = s.dataset();
   assert.deepEqual(
@@ -1351,31 +1370,6 @@ function assertGoneOn(s: Setup, count: number, joins: number) {
   assert.equal(s.deleted().length, count, "the permits, once each");
   assert.equal(s.node.joins, joins);
 }
-
-for (const [phase, half, madeBy] of CHANGED_DURING)
-  test(`new scripts during ${phase} do not start the join again`, async (t) => {
-    const s = await setup(t, { cli: joinOfScripts });
-    await s.adopt(s.plan);
-    await s.start(60);
-    const reached = () => {
-      const { job } = s.dataset();
-      return job?.phase === phase && half(job);
-    };
-    while (!reached()) await s.run();
-    s.h.sent.length = 0;
-    const before = [s.dataset(), s.joined()];
-
-    await s.adopt(newScripts);
-    // A call that was still queued with the old scripts.
-    await s.runWith(s.plan);
-    assert.deepEqual([s.dataset(), s.joined()], before);
-
-    await s.run();
-    await s.drain();
-    assertGoneOn(s, 60, 1);
-    assert.equal(s.dataset().attempts, 1);
-    assert.equal(s.dataset().job?.madeBy, madeBy);
-  });
 
 test("a join that ends after the scripts changed is stored", async (t) => {
   const s: Setup = await setup(t, {
