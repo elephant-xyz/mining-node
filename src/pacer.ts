@@ -351,7 +351,15 @@ type LocalSiteEntry = {
   pendingChallenge?: number;
   pendingGroups?: Map<string, number>;
   pendingPostChallenges?: Set<PendingPostChallenge>;
+  /** Refusals since the last success, without answers to `outdated`. */
+  refusals?: number;
+  /** Requests that were under way when the last hold began. */
+  outdated?: Set<string>;
 };
+
+// One record can be off limits. This many refusals in a row, for any records,
+// mean that the site refuses this node.
+const REFUSALS = 5;
 
 /**
  * In-process site pacer that runs the same pure `permit()` / `report()` state
@@ -561,8 +569,13 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                 throw Error("Site paused");
               const now = Date.now();
               const leaseId = ownPrefix + randomUUID();
+              // After a hold one request finds out whether the site answers.
+              const probing = (entry.refusals ?? 0) >= REFUSALS;
+              const pacing = probing
+                ? { ...c.pacing, concurrency: 1 }
+                : c.pacing;
               const decide = (state?: State) =>
-                permit(state, c.pacing, now, leaseId, c.leaseMs);
+                permit(state, pacing, now, leaseId, c.leaseMs);
               // Save the count before granting, so a crash cannot forget it.
               // The grant itself is decided afterwards: a cooldown or a
               // challenge can arrive during the call.
@@ -608,25 +621,48 @@ export function createLocalPacer(ingress: string, refreshMs = 2_000) {
                 held.add(decision.id);
                 return decision.id;
               }
-              if (decision.blocked) throw Error("Site paused");
+              // Waiting for that request would hold up the provider's other sites.
+              if (
+                decision.blocked ||
+                (probing && Object.keys(state.leases).length)
+              )
+                throw Error("Site paused");
               delay = decision.wait ?? Infinity;
             }
           } finally {
             turn.resolve(next);
           }
         },
-        async release(id, status, retryAfter) {
+        async release(id, answer, retryAfter) {
+          let status = answer === "refused" ? 500 : answer;
           if (status === 429 || (status === 503 && retryAfter))
             this.blocked = true;
           held.delete(id);
           const entry = sites.get(c.site);
           if (!entry?.state?.leases[id]) return;
           const now = Date.now();
+          if (!entry.outdated?.delete(id)) {
+            if (status >= 200 && status < 400) entry.refusals = 0;
+            if (answer === "refused") {
+              entry.refusals = (entry.refusals ?? 0) + 1;
+              const extra = entry.refusals - REFUSALS;
+              if (extra >= 0) {
+                const seconds = Math.min(14400, 900 * 2 ** extra);
+                status = 403;
+                retryAfter = String(seconds);
+                entry.outdated = new Set(Object.keys(entry.state.leases));
+                console.warn(
+                  `${c.site} refuses this node (HTTP 403): on hold for ${seconds / 60} minutes`,
+                );
+              }
+            }
+          }
           const group = c.pacing.group?.name;
           const until = cooldown(status, now, retryAfter);
           report(entry.state, id, status, now, retryAfter);
           if (until > now) {
-            if (group) {
+            // What the CLI met says nothing about the provider's other sites.
+            if (group && answer !== "refused") {
               const provider = providers.get(group);
               if (provider) provider.next = Math.max(provider.next, until);
               const pending = (entry.pendingGroups ??= new Map());

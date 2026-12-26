@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import assert from "node:assert/strict";
 import {
   mkdir,
@@ -1942,6 +1943,24 @@ test("a checked CAR replaces its ZIPs before the upload, and a failed upload sen
   assert.deepEqual(await mined(), { records: 3, published: 3, pinCursor: 3 });
   assert.equal((await run()).stage, "unchanged");
   assert.deepEqual(await carNames(dir), [next.pending!.cid]);
+});
+
+test("a dry run set while the catalog notes the upload stops the upload", async (t) => {
+  const { seed, run, uploads, cfg } = await makePublisher(t);
+  await seed("100", "100=one");
+  const { postMessage } = Worker.prototype;
+  t.mock.method(
+    Worker.prototype,
+    "postMessage",
+    function (this: Worker, message: { method?: string } | null) {
+      if (message?.method === "startUpload")
+        cfg.counties.pinal.publish!.dryRun = true;
+      return Reflect.apply(postMessage, this, [message]);
+    },
+  );
+  await run();
+  assert.equal(cfg.counties.pinal.publish!.dryRun, true);
+  assert.deepEqual(uploads, []);
 });
 
 test("the status counts the catalog outside the main thread", async (t) => {

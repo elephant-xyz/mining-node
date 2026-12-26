@@ -40,6 +40,8 @@ import {
 
 const restateBin = process.env.RESTATE_SERVER;
 const PARCELS = 40;
+/** So many transforms run freely under the first version. */
+const FREE = 20;
 
 test(
   "on real Restate, new scripts and a new plan in mid-run repeat nothing and lower no count",
@@ -58,6 +60,7 @@ test(
     const plan = pinalPlanReport(COMMIT_A);
     const fetched: string[] = [];
     const transformed: string[] = [];
+    const changed = Promise.withResolvers<void>();
     const publishing = fakePublishCli(plan);
     const cli: Cli = async (args, timeout, env) => {
       if (args.includes("--plan"))
@@ -73,8 +76,10 @@ test(
       const transform = cliFlag(args, "--transform");
       const input = cliFlag(args, "--input-zip");
       const commit = env!.ELEPHANT_CLI_CONFIGURATIONS_REF!;
-      transformed.push(`${transform} ${commit}`);
+      const nth = transformed.push(`${transform} ${commit}`);
       await wait(150);
+      // The change must come in mid-run, however long the first publish takes.
+      if (commit === COMMIT_A && nth > FREE) await changed.promise;
       await writeFile(cliFlag(args, "--output-zip"), `${transform} ${input}`);
       return fakeTransformReport({
         transform,
@@ -200,6 +205,7 @@ test(
     );
     await publish();
     await adopt(COMMIT_B);
+    changed.resolve();
     // Only the scripts changed, so the rows stay under their version.
     await until("the rest", () => completed("property", COMMIT_A) === PARCELS);
 

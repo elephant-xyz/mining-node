@@ -1357,7 +1357,7 @@ export function sharedPublisher(deps: {
       if (settled && builds.isUnchecked(last)) {
         kept = await hasKeptZips(catalog, work);
         if (!kept && !(input.changedCount ?? (await catalog.changedInputs())))
-          builds.finish(last);
+          await builds.finish(last);
       } else if (settled && builds.needsCompaction(last)) {
         if (
           (await catalog.computeSnapshotSummary(true)).snapshotHash !==
@@ -1368,7 +1368,7 @@ export function sharedPublisher(deps: {
           );
         await confirm(true);
         await retirePublished(catalog, assignment, work, key, last.cid);
-        builds.finish(last);
+        await builds.finish(last);
       }
       await pruneCars(work, keep, gc.retention.previousCarDays, now, () =>
         confirm(false),
@@ -1434,7 +1434,7 @@ export function sharedPublisher(deps: {
         try {
           return await fn(catalog);
         } finally {
-          catalog.close();
+          await catalog.close();
         }
       } finally {
         await release();
@@ -1886,7 +1886,7 @@ export function sharedPublisher(deps: {
           };
           if (catalog.readMeta().legacyAdoption?.checked) return summary();
           if (!preferredPrepare.length && !preferredMortgage.length) {
-            catalog.saveLegacyAdoption({ adoption: { checked: true } });
+            await catalog.saveLegacyAdoption({ adoption: { checked: true } });
             return summary();
           }
 
@@ -1927,7 +1927,7 @@ export function sharedPublisher(deps: {
                   publishedAt: lastSaved.at ?? now,
                 }
               : undefined;
-            catalog.saveLegacyAdoption({
+            await catalog.saveLegacyAdoption({
               adoption: {
                 checked: true,
                 adopted: {
@@ -2035,7 +2035,7 @@ export function sharedPublisher(deps: {
               }
             : undefined;
 
-          catalog.saveLegacyAdoption({
+          await catalog.saveLegacyAdoption({
             adoption: {
               checked: true,
               adopted: {
@@ -2912,7 +2912,7 @@ export function sharedPublisher(deps: {
             await cacheCandidate(work, base.path, baseCid, pinned);
           if (identity && !effectiveDryRun && !resend) {
             await cacheCandidate(work, car, entry.cid, "validated-build");
-            builds.record(
+            await builds.record(
               entry.cid,
               summary.snapshotHash,
               !unchecked || !!recheck,
@@ -3197,10 +3197,12 @@ export function sharedPublisher(deps: {
               outDir: join(work, "out"),
               beforeUpload: async () => {
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
-                if (ready.newest) catalog.startUpload(ready.cid);
+                if (!ready.newest) return;
+                await catalog.startUpload(ready.cid);
+                await verifyBeforeSideEffect(assignment, true, ready.foreign);
               },
             });
-            catalog.insertCid(ready.cid);
+            await catalog.insertCid(ready.cid);
             return {
               ok: true as const,
               mined: ready.newest
@@ -3429,7 +3431,7 @@ export function sharedPublisher(deps: {
     try {
       return catalog ? await fn(catalog) : undefined;
     } finally {
-      catalog?.close();
+      await catalog?.close();
     }
   }
 

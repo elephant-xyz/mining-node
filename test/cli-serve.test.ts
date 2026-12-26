@@ -921,7 +921,7 @@ test("separate fetch and compute workers isolate slow compute from paced fetch p
   });
 
   const cli = elephantCli(bin);
-  const released: { id: string; status: number }[] = [];
+  const released: { id: string; status: number | string }[] = [];
   let seq = 0;
   const pacerCli = paced(cli, {
     blocked: false,

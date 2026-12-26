@@ -10,6 +10,7 @@ import {
   resolveSourceConfig,
   type PacingPolicy,
 } from "../src/config.ts";
+import { paced } from "../src/mining-worker.ts";
 import {
   createLocalPacer,
   permit,
@@ -614,6 +615,98 @@ test("createLocalPacer preserves hydrated crashed leases and writes through 429 
     sourceId: "assessor",
     clear: 0,
   });
+});
+
+test("a site is held after five refusals in a row, then gets one request after each doubled hold until it answers", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  let next = 0;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/sync")) ({ next } = JSON.parse(String(init?.body)));
+      return Response.json(null);
+    },
+  );
+  const real = Date.now;
+  let skipped = 0;
+  t.mock.method(Date, "now", () => real() + skipped);
+  const held = () => Math.round((next - Date.now()) / 60_000);
+  // Every county and source of the site shares the count.
+  const local = createLocalPacer("http://localhost", 1e12);
+  const target = {
+    county: "a",
+    site: "portal",
+    pacing: {
+      minGapMs: 0,
+      concurrency: 3,
+      clearChallenge: 0,
+      fixedGap: true,
+      group: { name: "vendor" },
+    },
+  };
+  const a = local.gate(target, async () => {});
+  const b = local.gate({ ...target, county: "b" }, async () => {});
+  // As the CLI reports it, through the same wrapper as every CLI call.
+  const ask = (http_status: number, gate = a) =>
+    paced(
+      async () => ({ ok: http_status === 200, report: { http_status } }),
+      gate,
+    )([], 0);
+
+  for (const status of [403, 403, 403, 403, 200, 403, 403, 404, 403, 403])
+    await ask(status);
+  assert.equal(next, 0);
+
+  const underWay = [await b.acquire(), await b.acquire()];
+  await ask(403, b);
+  assert.equal(held(), 15);
+  await b.release(underWay[0], "refused");
+  await assert.rejects(() => a.acquire(), /Site paused/);
+  // Another site of the provider goes on.
+  const sibling = local.gate({ ...target, site: "sibling" }, async () => {});
+  await sibling.release(await sibling.acquire(), 200);
+
+  skipped += next - Date.now();
+  // An answer to a request from before the hold is no news after it either.
+  await b.release(underWay[1], 200);
+  const probe = await a.acquire();
+  // The hold taught the site a longer gap; that alone must not explain it.
+  skipped += 60_000;
+  await assert.rejects(() => b.acquire(), /Site paused/);
+  await sibling.release(await sibling.acquire(), 200);
+  await a.release(probe, "refused");
+  assert.equal(held(), 30);
+
+  skipped += next - Date.now();
+  await ask(200);
+  await Promise.all([a.acquire(), b.acquire(), b.acquire()]);
+});
+
+test("a 403 that the node itself received holds the site and its provider at once, for as long as the server asks", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json(null));
+  const local = createLocalPacer("http://localhost", 1e12);
+  const gate = (site: string, clearChallenge = 0) =>
+    local.gate(
+      {
+        county: site,
+        site,
+        pacing: {
+          minGapMs: 0,
+          concurrency: 1,
+          clearChallenge,
+          group: { name: "vendor" },
+        },
+      },
+      async () => {},
+    );
+  const portal = gate("portal");
+  const id = await portal.acquire();
+  await portal.challenge();
+  await portal.release(id, 403, "3600");
+  // Also after the operator has cleared the challenge.
+  await assert.rejects(gate("portal", 1).acquire(), /Site paused/);
+  await assert.rejects(gate("sibling").acquire(), /Site paused/);
 });
 
 test("createLocalPacer picks up external Restate cooldowns after refreshMs and flushes the daily count on close", async (t) => {
