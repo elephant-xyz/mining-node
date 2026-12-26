@@ -70,7 +70,9 @@ type Retry = {
   run: string;
   due: number;
   attempt: number;
-  /** When the site last stopped its turn: the other days go first. */
+  /** When its last turn ended. */
+  triedAt?: number;
+  /** When it last closed the gate of the site: the other days go first. */
   heldAt?: number;
 };
 
@@ -117,8 +119,8 @@ export type SourceProgress = SourceWorkerStatus & {
 };
 
 /**
- * Puts the day the site stopped longest ago first, then the newest, and days
- * before `through` aside.
+ * Puts the day that closed the gate longest ago first, then the newest, and
+ * days before `through` aside.
  */
 function sortRetries(p: SourceProgress, through = ""): SourceProgress {
   const old = (r: Retry) => r.date < through && r.run.includes("-backfill-");
@@ -812,8 +814,16 @@ export function sourceWorker(
         delete s.proxyFailures;
         delete s.proxyRoute;
         if (run.stopped) {
-          if (run.stopped.unasked) isRetry = undefined;
-          else if (retry) retry.heldAt = end;
+          if (run.stopped.unasked) {
+            isRetry = undefined;
+            // The turn before can have closed the gate with its last request.
+            const tried = (r?: Retry) => r?.triedAt ?? 0;
+            const last = retries.reduce<Retry | undefined>(
+              (a, b) => (tried(b) > tried(a) ? b : a),
+              undefined,
+            );
+            if (last) last.heldAt = last.triedAt;
+          } else if (retry) retry.heldAt = end;
           s.blockedUntil =
             end +
             Math.max(retryMs, (run.stopped.retryAfterSeconds ?? 0) * 1000);
@@ -826,6 +836,7 @@ export function sourceWorker(
             date,
             run: runId,
             attempt: run.retryOnly ? attempt + 1 : 0,
+            triedAt: end,
             // Rows carry their own back-off; a failed listing has none.
             due: run.retryOnly
               ? (run.due ?? end + Math.min(86400000, retryMs * 2 ** attempt))
