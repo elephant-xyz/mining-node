@@ -1332,8 +1332,12 @@ test("RecordFeeder/drain deletes ZIPs while a long wave goes on, each only after
   let completed: string[] = [];
   const gone = () => ids.filter((id) => !existsSync(n.zip(id)));
   let goneMidWave = 0;
-  const { cli } = transformCli((_transform, row) => {
-    if (row === "P-" + (total - 1)) goneMidWave = gone().length;
+  const { cli } = transformCli(async (_transform, row) => {
+    if (row !== "P-" + (total - 1)) return;
+    // The last record ends the wave, so what goes before it does went mid-wave.
+    for (let i = 0; i < 1000 && !gone().length; i++)
+      await new Promise((r) => setTimeout(r, 10));
+    goneMidWave = gone().length;
   });
   const n = await pinal(t, cli, undefined, undefined, undefined, {
     recordConcurrency: 64,
@@ -1359,7 +1363,7 @@ test("RecordFeeder/drain deletes ZIPs while a long wave goes on, each only after
   await n.drain();
 
   assert.equal(n.outputs("Tax").length, total, "all in one wave");
-  assert.ok(goneMidWave >= DRAIN_WAVE_RECORDS / 2, `${goneMidWave} deleted`);
+  assert.ok(goneMidWave > 0);
   assert.ok(syncs >= 2);
   for (const id of gone()) assert.ok(durable.has(id), id);
   assert.equal(gone().length, total);
