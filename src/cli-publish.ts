@@ -121,8 +121,9 @@ type CarTarget = {
   page: CountyPage | null;
 };
 
+/** Writes a CAR and checks it. Its tables are up to `exportGroupCar`. */
 export async function buildGroupCar(
-  o: CarTarget & {
+  o: Pick<CarTarget, "cli" | "outDir" | "state" | "county" | "groupKey"> & {
     groupDir: string;
     incremental?: {
       identity: string[];
@@ -245,14 +246,13 @@ export async function buildGroupCar(
   }
   if (rebuilt) await rename(output, car);
 
-  const exported = await exportGroupCar({ ...o, car });
-  if (incremental && exported.entry.cid !== report.root)
-    throw Error("export-tables changed the validated CAR root");
-  return { ...exported, records: delta?.total, delta };
+  return { car, cid: report?.root, records: delta?.total, delta };
 }
 
-/** Writes the tables of a finished CAR and its entry on the Atlas page. */
-export async function exportGroupCar(o: CarTarget & { car: string }) {
+/** Writes the tables of the checked CAR `cid` and its entry on the Atlas page. */
+export async function exportGroupCar(
+  o: CarTarget & { car: string; cid?: string },
+) {
   const { car } = o;
   const tablesDir = join(o.outDir, "tables");
   const atlasPage = join(
@@ -294,7 +294,9 @@ export async function exportGroupCar(o: CarTarget & { car: string }) {
   }
   const entry = updated.groups?.[o.groupKey];
   if (!entry?.cid) throw Error(`export-tables wrote no ${o.groupKey} group`);
-  return { car, tablesDir, updated, entry };
+  if (o.cid && entry.cid !== o.cid)
+    throw Error("export-tables changed the validated CAR root");
+  return { tablesDir, updated, entry };
 }
 
 export function formatGroupPr(o: {
@@ -561,15 +563,20 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   for (const name of ready)
     await link(join(o.work, "validated", name), join(group, name));
 
-  const { car, tablesDir, updated, entry } = await buildGroupCar({
+  const target = {
     cli: keepFree(o.cli, o),
-    groupDir: group,
     outDir: out,
     state: o.state,
     county: o.county,
     fips: o.fips,
     groupKey: key,
     page,
+  };
+  const { car, cid } = await buildGroupCar({ ...target, groupDir: group });
+  const { tablesDir, updated, entry } = await exportGroupCar({
+    ...target,
+    car,
+    cid,
   });
   result.cid = entry.cid;
 
