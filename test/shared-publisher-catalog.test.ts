@@ -775,7 +775,7 @@ test("a catalog writes, syncs and moves its log into the file outside the main t
     DatabaseSync.prototype,
     "exec",
     function (this: DatabaseSync, sql: string) {
-      if (!sql.startsWith("PRAGMA")) onMain.push(sql);
+      if (sql !== "PRAGMA fullfsync = ON;") onMain.push(sql);
       return Reflect.apply(exec, this, [sql]);
     },
   );
