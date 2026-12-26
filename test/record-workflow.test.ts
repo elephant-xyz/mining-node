@@ -1423,6 +1423,7 @@ test("RecordFeeder/drain deletes ZIPs while a long wave goes on, each only after
 });
 
 test("RecordFeeder/drain finishes deletions whose results were lost, and leaves their queries to the county's thread", async (t) => {
+  if (!threadsMayWrite()) return t.skip("no thread may write");
   const n = await pinal(t, transformCli().cli);
   const ids = await n.seed(
     Array.from({ length: DRAIN_CONCURRENCY + 4 }, (_, i) => "P-" + i),
@@ -1433,7 +1434,7 @@ test("RecordFeeder/drain finishes deletions whose results were lost, and leaves 
     Worker.prototype,
     "postMessage",
     function (this: Worker, message: { name?: string }) {
-      if (message.name === "saveDeletions") void this.terminate();
+      if (message.name === "saveDeletions") return void this.terminate();
       return postMessage.call(this, message);
     },
   );
