@@ -3467,6 +3467,7 @@ test("a new schedule ends the wait for a busy lock, also after the county had tw
   assert.equal((await nudge()).stage, "building");
 
   counties.pinal.publish!.schedule = { cron: "0 0 1 1 *", timeZone: "UTC" };
+  p.h.advanceClock(60000);
   const held = await nudge();
   assert.equal(held.stage, "idle");
   for (const key of [
