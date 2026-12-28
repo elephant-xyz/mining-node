@@ -605,7 +605,12 @@ export async function buildLegacyMigrationCandidate(o: {
 
   const joins = into && rawConfig.counties[into.name];
   const pubResult = buildPublishOverride(chosen, into);
-  if (!pubResult.ok || (into && !joins)) return { kind: "incompatible" };
+  if (!pubResult.ok) {
+    const names = [...chosen, ...(into ? [into] : [])].map((e) => e.name);
+    const reason = `the publish settings of ${names.join(" and ")} differ`;
+    return { kind: "incompatible", reason };
+  }
+  if (into && !joins) return { kind: "incompatible" };
 
   const targetName = into?.name ?? chosen[0].name;
   const { enabled: _on, ...joinedRaw } = joins ?? {};

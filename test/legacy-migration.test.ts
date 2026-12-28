@@ -1723,6 +1723,7 @@ test("a legacy group joins its county that already runs in dataGroups mode, once
 });
 
 test("a legacy group does not join with other publish settings or with updates off", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   for (const o of [{ permitsDryRun: false }, { auto: false }]) {
     const { settings, db, pass, approve, probed } = await joinSetup(t, o);
     await approve(PORTAL_HOST);
@@ -1733,6 +1734,13 @@ test("a legacy group does not join with other publish settings or with updates o
     const asked = probed.some((g) => g.includes("Property Improvement"));
     assert.equal(asked, o.auto !== false);
   }
+  const told = warn.mock.calls.map((c) => c.arguments.join(" "));
+  assert.deepEqual(
+    told.filter((w) => w.startsWith("Not moving")),
+    [
+      "Not moving jefferson-permits to dataGroups: the publish settings of jefferson-permits and jefferson differ",
+    ],
+  );
 });
 
 test("a join can be repeated, and refuses a source that has progress of its own", async (t) => {
