@@ -89,7 +89,85 @@ export type Heartbeat = {
   issue_log_uri?: string;
   node_version?: string;
   cli_version?: string;
+} & Partial<StreamDetail>;
+// Heartbeat v2 (prismteam-ai/model feat/heartbeat-v2): what the dashboard
+// shows about one stream, as counts, states and times only.
+export type StreamDetail = {
+  node_id: string;
+  skipped_count: number;
+  rejected_count: number;
+  waiting_count: number;
+  retrying_count: number;
+  active_count: number;
+  upstream_count: number;
+  per_minute: number;
+  eta_at: string;
+  paused_until: string;
+  failed_dates_count: number;
+  concurrency: number;
+  gap_ms: number;
+  daily_cap: number;
+  requests_today: number;
+  publish_phase: PublishPhase;
+  publish_dry_run: boolean;
+  publish_pr_url: string;
+  publish_pr_number: number;
+  publish_next_at: string;
+  publish_attempt: number;
+  publish_last_at: string;
+  issue_severity: "STOP" | "SLOW";
+  issue_since: string;
+  issue_retry_at: string;
+  issue_count: number;
 };
+export type PublishPhase =
+  | "IDLE"
+  | "READING"
+  | "BUILDING"
+  | "REVIEW"
+  | "FAILED"
+  | "BLOCKED";
+// Fields heartbeat-ingest accepts only since heartbeat v2.
+export const V2_FIELDS: (keyof StreamDetail)[] = [
+  "node_id",
+  "skipped_count",
+  "rejected_count",
+  "waiting_count",
+  "retrying_count",
+  "active_count",
+  "upstream_count",
+  "per_minute",
+  "eta_at",
+  "paused_until",
+  "failed_dates_count",
+  "concurrency",
+  "gap_ms",
+  "daily_cap",
+  "requests_today",
+  "publish_phase",
+  "publish_dry_run",
+  "publish_pr_url",
+  "publish_pr_number",
+  "publish_next_at",
+  "publish_attempt",
+  "publish_last_at",
+  "issue_severity",
+  "issue_since",
+  "issue_retry_at",
+  "issue_count",
+];
+const iso = (ms: number) => new Date(ms).toISOString();
+// The shared publisher's stage as one of the lexicon's publish phases.
+export function publishPhase(
+  stage: SharedPublisherStatus["stage"],
+  proposed: boolean,
+): PublishPhase {
+  if (stage === "ingesting") return "READING";
+  if (stage === "building") return "BUILDING";
+  if (stage === "failed") return "FAILED";
+  if (stage === "blocked") return "BLOCKED";
+  return proposed ? "REVIEW" : "IDLE";
+}
 // Persist keeps one status per miner, data group and source. Counties can share
 // a host, such as services1.arcgis.com, so a host alone let them overwrite each
 // other. The query names the county; the site is never asked for this address.
@@ -109,6 +187,12 @@ const NEW_FIELDS = [
 // beat so it is never sent as a field of its own.
 const reasonsOf = new WeakMap<Heartbeat, Reasons>();
 const cliOf = new WeakMap<Heartbeat, string>();
+// When a held stage is tried again, and how many records hold it.
+const retryOf = new WeakMap<
+  Heartbeat,
+  Partial<Record<keyof Reasons, number>>
+>();
+const heldOf = new WeakMap<Heartbeat, Partial<Record<keyof Reasons, number>>>();
 function note(beat: Heartbeat, stage: keyof Reasons, reason: Reason) {
   const r = reasonsOf.get(beat) ?? {};
   r[stage] ??= reason;
@@ -334,6 +418,10 @@ export function publicIp(
 type SiteStatus = {
   next?: number;
   challengedAt?: number;
+  // The learned gap between request starts, and requests counted today.
+  gap?: number;
+  count?: number;
+  day?: number;
 } | null;
 
 type FleetStatus = {
@@ -468,6 +556,8 @@ export function heartbeats(
   // Until heartbeat-ingest takes the model#156 fields it refuses a beat that
   // carries them with a 400. Then send the old format for an hour.
   let oldFormatUntil = 0;
+  // Until it takes the heartbeat v2 fields, the same for those.
+  let v1FormatUntil = 0;
   // A county (or shared publication group) disabled since the last beat gets
   // one STOPPED, then silence.
   const stopped = new Set<string>();
@@ -477,6 +567,10 @@ export function heartbeats(
     string,
     Pick<NonNullable<Heartbeat["stages"]>, "upload" | "publish">
   >();
+  // Each group's transformed count at its last beat, for records a minute.
+  const lastDone = new Map<string, { done: number; at: number }>();
+  // When each stream's current issue was first sent.
+  const issueSince = new Map<string, { issue: string; at: number }>();
   /** The answer, or undefined if there was none in time. */
   async function ask<T>(
     path: string,
@@ -880,6 +974,9 @@ export function heartbeats(
       const dateTargets: string[] = [];
       const dateDones: (string | undefined)[] = [];
       const sourceDoneById = new Map<string, boolean>();
+      const detail: Partial<StreamDetail> = {};
+      let pausedUntil = 0;
+      let failedDates = 0;
 
       for (const sourceId of groupSources) {
         const resolved = resolvedSources.get(sourceId)!;
@@ -909,6 +1006,23 @@ export function heartbeats(
 
         const isDateSource = planned.mode === "list" && !resolved.list;
         if (!isDateSource) allDateSources = false;
+        pausedUntil = Math.max(
+          pausedUntil,
+          sw?.blockedUntil ?? 0,
+          site?.next ?? 0,
+          providerNext,
+        );
+        if (isDateSource) failedDates += sw?.retries?.length ?? 0;
+        // The pace of the source the beat is named after.
+        if (sourceId === groupSources[0]) {
+          detail.concurrency = resolved.pacing.concurrency;
+          if (site?.gap !== undefined) detail.gap_ms = Math.round(site.gap);
+          if (resolved.pacing.dailyCap !== undefined) {
+            detail.daily_cap = resolved.pacing.dailyCap;
+            if (site?.day === Math.floor(now / DAY))
+              detail.requests_today = site.count ?? 0;
+          }
+        }
         if (resolved.recent) hasRecurring = true;
 
         const idle = !!sw && !swBlocked && !sw.running && !sw.retries?.length;
@@ -1039,6 +1153,12 @@ export function heartbeats(
       let allTransformsDone = true;
       let canAdvance = false;
       let allFiniteExpected = true;
+      let transformSeen = 0;
+      let transformWaiting = 0;
+      let transformActive = 0;
+      let transformRetrying = 0;
+      let transformHeld = 0;
+      let transformRetryAt = 0;
 
       for (const transformId of groupTransforms) {
         const datasetId = plan.transforms[transformId].dataset;
@@ -1063,6 +1183,15 @@ export function heartbeats(
         transformDoneCount += done;
         transformSkippedCount += skipped;
         transformRejectedCount += rejected;
+        transformSeen += total;
+        transformWaiting += (counts.pending ?? 0) + (counts.ready ?? 0);
+        transformActive += counts.running ?? 0;
+        transformRetrying += retrying;
+        transformHeld += (counts.blocked ?? 0) + retrying;
+        if (retrying && nextRetryAt > now)
+          transformRetryAt = transformRetryAt
+            ? Math.min(transformRetryAt, nextRetryAt)
+            : nextRetryAt;
 
         if (counts.blocked) {
           transformBlocked = true;
@@ -1114,6 +1243,22 @@ export function heartbeats(
       if (c.publish?.enabled) {
         const pub = publisherMap.get(group);
         if (pub?.cliVersion) cliVersion = pub.cliVersion;
+        detail.publish_dry_run = !!c.publish.dryRun;
+        if (pub) {
+          const pr = pub.pending?.pr ?? pub.last?.pr;
+          detail.publish_phase = publishPhase(pub.stage, !!pub.pending);
+          if (pr && pr.startsWith("https://")) {
+            detail.publish_pr_url = pr;
+            const number = /\/pull\/(\d+)/.exec(pr)?.[1];
+            if (number) detail.publish_pr_number = Number(number);
+          }
+          if ((pub.nextRetryAt ?? 0) > now)
+            detail.publish_next_at = iso(pub.nextRetryAt!);
+          if (pub.retryAttempt !== undefined)
+            detail.publish_attempt = pub.retryAttempt;
+          if (pub.last?.publishedAt)
+            detail.publish_last_at = iso(pub.last.publishedAt);
+        }
         const pubMatchesPin = pub?.activePin === plan.configCommit;
         pubBlocked =
           (pub?.stage === "failed" || pub?.stage === "blocked") &&
@@ -1255,6 +1400,46 @@ export function heartbeats(
         reasons.publish ??= reason;
       }
       const made = makeBeat(group, overallStatus, source, stages);
+      // Running totals, the pace and the publication, beside the stages.
+      Object.assign(detail, {
+        skipped_count: transformSkippedCount,
+        rejected_count: transformRejectedCount,
+        waiting_count: transformWaiting,
+        retrying_count: transformRetrying,
+        active_count: transformActive,
+        failed_dates_count: failedDates,
+      });
+      if (allFiniteExpected)
+        detail.upstream_count = Math.max(0, transformExpected - transformSeen);
+      if (pausedUntil - now > 15000) detail.paused_until = iso(pausedUntil);
+      const rateKey = stopKeyFor(group);
+      const before = lastDone.get(rateKey);
+      if (before && now > before.at && now - before.at <= 15 * 60000) {
+        const perMinute = Math.max(
+          0,
+          ((transformDoneCount - before.done) * 60000) / (now - before.at),
+        );
+        detail.per_minute = Math.round(perMinute * 100) / 100;
+        const left =
+          transformExpected -
+          transformDoneCount -
+          transformSkippedCount -
+          transformRejectedCount;
+        if (allFiniteExpected && perMinute > 0 && left > 0)
+          detail.eta_at = iso(now + (left / perMinute) * 60000);
+      }
+      lastDone.set(rateKey, { done: transformDoneCount, at: now });
+      Object.assign(made.body, detail);
+      if (transformHeld) heldOf.set(made.body, { transform: transformHeld });
+      const publishRetry = publisherMap.get(group)?.nextRetryAt ?? 0;
+      retryOf.set(made.body, {
+        ...(transformRetryAt && { transform: transformRetryAt }),
+        ...(pubBlocked &&
+          publishRetry > now && {
+            upload: publishRetry,
+            publish: publishRetry,
+          }),
+      });
       reasonsOf.set(made.body, reasons);
       if (cliVersion) cliOf.set(made.body, cliVersion);
       out.push(made);
@@ -1283,12 +1468,29 @@ export function heartbeats(
     // line cannot explain, the log on this node's IPFS node.
     const finish = async (name: string, body: Heartbeat) => {
       body.node_version = runningVersion;
+      body.node_id = cfg.nodeId;
       const cli = cliOf.get(body);
       if (cli) body.cli_version = cli;
-      if (body.status !== "BLOCKED") return;
+      const streamKey = name + "\0" + body.data_group;
+      if (body.status !== "BLOCKED") {
+        issueSince.delete(streamKey);
+        return;
+      }
       const picked = pickIssue(body.stages, reasonsFor(body), ip);
       body.issue = picked.issue;
       if (picked.detail) body.issue_detail = picked.detail;
+      // BLOCKED means the stage stopped; a slowed stage keeps RUNNING.
+      body.issue_severity = "STOP";
+      const now = Date.now();
+      const first = issueSince.get(streamKey);
+      const since = first?.issue === picked.issue ? first.at : now;
+      issueSince.set(streamKey, { issue: picked.issue, at: since });
+      body.issue_since = iso(since);
+      const stage = picked.stage as keyof Reasons;
+      const retryAt = retryOf.get(body)?.[stage];
+      if (retryAt && retryAt > now) body.issue_retry_at = iso(retryAt);
+      const held = heldOf.get(body)?.[stage];
+      if (held) body.issue_count = held;
       if (!needsLog(picked.issue)) return;
       const key = [
         name,
@@ -1310,9 +1512,11 @@ export function heartbeats(
       const uri = await logs.uri(key, header, ip);
       if (uri) body.issue_log_uri = uri;
     };
-    const oldFormat = (body: Heartbeat) => {
+    // 2 is heartbeat v2, 1 the model#156 format, 0 the format before it.
+    const format = (body: Heartbeat, level: number) => {
       const copy = { ...body };
-      for (const f of NEW_FIELDS) delete copy[f];
+      if (level < 2) for (const f of V2_FIELDS) delete copy[f];
+      if (level < 1) for (const f of NEW_FIELDS) delete copy[f];
       return copy;
     };
 
@@ -1335,16 +1539,25 @@ export function heartbeats(
         await finish(name, body).catch((e) =>
           console.warn("Cannot add the issue to the heartbeat:", String(e)),
         );
-        let res = await post(
-          Date.now() < oldFormatUntil ? oldFormat(body) : body,
-        );
+        const now = Date.now();
+        let level = now < oldFormatUntil ? 0 : now < v1FormatUntil ? 1 : 2;
+        let res = await post(format(body, level));
         if (
           res.status === 400 &&
-          Date.now() >= oldFormatUntil &&
+          level === 2 &&
+          V2_FIELDS.some((f) => body[f] !== undefined)
+        ) {
+          v1FormatUntil = Date.now() + 3600000;
+          level = 1;
+          res = await post(format(body, level));
+        }
+        if (
+          res.status === 400 &&
+          level === 1 &&
           NEW_FIELDS.some((f) => body[f] !== undefined)
         ) {
           oldFormatUntil = Date.now() + 3600000;
-          res = await post(oldFormat(body));
+          res = await post(format(body, 0));
         }
         results.push({
           county: name,

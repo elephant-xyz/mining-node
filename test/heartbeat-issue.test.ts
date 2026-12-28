@@ -294,21 +294,55 @@ test("until heartbeat-ingest takes the new fields, a 400 resends the old format 
   );
   const [first] = await beat();
   assert.equal(first.http, 200);
-  assert.equal(posted.length, 2);
-  assert.equal(posted[0].node_version, runningVersion);
+  // Heartbeat v2, then the model#156 format, then the format before it.
+  assert.equal(posted.length, 3);
+  assert.equal(posted[0].node_id, "studio");
+  assert.equal(posted[1].node_version, runningVersion);
+  assert.ok(!("node_id" in posted[1]));
   for (const f of [
     "issue",
     "issue_detail",
     "issue_log_uri",
     "node_version",
     "cli_version",
+    "node_id",
+    "issue_severity",
+    "issue_since",
   ])
-    assert.ok(!(f in posted[1]), f + " was resent");
-  assert.equal(posted[1].status, "BLOCKED");
+    assert.ok(!(f in posted[2]), f + " was resent");
+  assert.equal(posted[2].status, "BLOCKED");
   // The next beat goes out in the old format straight away.
   await beat();
+  assert.equal(posted.length, 4);
+  assert.ok(!("node_version" in posted[3]));
+});
+
+test("until heartbeat-ingest takes the v2 fields, a 400 resends without them and keeps to it", async () => {
+  const { beat, posted } = setup((body) =>
+    "node_id" in body.input ? 400 : 200,
+  );
+  const [first] = await beat();
+  assert.equal(first.http, 200);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].issue_severity, "STOP");
+  assert.equal(typeof posted[0].issue_since, "string");
+  for (const f of ["node_id", "issue_severity", "issue_since"])
+    assert.ok(!(f in posted[1]), f + " was resent");
+  // The model#156 fields stay.
+  assert.equal(posted[1].node_version, runningVersion);
+  assert.equal(posted[1].issue, "UNKNOWN");
+  await beat();
   assert.equal(posted.length, 3);
-  assert.ok(!("node_version" in posted[2]));
+  assert.ok(!("node_id" in posted[2]));
+  assert.equal(posted[2].node_version, runningVersion);
+});
+
+test("a BLOCKED beat keeps the time its issue was first sent", async () => {
+  const { beat, posted } = setup(() => 200);
+  await beat();
+  await new Promise((r) => setTimeout(r, 5));
+  await beat();
+  assert.equal(posted[0].issue_since, posted[1].issue_since);
 });
 
 test("issue-log reads an ipfs:// log through Kubo", async (t) => {

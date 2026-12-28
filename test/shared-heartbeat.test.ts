@@ -37,6 +37,7 @@ import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import {
   HEARTBEAT_URL,
   heartbeats,
+  V2_FIELDS,
   type Heartbeat,
   type Status,
 } from "../src/heartbeat.ts";
@@ -239,6 +240,8 @@ function fakeIngress(
     headers: Record<string, string>;
     raw: string;
     beat: Heartbeat;
+    // The beat with its heartbeat v2 fields, which `beat` leaves out.
+    full: Heartbeat;
   }[] = [];
   const send = (async (url: string, init: RequestInit) => {
     if (url.startsWith("http://ingress")) {
@@ -254,11 +257,14 @@ function fakeIngress(
         : Response.json(value);
     }
     const raw = String(init.body);
-    const beat = JSON.parse(raw).input as Heartbeat;
+    const full = JSON.parse(raw).input as Heartbeat;
+    const beat = { ...full };
+    for (const f of V2_FIELDS) delete beat[f];
     sent.push({
       headers: init.headers as Record<string, string>,
       raw,
       beat,
+      full,
     });
     return (await onBeat?.(beat, init)) ?? Response.json({});
   }) as typeof fetch;
@@ -499,6 +505,34 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
       },
     },
   });
+
+  // Heartbeat v2: the counts, pace and publication beside the stages.
+  const full = new Map(ingress.sent.map((s) => [s.full.data_group, s.full]));
+  const county = full.get("county")!;
+  assert.equal(county.node_id, "studio");
+  assert.equal(county.skipped_count, 0);
+  assert.equal(county.rejected_count, 0);
+  assert.equal(county.waiting_count, 0);
+  assert.equal(county.retrying_count, 0);
+  assert.equal(county.active_count, 0);
+  assert.equal(county.upstream_count, 0);
+  assert.equal(county.failed_dates_count, 0);
+  assert.equal(county.concurrency, 1);
+  assert.equal(county.publish_phase, "REVIEW");
+  assert.equal(county.publish_dry_run, false);
+  assert.equal(
+    county.publish_pr_url,
+    "https://github.com/elephant-xyz/atlas/pull/1",
+  );
+  assert.equal(county.publish_pr_number, 1);
+  // A first beat has no earlier count to work out a pace from.
+  assert.equal(county.per_minute, undefined);
+  assert.equal(county.issue_severity, undefined);
+  const tax = full.get("tax")!;
+  assert.equal(tax.retrying_count, 2);
+  assert.equal(tax.issue_severity, "STOP");
+  assert.equal(tax.issue_count, 2);
+  assert.ok(Date.parse(tax.issue_since!) <= Date.now());
 
   // Shared objects were read once and reused across all three publication groups.
   assert.equal(
