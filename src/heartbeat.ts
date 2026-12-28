@@ -466,7 +466,16 @@ export function heartbeats(
   // one STOPPED, then silence.
   const stopped = new Set<string>();
   const lastSource = new Map<string, string>();
-  async function read<T>(path: string, body?: unknown): Promise<T | null> {
+  // What each shared publisher last told about its uploads and publications.
+  const lastPublished = new Map<
+    string,
+    Pick<NonNullable<Heartbeat["stages"]>, "upload" | "publish">
+  >();
+  /** The answer, or undefined if there was none in time. */
+  async function ask<T>(
+    path: string,
+    body?: unknown,
+  ): Promise<T | null | undefined> {
     try {
       const res = await send(ingress + path, {
         method: "POST",
@@ -476,10 +485,13 @@ export function heartbeats(
         }),
         signal: AbortSignal.timeout(10000),
       });
-      return res.ok ? ((await res.json()) as T) : null;
+      return res.ok ? ((await res.json()) as T) : undefined;
     } catch {
-      return null;
+      return undefined;
     }
+  }
+  async function read<T>(path: string, body?: unknown): Promise<T | null> {
+    return (await ask<T>(path, body)) ?? null;
   }
   // Until a county's progress has been moved into its database, the previous
   // release's stores hold its last state. Null when they cannot tell.
@@ -826,7 +838,7 @@ export function heartbeats(
         read<number>("/ProviderPacer/" + groupName + "/status"),
       ),
       fetchMap(c.publish?.enabled ? c.dataGroups : [], (group) =>
-        read<SharedPublisherStatus>(
+        ask<SharedPublisherStatus>(
           "/SharedPublisher/" +
             sharedPublisherKey(plan.fips, group) +
             "/status",
@@ -1126,7 +1138,18 @@ export function heartbeats(
         const publishExpected =
           (mined?.records ?? 0) + unIngested + remainingUpstream;
 
-        if (pub?.rereading) {
+        if (pub === undefined) {
+          // Counting a large group can take longer than the read waits. A zero
+          // would look like lost work, so repeat what it told last, if anything.
+          for (const [stage, last] of Object.entries(
+            lastPublished.get(stopKeyFor(group)) ?? {},
+          ) as ["upload" | "publish", CountStage | DateStage][])
+            stages[stage] = {
+              ...last,
+              status: c.publish.dryRun ? "STOPPED" : "RUNNING",
+            };
+          pubDone = false;
+        } else if (pub?.rereading) {
           // Half a count would look like lost work.
           pubDone = false;
         } else if (!mined) {
@@ -1192,6 +1215,11 @@ export function heartbeats(
           );
           pubDone = publishStatus === "COMPLETED";
         }
+        if (pub !== undefined && stages.upload && stages.publish)
+          lastPublished.set(stopKeyFor(group), {
+            upload: stages.upload,
+            publish: stages.publish,
+          });
       }
 
       const overallStatus: Status =

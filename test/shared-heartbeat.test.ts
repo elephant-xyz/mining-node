@@ -1414,6 +1414,99 @@ test("stale pins, missing plan, plan errors, stale workers/publisher, and dry-ru
   assert.equal((await runOnce()).beat.status, "BLOCKED");
 });
 
+test("a publisher that does not answer in time never turns its counts into zeros", async () => {
+  const cfg = makeSharedConfig({
+    pinal: {
+      enabled: true,
+      owner: "studio",
+      state: "AZ",
+      hosts: ["assessor.pinal.example.org"],
+      dataGroups: ["County"],
+      sources: { assessor: { list: "/tmp/pinal.csv" } },
+      publish: {
+        enabled: true,
+        dryRun: false,
+        atlasRepo: "elephant-xyz/atlas",
+      },
+    },
+  });
+  const plan: CountyPlan = {
+    ...pinalPlan(COMMIT_A),
+    dataGroups: ["County"],
+    transforms: { county: { dataset: "parcel_detail" } },
+    publications: { County: ["county"] },
+  };
+  const county = cfg.counties.pinal;
+  assert.ok(county.dataGroups);
+  // null: it never ran. undefined: no answer.
+  let pub: SharedPublisherStatus | null | undefined;
+  const ingress = fakeIngress((path) => {
+    if (path === "/HarvestFleet/studio/status")
+      return { counties: { pinal: "assigned" } };
+    if (path === "/HarvestFleet/studio/pinnedPlan")
+      return { plan, fingerprint: planFingerprint("pinal", county) };
+    if (path === "/SourceWorker/pinal~assessor/status")
+      return {
+        sourceId: "assessor",
+        mode: "direct",
+        configCommit: COMMIT_A,
+        expected: 10,
+        prepared: 10,
+        listDone: true,
+      };
+    if (path === "/SitePacer/pinal~assessor/status") return IDLE_SITE;
+    if (path === `/DatasetTracker/04021~parcel_detail~${COMMIT_A}/status`)
+      return trackerFor(plan, "parcel_detail", 10, {
+        county: { ready: 0, running: 0, failed: 0, completed: 10 },
+      });
+    if (path === "/SharedPublisher/04021~county/status") return pub;
+    return undefined;
+  });
+  const beat = heartbeats(
+    "http://ingress",
+    async () => cfg,
+    ingress.countyDbs,
+    ingress.send,
+  );
+  const next = async () => {
+    await beat();
+    return ingress.sent.at(-1)!.beat;
+  };
+
+  // Nothing known yet: leave both stages out.
+  pub = undefined;
+  const unknown = await next();
+  assert.equal(unknown.status, "RUNNING");
+  assert.deepEqual(unknown.stages?.transform, count("COMPLETED", 10, 10));
+  assert.equal(unknown.stages?.upload, undefined);
+  assert.equal(unknown.stages?.publish, undefined);
+
+  // It never published: that is a real zero.
+  pub = null;
+  const never = await next();
+  assert.deepEqual(never.stages?.upload, count("RUNNING", 10, 0));
+  assert.deepEqual(never.stages?.publish, count("RUNNING", 10, 0));
+
+  pub = pubStatus("County", "county", 7, { activePin: COMMIT_A });
+  const known = await next();
+  assert.deepEqual(known.stages?.publish, count("RUNNING", 10, 7));
+
+  // No answer again: repeat what it told last.
+  pub = undefined;
+  const repeated = await next();
+  assert.equal(repeated.status, "RUNNING");
+  assert.deepEqual(repeated.stages?.upload, known.stages?.upload);
+  assert.deepEqual(repeated.stages?.publish, count("RUNNING", 10, 7));
+
+  // Completion is only reported on an answer, never repeated.
+  pub = pubStatus("County", "county", 10, { activePin: COMMIT_A });
+  assert.equal((await next()).stages?.publish?.status, "COMPLETED");
+  pub = undefined;
+  const silent = await next();
+  assert.equal(silent.status, "RUNNING");
+  assert.deepEqual(silent.stages?.publish, count("RUNNING", 10, 10));
+});
+
 test("owner filtering, per-group STOPPED once-after-delivery, posting failure isolation, source consistency, and secret-free payloads", async () => {
   let enabled = false;
   const makeCfg = () =>
