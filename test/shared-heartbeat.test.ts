@@ -438,7 +438,7 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
   assert.deepEqual(byGroup.get("county"), {
     ip_address: "203.0.113.7",
     data_group: "county",
-    source: "https://assessor.pinal.example.org/",
+    source: "https://assessor.pinal.example.org/?fips=04021",
     county: "04021",
     status: "COMPLETED",
     node_version: runningVersion,
@@ -471,7 +471,7 @@ test("shared-mode Pinal sends one beat per publication group, reuses shared stat
   assert.deepEqual(byGroup.get("tax"), {
     ip_address: "203.0.113.7",
     data_group: "tax",
-    source: "https://assessor.pinal.example.org/",
+    source: "https://assessor.pinal.example.org/?fips=04021",
     county: "04021",
     status: "BLOCKED",
     node_version: runningVersion,
@@ -670,7 +670,7 @@ test("single publication for two Sacramento permit feeds aggregates dates and di
   assert.deepEqual(await runOnce(), {
     ip_address: "203.0.113.7",
     data_group: "property_improvement",
-    source: "https://services1.arcgis.com/",
+    source: "https://services1.arcgis.com/?fips=06067",
     county: "06067",
     status: "RUNNING",
     node_version: runningVersion,
@@ -1520,7 +1520,10 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
   for (const item of ingress.sent) {
     assert.equal(item.beat.status, "BLOCKED");
     assert.ok(!item.raw.includes("secret_token"));
-    assert.equal(item.beat.source, "https://assessor.pinal.example.org/");
+    assert.equal(
+      item.beat.source,
+      "https://assessor.pinal.example.org/?fips=04021",
+    );
   }
 
   // Beat 5 (disabled again): STOPPED sent once per group with the same planned source URL.
@@ -1531,7 +1534,7 @@ test("owner filtering, per-group STOPPED once-after-delivery, posting failure is
   assert.ok(r5.every((x) => x.status === "STOPPED" && x.http === 200));
   assert.ok(
     ingress.sent.every(
-      (x) => x.beat.source === "https://assessor.pinal.example.org/",
+      (x) => x.beat.source === "https://assessor.pinal.example.org/?fips=04021",
     ),
   );
   assert.deepEqual(await beat(), []);
@@ -2449,7 +2452,7 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
   assert.deepEqual(first.get("county"), {
     ip_address: "203.0.113.7",
     data_group: "county",
-    source: "https://assessor.pinal.example.org/",
+    source: "https://assessor.pinal.example.org/?fips=04021",
     county: "04021",
     status: "COMPLETED",
     node_version: runningVersion,
@@ -2463,7 +2466,7 @@ test("shared-mode heartbeat sends only supported count fields for mixed and all-
   assert.deepEqual(first.get("sales_history"), {
     ip_address: "203.0.113.7",
     data_group: "sales_history",
-    source: "https://assessor.pinal.example.org/",
+    source: "https://assessor.pinal.example.org/?fips=04021",
     county: "04021",
     status: "RUNNING",
     node_version: runningVersion,
@@ -3476,4 +3479,36 @@ test("README shared-mode YAML examples validate, and hcpa_sales params.url", asy
     String(sales.params.url),
     /^https:\/\/downloads\.hcpafl\.org\/allsales_.*\.zip$/i,
   );
+});
+
+test("two counties on one host report a source each", async () => {
+  const host = "services1.arcgis.com";
+  const on = (enabled: boolean, state: string) => ({
+    enabled,
+    owner: "studio",
+    state,
+    hosts: [host],
+    dataGroups: ["County"],
+    sources: { assessor: { list: "/tmp/parcels.csv" } },
+  });
+  for (const enabled of [true, false]) {
+    const cfg = makeSharedConfig({
+      pinal: on(enabled, "AZ"),
+      sacramento: on(enabled, "CA"),
+    });
+    const ingress = fakeIngress(() => undefined);
+    await heartbeats(
+      "http://ingress",
+      async () => cfg,
+      ingress.countyDbs,
+      ingress.send,
+    )();
+    assert.deepEqual(
+      ingress.sent.map((s) => [s.beat.county, s.beat.source]),
+      [
+        ["04021", `https://${host}/?fips=04021`],
+        ["06067", `https://${host}/?fips=06067`],
+      ],
+    );
+  }
 });
