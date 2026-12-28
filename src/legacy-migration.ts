@@ -71,7 +71,7 @@ import {
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
 import { paths } from "./publish-run.ts";
-import type { Window } from "./schedule.ts";
+import { day, type Window } from "./schedule.ts";
 import {
   legacyAdoptionHintPath,
   type LegacyAdoptionHint,
@@ -283,8 +283,12 @@ function mergeSchedules(
   return schedule;
 }
 
-const consentsTo = ({ config }: LegacyEntry, host: string) =>
-  config.hosts.some((h) => h.toLowerCase() === host.toLowerCase());
+const consentsTo = ({ hosts }: { hosts: string[] }, host: string) =>
+  hosts.some((h) => h.toLowerCase() === host.toLowerCase());
+
+/** Whether the running county's settings name the source already. */
+const isSet = (joins: RawCounty | undefined, sourceId: string) =>
+  Object.hasOwn(Object(joins?.sources), sourceId);
 
 /** Whether the entry has mined this site itself, so its progress is the site's. */
 const minesHost = ({ config }: LegacyEntry, host: string) =>
@@ -300,16 +304,19 @@ function buildAddedSource(
   plannedHost: string,
   plannedMode: "direct" | "list" | "bulk",
   matched: LegacyEntry[],
+  now: number,
 ): Record<string, unknown> | null {
   if (plannedMode !== "list" || matched.some((e) => e.config.prepare?.list))
     return null;
   const schedule = mergeSchedules(matched);
   if (!schedule) return null;
-  if (schedule.backfill) {
-    // The entry's first day can be long ago, and `recent` looks back only days.
-    const today = new Date().toISOString().slice(0, 10);
-    if (schedule.backfill.startFrom < today)
-      schedule.backfill.startFrom = today;
+  const { recent, backfill } = schedule;
+  // The entry's first day can be long ago, and `recent` looks back only days.
+  // So the backfill gets all days before today, and `recent` goes on from today.
+  if (recent && backfill) {
+    const { timeZone } = recent;
+    const today = new Date(now).toLocaleDateString("sv-SE", { timeZone });
+    backfill.startFrom = day(today, -1);
   }
   return { hosts: [plannedHost], ...schedule };
 }
@@ -507,6 +514,7 @@ export async function buildLegacyMigrationCandidate(o: {
   headSha: string;
   countyTreeSha: string;
   cli: Cli;
+  now?: number;
 }): Promise<CandidateProbeResult> {
   const { cfg, rawConfig, canonical, entries, into, headSha, countyTreeSha } =
     o;
@@ -560,6 +568,9 @@ export async function buildLegacyMigrationCandidate(o: {
     if (into && Object.hasOwn(into.plan.sources, sourceId)) {
       // The running county has progress of its own there, which would not fit.
       if (matched.length) return { kind: "incompatible" };
+      // The entries' hosts do not count for the running county's own groups.
+      if (!consentsTo(resolveSourceConfig(into.config, sourceId), planned.host))
+        return { kind: "incompatible" };
       continue;
     }
     // A source that the running county's own groups gained comes with the next
@@ -568,7 +579,7 @@ export async function buildLegacyMigrationCandidate(o: {
       return { kind: "incompatible" };
     // Every matched entry must have individually consented to this planned host
     // (never widen entry A's host consent using entry B's hosts).
-    const refuses = matched.find((e) => !consentsTo(e, planned.host));
+    const refuses = matched.find((e) => !consentsTo(e.config, planned.host));
     if (refuses)
       return {
         kind: "incompatible",
@@ -577,7 +588,12 @@ export async function buildLegacyMigrationCandidate(o: {
     const mined = matched.filter((e) => minesHost(e, planned.host));
     const override = mined.length
       ? buildSourceOverride(planned.host, planned.mode, matched)
-      : buildAddedSource(planned.host, planned.mode, matched);
+      : buildAddedSource(
+          planned.host,
+          planned.mode,
+          matched,
+          o.now ?? Date.now(),
+        );
     if (!override) return { kind: "incompatible" };
     sourceOverrides[sourceId] = override;
     sourceEntries[sourceId] = mined;
@@ -635,8 +651,7 @@ export async function buildLegacyMigrationCandidate(o: {
   // other sites, so refuse any that the entries do not have.
   if (into)
     for (const sourceId of newSources) {
-      const own = joins?.sources as Record<string, unknown> | undefined;
-      if (own && Object.hasOwn(own, sourceId)) continue;
+      if (isSet(joins, sourceId)) continue;
       const resolved = resolveSourceConfig(checkedCounty, sourceId);
       const override = sourceOverrides[sourceId];
       const same = (key: string, value: unknown) =>
@@ -882,6 +897,12 @@ export async function commitLegacyDbMigration(o: {
         }
       }
       const cursor = cursors.sort().at(-1);
+      // For an added site see buildAddedSource: no day twice, none left out.
+      if (!matched.length && !isSet(joins, sourceId)) {
+        const own = resolveSourceConfig(candidate.checkedCounty, sourceId);
+        if (own.recent && own.backfill)
+          lastRecents.push(day(own.backfill.startFrom, 1));
+      }
       const lastRecent = lastRecents.sort().at(0);
       const retries = [...retriesByRun.values()];
       const prepareMatched = matched.filter((e) => e.config.prepare);

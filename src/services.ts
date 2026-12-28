@@ -2043,6 +2043,7 @@ export function services(
                         headSha: tree.headSha,
                         countyTreeSha: tree.countyTreeSha,
                         cli,
+                        now,
                       });
                       if (res.kind === "transient")
                         return { defer: tree.countyTreeSha };

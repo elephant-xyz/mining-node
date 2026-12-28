@@ -35,6 +35,7 @@ import {
   type SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
 import {
+  cliFlag,
   COMMIT_A,
   createRuntimeHarness,
   openGate,
@@ -1543,6 +1544,7 @@ counties:
   }
 
   const probed: string[][] = [];
+  const listed: string[] = [];
   const rt = services(
     await settings.load(),
     "http://127.0.0.1:18080",
@@ -1560,6 +1562,11 @@ counties:
       resolve: async () => ({
         version: "2.24.0",
         cli: async (args) => {
+          if (args[1] === "list") {
+            listed.push(cliFlag(args, "--from"));
+            await writeFile(cliFlag(args, "--output-jsonl"), "");
+            return { ok: true, report: { count: 0 } };
+          }
           if (!args.includes("--plan")) return { ok: true, report: {} };
           const groups = args.filter((_, i) => args[i - 1] === "--data-group");
           probed.push(groups);
@@ -1605,7 +1612,7 @@ counties:
     await writeFile(path, stringify({ ...file, hosts: [...file.hosts, host] }));
     await settings.change("apply", ["jefferson-permits"]);
   };
-  return { dir, root, settings, db, probed, h, pass, approve, own };
+  return { dir, root, settings, db, probed, listed, h, pass, approve, own };
 }
 
 test("a legacy group joins its county that already runs in dataGroups mode, once its new site is approved", async (t) => {
@@ -1613,7 +1620,8 @@ test("a legacy group joins its county that already runs in dataGroups mode, once
   t.mock.method(console, "warn", (...a: unknown[]) =>
     warnings.push(a.join(" ")),
   );
-  const { dir, root, settings, db, pass, approve } = await joinSetup(t);
+  const { dir, root, settings, db, listed, h, pass, approve } =
+    await joinSetup(t);
   const before = await settings.load();
 
   for (let i = 0; i < 4; i++) await pass();
@@ -1642,12 +1650,12 @@ test("a legacy group joins its county that already runs in dataGroups mode, once
     county.sources.jeffersonexpress,
     old.sources.jeffersonexpress,
   );
-  // Its own site goes on at its own pace, the new one starts today.
+  // Its own site goes on at its own pace, the new one starts from now.
   assert.equal(county.sources.permits?.site, "jefferson-permits");
   assert.equal(county.sources.permits?.pacing?.minGapMs, 700);
   assert.deepEqual(county.sources.portal?.hosts, [PORTAL_HOST]);
   assert.equal(county.sources.portal?.backfill?.through, "2025-01-01");
-  assert.ok(county.sources.portal!.backfill!.startFrom >= "2026-12-01");
+  assert.equal(county.sources.portal?.backfill?.startFrom, "2026-12-18");
 
   const plan = fleet.get("plan:jefferson") as {
     plan: { sources: Record<string, unknown> };
@@ -1681,7 +1689,21 @@ test("a legacy group joins its county that already runs in dataGroups mode, once
       .sort(),
     OPEN_RUNS.map((run) => [run, JSON.stringify({ permit: run + 1 })]),
   );
+  // The new site gets every day once, also across the day of the move.
   assert.equal(progress.portal.cursor, undefined);
+  const turn = h.sent.findLast(
+    (m) => m.to === "SourceWorker" && m.key === "jefferson~portal",
+  )!;
+  for (const hours of [0, 0, 24, 0]) {
+    h.advanceClock(hours * 3600_000);
+    await h.invoke(turn.to, turn.key, turn.method, turn.input);
+  }
+  assert.deepEqual(listed, [
+    "2026-12-18",
+    "2026-12-17",
+    "2026-12-19",
+    "2026-12-16",
+  ]);
   assert.ok(
     db
       .select()
@@ -1720,8 +1742,10 @@ test("a join can be repeated, and refuses a source that has progress of its own"
   const { counties } = cfg;
   const [into, permits] = [counties.jefferson, counties["jefferson-permits"]];
   assert.ok(isSharedInputCounty(into) && !isSharedInputCounty(permits));
-  const probe = async (commit: string) => {
-    const found = await buildLegacyMigrationCandidate({
+  const check = (commit: string, host = CAMA_HOST) => {
+    const plan = joinedPlan(["County", "Property Improvement"], commit);
+    plan.sources.jeffersonexpress.host = host;
+    return buildLegacyMigrationCandidate({
       cfg,
       rawConfig: settings.raw(),
       canonical: {
@@ -1740,14 +1764,18 @@ test("a join can be repeated, and refuses a source that has progress of its own"
       countyTreeSha: TREE_1,
       cli: async () => ({
         ok: true,
-        report: planReport(
-          joinedPlan(["County", "Property Improvement"], commit) as never,
-        ),
+        report: planReport(plan as never),
       }),
+      now: Date.parse("2026-12-20T03:00:00Z"), // Still the 19th in Chicago.
     });
+  };
+  const probe = async (commit: string) => {
+    const found = await check(commit);
     assert.equal(found.kind, "candidate");
     return found.candidate;
   };
+  // The entry's hosts do not count for a source that the county has already.
+  assert.equal((await check(COMMIT_A, PERMITS_HOST)).kind, "incompatible");
   const join_ = async (commit: string, cursor: string) =>
     commitLegacyDbMigration({
       root,
@@ -1764,6 +1792,10 @@ test("a join can be repeated, and refuses a source that has progress of its own"
   assert.equal(
     rows.find((r) => r.sourceId === "permits")?.progress.cursor,
     "2025-02-01",
+  );
+  assert.equal(
+    rows.find((r) => r.sourceId === "portal")?.progress.lastRecent,
+    "2026-12-19",
   );
   assert.deepEqual(db.select().from(countyTable).get(), version);
   assert.equal(db.select().from(records).all().length, 1);
