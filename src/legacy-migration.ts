@@ -767,7 +767,7 @@ const legacyJoinMarkerPath = (root: string, fips: string) =>
  * reclaims them after SharedPublisher adopts and verifies them and
  * `adoptedLegacyHours` elapses (unless `adoptedLegacyHours: null`).
  */
-async function readRetryFetchedRows(
+async function readRunFetchedRows(
   root: string,
   entry: LegacyEntry,
   runId: string,
@@ -848,6 +848,8 @@ export async function commitLegacyDbMigration(o: {
       const cursors: string[] = [];
       const lastRecents: string[] = [];
       const retriesByRun = new Map<string, SourceRetry>();
+      // Days that are not finished: the new worker lists them again.
+      const openRuns = new Set<string>();
       let pass: string | undefined;
       let recent: (Window & { through: string }) | undefined;
       for (const entry of matched) {
@@ -858,9 +860,14 @@ export async function commitLegacyDbMigration(o: {
           if (ps?.lastRecent) lastRecents.push(ps.lastRecent);
           if (ps?.pass && !pass) pass = ps.pass;
           if (ps?.recent && !recent) recent = ps.recent;
+          if (ps?.cursor && ps.pass)
+            openRuns.add(`${ps.cursor}-backfill-${ps.pass}`);
+          if (ps?.recent)
+            openRuns.add(`${ps.recent.to}-recent-${ps.recent.through}`);
           for (const r of ps?.retries ?? []) {
             if (r.run.startsWith("list-") || r.run.startsWith("bulk-"))
               continue;
+            openRuns.add(r.run);
             const prev = retriesByRun.get(r.run);
             if (!prev || r.due < prev.due) retriesByRun.set(r.run, r);
           }
@@ -878,15 +885,12 @@ export async function commitLegacyDbMigration(o: {
       const lastRecent = lastRecents.sort().at(0);
       const retries = [...retriesByRun.values()];
       const prepareMatched = matched.filter((e) => e.config.prepare);
-      for (const r of retries) {
-        if (!prepareMatched.length) continue;
+      for (const runId of openRuns) {
         const sets = await Promise.all(
-          prepareMatched.map((entry) =>
-            readRetryFetchedRows(root, entry, r.run),
-          ),
+          prepareMatched.map((entry) => readRunFetchedRows(root, entry, runId)),
         );
         const rows = intersectRows(sets);
-        if (rows.length) seededRuns.push({ sourceId, runId: r.run, rows });
+        if (rows.length) seededRuns.push({ sourceId, runId, rows });
       }
       progressBySource.set(sourceId, {
         ...base,
@@ -1032,7 +1036,7 @@ export async function commitLegacyDbMigration(o: {
       { behavior: "immediate" },
     );
 
-    // Seed direct CSV rows and already-fetched rows of pending date retries
+    // Seed direct CSV rows and already-fetched rows of unfinished days
     // in bounded chunks so large lists never stall the event loop or Restate.
     for (const { sourceId, runId, rows } of seededRuns) {
       if (!rows.length) continue;

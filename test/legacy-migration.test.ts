@@ -1420,6 +1420,11 @@ const PERMITS_HOST = "permits.example.org";
 const PORTAL_HOST = "portal.example.org";
 const CAMA_HOST = "jeffersonexpress.capturecama.com";
 
+const OPEN_RUNS = [
+  "2025-03-01-backfill-initial",
+  "2026-12-17-recent-2026-12-18",
+];
+
 /** County from an assembled dataset, permits from two sites. */
 function joinedPlan(groups: string[], commit = COMMIT_A) {
   const plan = jeffersonPlan(
@@ -1519,6 +1524,24 @@ counties:
     makeZipBytes("data/property.json", "{}"),
   );
 
+  // Two days are half done: two of three rows are fetched, one of them failed.
+  for (const run of OPEN_RUNS) {
+    const runDir = join(
+      root,
+      "prepare",
+      "jefferson-permits",
+      "property_improvement",
+      run,
+    );
+    await mkdir(runDir, { recursive: true });
+    const rows = [1, 2, 3].map((n) => JSON.stringify({ permit: run + n }));
+    await writeFile(join(runDir, "rows.jsonl"), rows.join("\n") + "\n");
+    await writeJson(join(runDir, "progress.json"), {
+      next: 2,
+      failed: [{ record: 2, error: "HTTP 500" }],
+    });
+  }
+
   const probed: string[][] = [];
   const rt = services(
     await settings.load(),
@@ -1556,7 +1579,12 @@ counties:
           group: "Property Improvement",
           cursor: "2025-03-01",
           pass: "initial",
-          lastRecent: "2026-12-18",
+          lastRecent: "2026-12-17",
+          recent: {
+            from: "2026-12-16",
+            to: "2026-12-17",
+            through: "2026-12-18",
+          },
         },
       ],
     ]),
@@ -1640,7 +1668,19 @@ test("a legacy group joins its county that already runs in dataGroups mode, once
       .map((r) => [r.sourceId, r.progress]),
   );
   assert.equal(progress.permits.cursor, "2025-03-01");
-  assert.equal(progress.permits.lastRecent, "2026-12-18");
+  assert.equal(progress.permits.lastRecent, "2026-12-17");
+  assert.equal(progress.permits.recent?.to, "2026-12-17");
+  // What the unfinished days have already is not fetched again.
+  assert.deepEqual(
+    db
+      .select()
+      .from(records)
+      .all()
+      .filter((r) => r.sourceId === "permits")
+      .map((r) => [r.runId, r.row])
+      .sort(),
+    OPEN_RUNS.map((run) => [run, JSON.stringify({ permit: run + 1 })]),
+  );
   assert.equal(progress.portal.cursor, undefined);
   assert.ok(
     db
