@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import AdmZip from "adm-zip";
+import { parse, stringify } from "yaml";
 import { createArchive } from "../src/archive.ts";
 import type { CliConfigsWatcher } from "../src/cli-configs-watch.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
@@ -1412,5 +1413,338 @@ counties:
   assert.deepEqual(
     retrySeeded.map((r) => ({ runId: r.runId, row: r.row })),
     [{ runId: dateRetry.run, row: retryRow1 }],
+  );
+});
+
+const PERMITS_HOST = "permits.example.org";
+const PORTAL_HOST = "portal.example.org";
+const CAMA_HOST = "jeffersonexpress.capturecama.com";
+
+/** County from an assembled dataset, permits from two sites. */
+function joinedPlan(groups: string[], commit = COMMIT_A) {
+  const plan = jeffersonPlan(
+    groups.filter((g) => g !== "Property Improvement"),
+    commit,
+  );
+  if (plan.datasets.jeffersonexpress)
+    Object.assign(plan.datasets.jeffersonexpress, { assemble: "by_parcel" });
+  if (groups.includes("Property Improvement")) {
+    plan.sources.permits = { mode: "list", host: PERMITS_HOST };
+    plan.sources.portal = { mode: "list", host: PORTAL_HOST };
+    plan.datasets.permits = { sources: ["permits"] };
+    plan.datasets.portal = { sources: ["portal"] };
+    plan.transforms.pi_permits = { dataset: "permits" };
+    plan.transforms.pi_portal = { dataset: "portal" };
+    plan.publications["Property Improvement"] = ["pi_permits", "pi_portal"];
+  }
+  return { ...plan, dataGroups: groups };
+}
+
+async function joinSetup(
+  t: test.TestContext,
+  o: { permitsDryRun?: boolean; auto?: boolean } = {},
+) {
+  const dir = await mkdtemp(join(tmpdir(), "legacy-join-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "data");
+  const listPath = join(dir, "jefferson.csv");
+  await writeFile(listPath, "parcel_id\n0100000000000001\n");
+  const configPath = join(dir, "config.yaml");
+  await writeFile(
+    configPath,
+    `nodeId: studio
+heartbeat: false
+${o.auto === false ? "cliConfigurations: false\n" : ""}storage:
+  provider: filesystem
+  root: ${join(dir, "archive")}
+counties:
+  jefferson:
+    enabled: true
+    owner: studio
+    state: AL
+    hosts: [${CAMA_HOST}]
+    dataGroups: [County]
+    sources:
+      jeffersonexpress:
+        list: ${listPath}
+        pacing: { minGapMs: 100, concurrency: 1 }
+    publish: { enabled: true, dryRun: true, atlasRepo: elephant-xyz/atlas }
+  jefferson-permits:
+    enabled: true
+    owner: studio
+    state: AL
+    site: jefferson-permits
+    hosts: [${PERMITS_HOST}]
+    dataGroup: Property Improvement
+    prepare: { source: ${PERMITS_HOST}, county: jefferson }
+    recent: { timeZone: America/Chicago, lookbackDays: 7 }
+    backfill: { startFrom: "2026-12-01", through: "2025-01-01", pass: initial }
+    pacing: { minGapMs: 700, concurrency: 1 }
+    publish: { enabled: true, dryRun: ${o.permitsDryRun ?? true}, atlasRepo: elephant-xyz/atlas }
+`,
+  );
+  const settings = await openSettings(configPath);
+  await settings.commit();
+
+  // The running county has one parcel done.
+  const db = openMigratedCounty(t, root, joinedPlan(["County"]) as never);
+  const own = {
+    kind: "source" as const,
+    configCommit: COMMIT_A,
+    sourceId: "jeffersonexpress",
+    runId: "list-own",
+    recordIndex: 1,
+    recordKey: "own",
+    row: JSON.stringify({ parcel_id: "0100000000000001" }),
+    location: "own.zip",
+    sha256: "0".repeat(64),
+    bytes: 0,
+    registeredAt: 1,
+    cleanupPhase: "deleted" as const,
+  };
+  db.insert(records)
+    .values({ archiveId: "own", ...own })
+    .run();
+
+  const validated = join(
+    root,
+    "publish-runs",
+    "jefferson-permits",
+    "property_improvement",
+    "validated",
+  );
+  await mkdir(validated, { recursive: true });
+  await writeFile(
+    join(validated, "2026-11-20-backfill-initial-0001.zip"),
+    makeZipBytes("data/property.json", "{}"),
+  );
+
+  const probed: string[][] = [];
+  const rt = services(
+    await settings.load(),
+    "http://127.0.0.1:18080",
+    settings.load,
+    {
+      root,
+      gate: openGate,
+      diskProbe: plentyDisk,
+      cliConfigsWatcher: {
+        countyTree: async () => ({ headSha: COMMIT_A, countyTreeSha: TREE_1 }),
+        countyTreeAtCommit: async () => TREE_1,
+      },
+      rawConfig: settings.raw,
+      migrateLegacySettings: settings.migrateLegacy,
+      resolve: async () => ({
+        version: "2.24.0",
+        cli: async (args) => {
+          if (!args.includes("--plan")) return { ok: true, report: {} };
+          const groups = args.filter((_, i) => args[i - 1] === "--data-group");
+          probed.push(groups);
+          return { ok: true, report: planReport(joinedPlan(groups) as never) };
+        },
+      }),
+    },
+  );
+  t.after(() => rt.close());
+  const h = createRuntimeHarness(rt.definitions as unknown as ServiceDef[]);
+  h.stores.set(
+    "MiningWorker::jefferson-permits-prepare",
+    new Map([
+      [
+        "status",
+        {
+          group: "Property Improvement",
+          cursor: "2025-03-01",
+          pass: "initial",
+          lastRecent: "2026-12-18",
+        },
+      ],
+    ]),
+  );
+  /** One pass, with every started worker reporting back. */
+  const pass = async () => {
+    await h.invoke("HarvestFleet", "studio", "reconcile");
+    const fleet = h.stores.get("HarvestFleet::studio")!;
+    for (const key of fleet.keys())
+      if (key.startsWith("busy:cli:")) fleet.delete(key);
+    h.advanceClock(10_000); // Shorter than a worker's pause between turns.
+    return fleet;
+  };
+  const approve = async (host: string) => {
+    const path = join(dir, "counties", "jefferson-permits.yaml");
+    const text = await readFile(path, "utf8");
+    const file = parse(text) as { hosts: string[] };
+    await writeFile(path, stringify({ ...file, hosts: [...file.hosts, host] }));
+    await settings.change("apply", ["jefferson-permits"]);
+  };
+  return { dir, root, settings, db, probed, h, pass, approve, own };
+}
+
+test("a legacy group joins its county that already runs in dataGroups mode, once its new site is approved", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (...a: unknown[]) =>
+    warnings.push(a.join(" ")),
+  );
+  const { dir, root, settings, db, pass, approve } = await joinSetup(t);
+  const before = await settings.load();
+
+  for (let i = 0; i < 4; i++) await pass();
+  assert.deepEqual(await settings.load(), before);
+  const refusals = warnings.filter((w) => w.includes(PORTAL_HOST));
+  assert.equal(refusals.length, 1, "told once per hour, not on every pass");
+  assert.match(refusals[0], /is not in the hosts of jefferson-permits/);
+  assert.equal(db.select().from(sources).all().length, 0);
+
+  await approve(PORTAL_HOST);
+  let fleet = await pass();
+  for (let i = 0; i < 6; i++) fleet = await pass();
+
+  const { counties } = await settings.load();
+  assert.deepEqual(Object.keys(counties), ["jefferson"]);
+  const county = counties.jefferson;
+  assert.ok(isSharedInputCounty(county));
+  assert.deepEqual(county.dataGroups, ["County", "Property Improvement"]);
+  assert.deepEqual(
+    county.hosts.toSorted(),
+    [CAMA_HOST, PERMITS_HOST, PORTAL_HOST].sort(),
+  );
+  const old = before.counties.jefferson;
+  assert.ok(isSharedInputCounty(old));
+  assert.deepEqual(
+    county.sources.jeffersonexpress,
+    old.sources.jeffersonexpress,
+  );
+  // Its own site goes on at its own pace, the new one starts today.
+  assert.equal(county.sources.permits?.site, "jefferson-permits");
+  assert.equal(county.sources.permits?.pacing?.minGapMs, 700);
+  assert.deepEqual(county.sources.portal?.hosts, [PORTAL_HOST]);
+  assert.equal(county.sources.portal?.backfill?.through, "2025-01-01");
+  assert.ok(county.sources.portal!.backfill!.startFrom >= "2026-12-01");
+
+  const plan = fleet.get("plan:jefferson") as {
+    plan: { sources: Record<string, unknown> };
+  };
+  assert.deepEqual(Object.keys(plan.plan.sources).sort(), [
+    "jeffersonexpress",
+    "permits",
+    "portal",
+  ]);
+  assert.equal(fleet.get("adopting:jefferson"), undefined);
+  assert.ok(![...fleet.keys()].some((k) => k.startsWith("legacyPause:")));
+
+  const progress = Object.fromEntries(
+    db
+      .select()
+      .from(sources)
+      .all()
+      .map((r) => [r.sourceId, r.progress]),
+  );
+  assert.equal(progress.permits.cursor, "2025-03-01");
+  assert.equal(progress.permits.lastRecent, "2026-12-18");
+  assert.equal(progress.portal.cursor, undefined);
+  assert.ok(
+    db
+      .select()
+      .from(records)
+      .all()
+      .some((r) => r.archiveId === "own"),
+  );
+  assert.equal(
+    existsSync(legacyAdoptionHintPath(root, "01073", "property_improvement")),
+    true,
+  );
+  for (const file of [
+    "jefferson.before-join.bak",
+    "jefferson-permits.legacy.bak",
+  ])
+    assert.ok(existsSync(join(dir, "counties", file)), file);
+});
+
+test("a legacy group does not join with other publish settings or with updates off", async (t) => {
+  for (const o of [{ permitsDryRun: false }, { auto: false }]) {
+    const { settings, db, pass, approve, probed } = await joinSetup(t, o);
+    await approve(PORTAL_HOST);
+    const before = await settings.load();
+    for (let i = 0; i < 4; i++) await pass();
+    assert.deepEqual(await settings.load(), before);
+    assert.equal(db.select().from(sources).all().length, 0);
+    const asked = probed.some((g) => g.includes("Property Improvement"));
+    assert.equal(asked, o.auto !== false);
+  }
+});
+
+test("a join can be repeated, and refuses a source that has progress of its own", async (t) => {
+  const { root, settings, db, approve, own } = await joinSetup(t);
+  await approve(PORTAL_HOST);
+  const cfg = await settings.load();
+  const { counties } = cfg;
+  const [into, permits] = [counties.jefferson, counties["jefferson-permits"]];
+  assert.ok(isSharedInputCounty(into) && !isSharedInputCounty(permits));
+  const probe = async (commit: string) => {
+    const found = await buildLegacyMigrationCandidate({
+      cfg,
+      rawConfig: settings.raw(),
+      canonical: {
+        state: "AL",
+        county: "jefferson",
+        scriptCounty: "Jefferson",
+        fips: "01073",
+      },
+      entries: [{ name: "jefferson-permits", config: permits }],
+      into: {
+        name: "jefferson",
+        config: into,
+        plan: joinedPlan(["County"]) as never,
+      },
+      headSha: commit,
+      countyTreeSha: TREE_1,
+      cli: async () => ({
+        ok: true,
+        report: planReport(
+          joinedPlan(["County", "Property Improvement"], commit) as never,
+        ),
+      }),
+    });
+    assert.equal(found.kind, "candidate");
+    return found.candidate;
+  };
+  const join_ = async (commit: string, cursor: string) =>
+    commitLegacyDbMigration({
+      root,
+      candidate: await probe(commit),
+      snapshots: { "jefferson-permits": { prepareStatus: { cursor } } },
+    });
+  const version = db.select().from(countyTable).get();
+
+  await join_(COMMIT_A, "2025-03-01");
+  await join_("b".repeat(40), "2025-02-01");
+  const rows = db.select().from(sources).all();
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((r) => r.configCommit === "b".repeat(40)));
+  assert.equal(
+    rows.find((r) => r.sourceId === "permits")?.progress.cursor,
+    "2025-02-01",
+  );
+  assert.deepEqual(db.select().from(countyTable).get(), version);
+  assert.equal(db.select().from(records).all().length, 1);
+
+  await rm(join(root, "counties", "01073.legacy-joined.json"));
+  db.delete(sources).run();
+  db.insert(records)
+    .values({ ...own, archiveId: "mine", sourceId: "permits" })
+    .run();
+  await assert.rejects(join_(COMMIT_A, "2025-03-01"), /progress of permits/);
+  assert.equal(db.select().from(sources).all().length, 0);
+
+  // A changed file or setting is never written over.
+  const candidate = await probe(COMMIT_A);
+  await assert.rejects(
+    settings.migrateLegacy({
+      remove: ["jefferson-permits"],
+      targetName: "jefferson",
+      county: candidate.rawCounty,
+      joins: { ...candidate.joins!, retryMs: 1 } as never,
+    }),
+    /settings of jefferson changed/,
   );
 });
