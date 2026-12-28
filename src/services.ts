@@ -1979,8 +1979,27 @@ export function services(
             // 2. Unattended migration of legacy counties to dataGroups.
             if (options?.migrateLegacySettings && options?.rawConfig) {
               const eligibleLegacy = groupEligibleLegacyCounties(cfg);
-              for (const [fips, { canonical, entries }] of eligibleLegacy) {
-                const digest = legacyEntriesDigest(entries);
+              for (const [fips, group] of eligibleLegacy) {
+                const { canonical, entries, into } = group;
+                // A county joins only between its own changes of plan.
+                const running =
+                  into &&
+                  (await ctx.get<PinnedCountyPlan>("plan:" + into.name));
+                if (into) {
+                  if (await ctx.get("adopting:" + into.name)) continue;
+                  let fingerprint: string;
+                  try {
+                    fingerprint = planFingerprint(into.name, into.config);
+                  } catch {
+                    continue;
+                  }
+                  if (
+                    running?.fingerprint !== fingerprint ||
+                    fingerprintVerificationSubset(fingerprint)
+                  )
+                    continue;
+                }
+                const digest = legacyEntriesDigest(entries, into);
                 const rejected = await ctx.get<{
                   treeSha: string;
                   digest: string;
@@ -2019,14 +2038,23 @@ export function services(
                         rawConfig: options.rawConfig!(),
                         canonical,
                         entries,
+                        ...(into &&
+                          running && { into: { ...into, plan: running.plan } }),
                         headSha: tree.headSha,
                         countyTreeSha: tree.countyTreeSha,
                         cli,
+                        now,
                       });
                       if (res.kind === "transient")
                         return { defer: tree.countyTreeSha };
-                      if (res.kind === "incompatible")
+                      if (res.kind === "incompatible") {
+                        if (res.reason)
+                          console.warn(
+                            `Not moving ${entries.map((e) => e.name).join(", ")} to dataGroups:`,
+                            res.reason,
+                          );
                         return { reject: tree.countyTreeSha };
+                      }
                       return { candidate: res.candidate };
                     } catch (e) {
                       console.warn(
@@ -2332,6 +2360,7 @@ export function services(
                         remove: entryNames,
                         targetName: candidate.targetName,
                         county: candidate.rawCounty,
+                        joins: candidate.joins,
                         planned: plannedByCounty,
                       });
                       return { ok: true as const };
@@ -2353,14 +2382,16 @@ export function services(
                   continue;
                 }
 
-                const fp = planFingerprint(
-                  candidate.targetName,
-                  candidate.checkedCounty,
-                );
-                ctx.set("plan:" + candidate.targetName, {
-                  plan: candidate.plan,
-                  fingerprint: fp,
-                });
+                // A running county keeps its plan until the next pass sees the
+                // new groups, lets its sources finish and switches its rows.
+                if (!candidate.joins)
+                  ctx.set("plan:" + candidate.targetName, {
+                    plan: candidate.plan,
+                    fingerprint: planFingerprint(
+                      candidate.targetName,
+                      candidate.checkedCounty,
+                    ),
+                  });
                 ctx.clear("legacyMigrRejected:" + fips);
                 ctx.clear("legacyMigrCandidate:" + fips);
                 for (const oldName of entryNames) {

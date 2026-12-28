@@ -13,17 +13,24 @@
 //    migration; after SharedPublisher adopts and verifies them, garbage
 //    collection reclaims the legacy directories after `adoptedLegacyHours`
 //    (or retains them indefinitely when `adoptedLegacyHours: null`).
+//
+// A county that already runs in `dataGroups` mode takes its remaining legacy
+// groups in the same way. Its own settings, rows and progress stay as they are:
+// only the sources of the new groups are added, and the fleet then switches to
+// the longer list of groups like after any other change of settings.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as breathe } from "node:timers/promises";
-import { eq, inArray, or } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { fetchedRows, recordStem } from "./cli-prepare.ts";
 import { listDir, pendingTransforms } from "./cli-publish.ts";
 import {
   checkConfig,
   isSharedInputCounty,
+  resolveSourceConfig,
   type Config,
   type LegacyCounty,
   type LegacyCountyConfig,
@@ -64,7 +71,7 @@ import {
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
 import { paths } from "./publish-run.ts";
-import type { Window } from "./schedule.ts";
+import { day, type Window } from "./schedule.ts";
 import {
   legacyAdoptionHintPath,
   type LegacyAdoptionHint,
@@ -81,7 +88,14 @@ export type LegacyEntry = {
   config: LegacyCountyConfig;
 };
 
+/** The county in `dataGroups` mode that takes the remaining legacy groups. */
+export type JoinedCounty = { name: string; config: SharedInputCountyConfig };
+
 export type LegacyMigrationCandidate = {
+  /** The settings of the running county that the entries join, as applied. */
+  joins?: RawCounty;
+  /** Sources whose progress is written: all, or only those that a join adds. */
+  newSources?: string[];
   canonical: CanonicalCounty;
   targetName: string;
   entries: LegacyEntry[];
@@ -94,7 +108,7 @@ export type LegacyMigrationCandidate = {
 
 export type CandidateProbeResult =
   | { kind: "candidate"; candidate: LegacyMigrationCandidate }
-  | { kind: "incompatible" }
+  | { kind: "incompatible"; reason?: string }
   | { kind: "transient" };
 
 type SourceRetry = NonNullable<SourceProgress["retries"]>[number];
@@ -115,10 +129,13 @@ export type LegacySourceSnapshot = {
 const sha256Hex = (data: string) =>
   createHash("sha256").update(data).digest("hex");
 
-export const legacyEntriesDigest = (entries: readonly LegacyEntry[]) =>
+export const legacyEntriesDigest = (
+  entries: readonly LegacyEntry[],
+  into?: JoinedCounty,
+) =>
   sha256Hex(
     JSON.stringify(
-      entries
+      [...entries, ...(into ? [into] : [])]
         .map((e) => [e.name, e.config])
         .sort(([a], [b]) => (String(a) < String(b) ? -1 : 1)),
     ),
@@ -145,37 +162,45 @@ function isEligibleLegacyEntry(
   };
 }
 
+export type LegacyCountyGroup = {
+  canonical: CanonicalCounty;
+  entries: LegacyEntry[];
+  into?: JoinedCounty;
+};
+
 /**
- * Groups eligible enabled legacy entries by canonical FIPS, excluding any FIPS
- * already claimed by an enabled dataGroups entry.
+ * Groups eligible enabled legacy entries by canonical FIPS, with the enabled
+ * dataGroups entry of that county, if any, which they join.
  */
 export function groupEligibleLegacyCounties(
   cfg: Config,
-): Map<string, { canonical: CanonicalCounty; entries: LegacyEntry[] }> {
-  const activeSharedFips = new Set<string>();
-  for (const [name, c] of Object.entries(cfg.counties)) {
-    if (!c.enabled || !isSharedInputCounty(c)) continue;
-    const resolved = resolveCounty(name, c);
-    if (resolved.fips) activeSharedFips.add(resolved.fips);
+): Map<string, LegacyCountyGroup> {
+  const shared = new Map<string, JoinedCounty>();
+  for (const [name, config] of Object.entries(cfg.counties)) {
+    if (!config.enabled || !isSharedInputCounty(config)) continue;
+    const resolved = resolveCounty(name, config);
+    if (resolved.fips) shared.set(resolved.fips, { name, config });
   }
-  const byFips = new Map<
-    string,
-    { canonical: CanonicalCounty; entries: LegacyEntry[] }
-  >();
+  const byFips = new Map<string, LegacyCountyGroup>();
   for (const [name, c] of Object.entries(cfg.counties)) {
     if (isSharedInputCounty(c)) continue;
     const canonical = isEligibleLegacyEntry(cfg, name, c);
-    if (!canonical || activeSharedFips.has(canonical.fips)) continue;
+    if (!canonical) continue;
+    const into = shared.get(canonical.fips);
+    if (into && into.config.owner !== cfg.nodeId) continue;
     let bucket = byFips.get(canonical.fips);
     if (!bucket) {
-      bucket = { canonical, entries: [] };
+      bucket = { canonical, entries: [], ...(into && { into }) };
       byFips.set(canonical.fips, bucket);
     }
     bucket.entries.push({ name, config: c });
   }
   // Skip any FIPS with duplicate enabled legacy entries for the same dataGroup.
-  for (const [fips, bucket] of byFips) {
-    const groups = bucket.entries.map((e) => e.config.dataGroup.toLowerCase());
+  for (const [fips, { entries, into }] of byFips) {
+    const groups = [
+      ...entries.map((e) => e.config.dataGroup),
+      ...(into?.config.dataGroups ?? []),
+    ].map((group) => group.toLowerCase());
     if (new Set(groups).size !== groups.length) byFips.delete(fips);
   }
   return byFips;
@@ -210,6 +235,92 @@ function sameValue(values: unknown[]): boolean {
   return values.every((v) => JSON.stringify(v) === first);
 }
 
+const BROWSER_KEYS = [
+  "browser",
+  "browserPath",
+  "profileDir",
+  "operatorBrowser",
+  "interactiveBrowser",
+  "browserSearchUrl",
+  "browserPdfRedirect",
+] as const;
+
+/** The dates of a list source. Null if there are none or they disagree. */
+function mergeSchedules(
+  matched: LegacyEntry[],
+): Pick<LegacyCountyConfig, "recent" | "backfill"> | null {
+  const recents = matched
+    .map((e) => e.config.recent)
+    .filter((x): x is NonNullable<LegacyCountyConfig["recent"]> => !!x);
+  const backfills = matched
+    .map((e) => e.config.backfill)
+    .filter((x): x is NonNullable<LegacyCountyConfig["backfill"]> => !!x);
+  if (!recents.length && !backfills.length) return null;
+  const schedule: Pick<LegacyCountyConfig, "recent" | "backfill"> = {};
+  if (recents.length) {
+    const tz = recents[0].timeZone;
+    if (recents.some((r) => r.timeZone !== tz)) return null;
+    schedule.recent = {
+      timeZone: tz,
+      runAt: recents[0].runAt,
+      lookbackDays: Math.max(...recents.map((r) => r.lookbackDays)),
+    };
+  }
+  if (backfills.length) {
+    if (!sameValue(backfills.map((b) => b.pass))) return null;
+    schedule.backfill = {
+      startFrom: backfills
+        .map((b) => b.startFrom)
+        .sort()
+        .at(-1)!,
+      through: backfills
+        .map((b) => b.through)
+        .sort()
+        .at(0)!,
+      pass: backfills[0].pass,
+    };
+  }
+  return schedule;
+}
+
+const consentsTo = ({ hosts }: { hosts: string[] }, host: string) =>
+  hosts.some((h) => h.toLowerCase() === host.toLowerCase());
+
+/** Whether the running county's settings name the source already. */
+const isSet = (joins: RawCounty | undefined, sourceId: string) =>
+  Object.hasOwn(Object(joins?.sources), sourceId);
+
+/** Whether the entry has mined this site itself, so its progress is the site's. */
+const minesHost = ({ config }: LegacyEntry, host: string) =>
+  !config.prepare?.source ||
+  config.prepare.source.toLowerCase() === host.toLowerCase();
+
+/**
+ * A site that the manifest has added to a group since the legacy entry was
+ * made. It is listed from the beginning, over the same dates. Settings made for
+ * the entry's own site, such as params and pacing, do not apply to it.
+ */
+function buildAddedSource(
+  plannedHost: string,
+  plannedMode: "direct" | "list" | "bulk",
+  matched: LegacyEntry[],
+  now: number,
+): Record<string, unknown> | null {
+  if (plannedMode !== "list" || matched.some((e) => e.config.prepare?.list))
+    return null;
+  const schedule = mergeSchedules(matched);
+  if (!schedule) return null;
+  const { recent, backfill } = schedule;
+  // The entry's first day can be long ago, and `recent` looks back only days.
+  // So the backfill gets all days before today, and `recent` goes on from today.
+  if (recent && backfill) {
+    const { timeZone } = recent;
+    const today = new Date(now).toLocaleDateString("sv-SE", { timeZone });
+    backfill.startFrom = day(today, -1);
+  }
+  return { hosts: [plannedHost], ...schedule };
+}
+
 function buildSourceOverride(
   plannedHost: string,
   plannedMode: "direct" | "list" | "bulk",
@@ -217,17 +328,7 @@ function buildSourceOverride(
 ): Record<string, unknown> | null {
   if (!matched.length) return null;
 
-  // Every matched entry must have individually consented to this planned host
-  // (never widen entry A's host consent using entry B's hosts).
-  const hostLower = plannedHost.toLowerCase();
-  for (const { config } of matched) {
-    if (!config.hosts.some((h) => h.toLowerCase() === hostLower)) return null;
-    if (
-      config.prepare?.source &&
-      config.prepare.source.toLowerCase() !== hostLower
-    )
-      return null;
-  }
+  if (!matched.every((e) => minesHost(e, plannedHost))) return null;
 
   const override: Record<string, unknown> = { hosts: [plannedHost] };
   // Preserve legacy SitePacer key when unambiguous so daily caps and active
@@ -241,36 +342,9 @@ function buildSourceOverride(
     override.list = lists[0];
   } else if (plannedMode === "list") {
     if (matched.some((e) => e.config.prepare?.list)) return null;
-    const recents = matched
-      .map((e) => e.config.recent)
-      .filter((x): x is NonNullable<LegacyCountyConfig["recent"]> => !!x);
-    const backfills = matched
-      .map((e) => e.config.backfill)
-      .filter((x): x is NonNullable<LegacyCountyConfig["backfill"]> => !!x);
-    if (!recents.length && !backfills.length) return null;
-    if (recents.length) {
-      const tz = recents[0].timeZone;
-      if (recents.some((r) => r.timeZone !== tz)) return null;
-      override.recent = {
-        timeZone: tz,
-        runAt: recents[0].runAt,
-        lookbackDays: Math.max(...recents.map((r) => r.lookbackDays)),
-      };
-    }
-    if (backfills.length) {
-      if (!sameValue(backfills.map((b) => b.pass))) return null;
-      override.backfill = {
-        startFrom: backfills
-          .map((b) => b.startFrom)
-          .sort()
-          .at(-1)!,
-        through: backfills
-          .map((b) => b.through)
-          .sort()
-          .at(0)!,
-        pass: backfills[0].pass,
-      };
-    }
+    const schedule = mergeSchedules(matched);
+    if (!schedule) return null;
+    Object.assign(override, schedule);
   } else {
     if (matched.some((e) => e.config.recent || e.config.backfill)) return null;
     const lists = matched
@@ -336,16 +410,7 @@ function buildSourceOverride(
   if (matched.some((e) => e.config.requiresDisclaimer))
     override.requiresDisclaimer = true;
 
-  const browserKeys = [
-    "browser",
-    "browserPath",
-    "profileDir",
-    "operatorBrowser",
-    "interactiveBrowser",
-    "browserSearchUrl",
-    "browserPdfRedirect",
-  ] as const;
-  for (const key of browserKeys) {
+  for (const key of BROWSER_KEYS) {
     const vals = matched
       .map((e) => e.config[key])
       .filter((v) => v !== undefined);
@@ -364,8 +429,9 @@ function buildSourceOverride(
  */
 function buildPublishOverride(
   entries: LegacyEntry[],
+  into?: JoinedCounty,
 ): { ok: true; publish?: Record<string, unknown> } | { ok: false } {
-  const states = entries.map((e) => ({
+  const states = [...entries, ...(into ? [into] : [])].map((e) => ({
     enabled: e.config.publish?.enabled ?? false,
     dryRun: e.config.publish?.dryRun ?? true,
     allowReplace: e.config.publish?.allowReplace ?? false,
@@ -408,6 +474,7 @@ async function probePlan(
   pinned: Cli,
   canonical: CanonicalCounty,
   subset: LegacyEntry[],
+  into?: JoinedCounty,
 ): Promise<
   | { kind: "plan"; plan: CountyPlan }
   | { kind: "incompatible" }
@@ -416,12 +483,15 @@ async function probePlan(
   const probeConfig = {
     state: canonical.state,
     fips: canonical.fips,
-    dataGroups: subset.map((e) => e.config.dataGroup),
+    dataGroups: [
+      ...(into?.config.dataGroups ?? []),
+      ...subset.map((e) => e.config.dataGroup),
+    ],
   } as SharedInputCountyConfig;
   try {
     return {
       kind: "plan",
-      plan: await planCounty(pinned, subset[0].name, probeConfig),
+      plan: await planCounty(pinned, into?.name ?? subset[0].name, probeConfig),
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -439,63 +509,136 @@ export async function buildLegacyMigrationCandidate(o: {
   rawConfig: RawConfig;
   canonical: CanonicalCounty;
   entries: LegacyEntry[];
+  /** The running county that they join, and its plan. */
+  into?: JoinedCounty & { plan: CountyPlan };
   headSha: string;
   countyTreeSha: string;
   cli: Cli;
+  now?: number;
 }): Promise<CandidateProbeResult> {
-  const { cfg, rawConfig, canonical, entries, headSha, countyTreeSha } = o;
+  const { cfg, rawConfig, canonical, entries, into, headSha, countyTreeSha } =
+    o;
   const pinned = pinnedCli(o.cli, headSha);
 
   let chosen = entries;
-  let probed = await probePlan(pinned, canonical, chosen);
+  let probed = await probePlan(pinned, canonical, chosen, into);
   if (probed.kind === "transient") return { kind: "transient" };
   if (probed.kind === "incompatible" && entries.length > 1) {
     const supported: LegacyEntry[] = [];
     for (const entry of entries) {
-      const single = await probePlan(pinned, canonical, [entry]);
+      const single = await probePlan(pinned, canonical, [entry], into);
       if (single.kind === "transient") return { kind: "transient" };
       if (single.kind === "plan") supported.push(entry);
     }
     if (!supported.length) return { kind: "incompatible" };
     chosen = supported;
-    probed = await probePlan(pinned, canonical, chosen);
+    probed = await probePlan(pinned, canonical, chosen, into);
     if (probed.kind !== "plan") return { kind: probed.kind };
   }
   if (probed.kind !== "plan") return { kind: "incompatible" };
   const { plan } = probed;
+  const chosenGroups = new Set(chosen.map((e) => e.config.dataGroup));
   // Unattended migration only supports direct/list sources without offline
   // multi-source assembly (legacy single-group data has no assembled inputs).
-  if (Object.values(plan.datasets).some((d) => Boolean(d.assemble)))
+  if (
+    Object.keys(plan.sources).some((sourceId) =>
+      datasetsForSource(plan, sourceId).some(
+        ({ datasetId, transforms }) =>
+          plan.datasets[datasetId].assemble &&
+          transforms.some((t) => chosenGroups.has(t.publicationGroup)),
+      ),
+    )
+  )
     return { kind: "incompatible" };
 
-  const allHosts = [...new Set(chosen.flatMap((e) => e.config.hosts))].sort();
+  const allHosts = [
+    ...new Set([
+      ...(into?.config.hosts ?? []),
+      ...chosen.flatMap((e) => e.config.hosts),
+    ]),
+  ].sort();
 
   const sourceOverrides: Record<string, Record<string, unknown>> = {};
   const sourceEntries: Record<string, LegacyEntry[]> = {};
+  const newSources: string[] = [];
+  const carried = new Set<LegacyEntry>();
   for (const [sourceId, planned] of Object.entries(plan.sources)) {
     const depGroups = groupsForSource(plan, sourceId);
     const matched = chosen.filter((e) => depGroups.has(e.config.dataGroup));
-    const override = buildSourceOverride(planned.host, planned.mode, matched);
+    if (into && Object.hasOwn(into.plan.sources, sourceId)) {
+      // The running county has progress of its own there, which would not fit.
+      if (matched.length) return { kind: "incompatible" };
+      // The entries' hosts do not count for the running county's own groups.
+      if (!consentsTo(resolveSourceConfig(into.config, sourceId), planned.host))
+        return { kind: "incompatible" };
+      continue;
+    }
+    // A source that the running county's own groups gained comes with the next
+    // update of its scripts. It is not for the entries to agree to.
+    if (into && matched.length !== depGroups.size)
+      return { kind: "incompatible" };
+    // Every matched entry must have individually consented to this planned host
+    // (never widen entry A's host consent using entry B's hosts).
+    const refuses = matched.find((e) => !consentsTo(e.config, planned.host));
+    if (refuses)
+      return {
+        kind: "incompatible",
+        reason: `${planned.host} is not in the hosts of ${refuses.name}. To mine it, add it there and apply ${refuses.name}`,
+      };
+    const mined = matched.filter((e) => minesHost(e, planned.host));
+    const override = mined.length
+      ? buildSourceOverride(planned.host, planned.mode, matched)
+      : buildAddedSource(
+          planned.host,
+          planned.mode,
+          matched,
+          o.now ?? Date.now(),
+        );
     if (!override) return { kind: "incompatible" };
     sourceOverrides[sourceId] = override;
-    sourceEntries[sourceId] = matched;
+    sourceEntries[sourceId] = mined;
+    newSources.push(sourceId);
+    for (const entry of mined) carried.add(entry);
   }
+  // Without the entry's own site its progress has nowhere to go.
+  if (chosen.some((e) => !carried.has(e))) return { kind: "incompatible" };
 
-  const pubResult = buildPublishOverride(chosen);
-  if (!pubResult.ok) return { kind: "incompatible" };
+  const joins = into && rawConfig.counties[into.name];
+  const pubResult = buildPublishOverride(chosen, into);
+  if (!pubResult.ok) {
+    const names = [...chosen, ...(into ? [into] : [])].map((e) => e.name);
+    const reason = `the publish settings of ${names.join(" and ")} differ`;
+    return { kind: "incompatible", reason };
+  }
+  if (into && !joins) return { kind: "incompatible" };
 
-  const targetName = chosen[0].name;
-  const rawCounty: RawCounty = {
-    owner: cfg.nodeId,
-    generation: Math.max(...chosen.map((e) => e.config.generation)),
-    state: canonical.state,
-    fips: canonical.fips,
-    hosts: allHosts,
-    dataGroups: chosen.map((e) => e.config.dataGroup).sort(),
-    sources: sourceOverrides,
-    retryMs: Math.max(...chosen.map((e) => e.config.retryMs)),
-    ...(pubResult.publish ? { publish: pubResult.publish } : {}),
-  };
+  const targetName = into?.name ?? chosen[0].name;
+  const { enabled: _on, ...joinedRaw } = joins ?? {};
+  const dataGroups = chosen.map((e) => e.config.dataGroup).sort();
+  const rawCounty = (
+    into
+      ? {
+          ...joinedRaw,
+          hosts: allHosts,
+          dataGroups: [...into.config.dataGroups, ...dataGroups],
+          // What the operator has already set for a new source counts.
+          sources: {
+            ...sourceOverrides,
+            ...(joins?.sources as Record<string, unknown> | undefined),
+          },
+        }
+      : {
+          owner: cfg.nodeId,
+          generation: Math.max(...chosen.map((e) => e.config.generation)),
+          state: canonical.state,
+          fips: canonical.fips,
+          hosts: allHosts,
+          dataGroups,
+          sources: sourceOverrides,
+          retryMs: Math.max(...chosen.map((e) => e.config.retryMs)),
+          ...(pubResult.publish ? { publish: pubResult.publish } : {}),
+        }
+  ) as RawCounty;
 
   const nextCounties = { ...rawConfig.counties };
   for (const e of chosen) delete nextCounties[e.name];
@@ -509,6 +652,24 @@ export async function buildLegacyMigrationCandidate(o: {
   const checkedCounty = checkedCfg.counties[targetName];
   if (!checkedCounty || !isSharedInputCounty(checkedCounty))
     return { kind: "incompatible" };
+  // A new source inherits the running county's settings. Those were made for
+  // other sites, so refuse any that the entries do not have.
+  if (into)
+    for (const sourceId of newSources) {
+      if (isSet(joins, sourceId)) continue;
+      const resolved = resolveSourceConfig(checkedCounty, sourceId);
+      const override = sourceOverrides[sourceId];
+      const same = (key: string, value: unknown) =>
+        isDeepStrictEqual(value, override[key]);
+      if (
+        !isDeepStrictEqual(resolved.params, override.params ?? {}) ||
+        (resolved.recent && !override.recent) ||
+        (resolved.backfill && !override.backfill) ||
+        resolved.login ||
+        !BROWSER_KEYS.every((key) => same(key, resolved[key]) || !resolved[key])
+      )
+        return { kind: "incompatible" };
+    }
   try {
     await validatePlannedCounty(checkedCfg, targetName, checkedCounty, plan);
   } catch {
@@ -526,6 +687,8 @@ export async function buildLegacyMigrationCandidate(o: {
       rawCounty,
       checkedCounty,
       sourceEntries,
+      newSources,
+      ...(joins && { joins }),
     },
   };
 }
@@ -610,6 +773,10 @@ async function readCompletedListRows(
 const legacySeedMarkerPath = (root: string, fips: string) =>
   join(root, "counties", `${fips}.legacy-seeded.json`);
 
+/** Names the sources that a join has written, so that it can write them again. */
+const legacyJoinMarkerPath = (root: string, fips: string) =>
+  join(root, "counties", `${fips}.legacy-joined.json`);
+
 /**
  * Seeds `data/counties/<fips>.sqlite` in bounded chunks from drained legacy
  * entries, writes SharedPublisher adoption hints, and marks the county DB as
@@ -620,7 +787,7 @@ const legacySeedMarkerPath = (root: string, fips: string) =>
  * reclaims them after SharedPublisher adopts and verifies them and
  * `adoptedLegacyHours` elapses (unless `adoptedLegacyHours: null`).
  */
-async function readRetryFetchedRows(
+async function readRunFetchedRows(
   root: string,
   entry: LegacyEntry,
   runId: string,
@@ -669,14 +836,17 @@ export async function commitLegacyDbMigration(o: {
 }): Promise<void> {
   const { root, candidate, snapshots } = o;
   const now = o.now ?? Date.now();
-  const { canonical, plan, entries, sourceEntries } = candidate;
+  const { canonical, plan, entries, sourceEntries, joins } = candidate;
+  // The fleet may still hold a candidate of the release before joins.
+  const newSources = candidate.newSources ?? Object.keys(plan.sources);
   const { fips } = canonical;
 
   // 1. Gather per-source state before opening the DB.
   const seededRuns: { sourceId: string; runId: string; rows: string[] }[] = [];
   const progressBySource = new Map<string, SourceProgress>();
 
-  for (const [sourceId, planned] of Object.entries(plan.sources)) {
+  for (const sourceId of newSources) {
+    const planned = plan.sources[sourceId];
     const matched = sourceEntries[sourceId] ?? [];
     const base: SourceProgress = {
       sourceId,
@@ -698,6 +868,8 @@ export async function commitLegacyDbMigration(o: {
       const cursors: string[] = [];
       const lastRecents: string[] = [];
       const retriesByRun = new Map<string, SourceRetry>();
+      // Days that are not finished: the new worker lists them again.
+      const openRuns = new Set<string>();
       let pass: string | undefined;
       let recent: (Window & { through: string }) | undefined;
       for (const entry of matched) {
@@ -708,9 +880,14 @@ export async function commitLegacyDbMigration(o: {
           if (ps?.lastRecent) lastRecents.push(ps.lastRecent);
           if (ps?.pass && !pass) pass = ps.pass;
           if (ps?.recent && !recent) recent = ps.recent;
+          if (ps?.cursor && ps.pass)
+            openRuns.add(`${ps.cursor}-backfill-${ps.pass}`);
+          if (ps?.recent)
+            openRuns.add(`${ps.recent.to}-recent-${ps.recent.through}`);
           for (const r of ps?.retries ?? []) {
             if (r.run.startsWith("list-") || r.run.startsWith("bulk-"))
               continue;
+            openRuns.add(r.run);
             const prev = retriesByRun.get(r.run);
             if (!prev || r.due < prev.due) retriesByRun.set(r.run, r);
           }
@@ -725,18 +902,21 @@ export async function commitLegacyDbMigration(o: {
         }
       }
       const cursor = cursors.sort().at(-1);
+      // For an added site see buildAddedSource: no day twice, none left out.
+      if (!matched.length && !isSet(joins, sourceId)) {
+        const own = resolveSourceConfig(candidate.checkedCounty, sourceId);
+        if (own.recent && own.backfill)
+          lastRecents.push(day(own.backfill.startFrom, 1));
+      }
       const lastRecent = lastRecents.sort().at(0);
       const retries = [...retriesByRun.values()];
       const prepareMatched = matched.filter((e) => e.config.prepare);
-      for (const r of retries) {
-        if (!prepareMatched.length) continue;
+      for (const runId of openRuns) {
         const sets = await Promise.all(
-          prepareMatched.map((entry) =>
-            readRetryFetchedRows(root, entry, r.run),
-          ),
+          prepareMatched.map((entry) => readRunFetchedRows(root, entry, runId)),
         );
         const rows = intersectRows(sets);
-        if (rows.length) seededRuns.push({ sourceId, runId: r.run, rows });
+        if (rows.length) seededRuns.push({ sourceId, runId, rows });
       }
       progressBySource.set(sourceId, {
         ...base,
@@ -758,7 +938,27 @@ export async function commitLegacyDbMigration(o: {
   const db = openCountyDb(root, fips);
   try {
     const existingCounty = db.select().from(countyTable).get();
-    if (existingCounty?.migratedAt) {
+    const joinPath = legacyJoinMarkerPath(root, fips);
+    const joined = joins
+      ? await readJson<{ sources: string[] }>(joinPath, { sources: [] })
+      : null;
+    if (joined) {
+      if (!existingCounty?.migratedAt)
+        throw Error(`County database ${fips} is not in use yet`);
+      const foreign = newSources.filter(
+        (id) =>
+          !joined.sources.includes(id) &&
+          (db.$count(sources, eq(sources.sourceId, id)).sync() ||
+            db.$count(records, eq(records.sourceId, id)).sync()),
+      );
+      if (foreign.length)
+        throw Error(
+          `County database ${fips} has progress of ${foreign.join(", ")} already; refusing unattended legacy overwrite`,
+        );
+      await writeJson(joinPath, {
+        sources: [...new Set([...joined.sources, ...newSources])],
+      });
+    } else if (existingCounty?.migratedAt) {
       const priorMarker = await readJson<{ legacySeeded?: boolean } | null>(
         markerPath,
         null,
@@ -795,13 +995,15 @@ export async function commitLegacyDbMigration(o: {
     };
     db.transaction(
       (tx) => {
-        tx.insert(countyTable)
-          .values({ fips, ...countyRow })
-          .onConflictDoUpdate({
-            target: countyTable.fips,
-            set: countyRow,
-          })
-          .run();
+        // A running county keeps its version until the fleet switches it.
+        if (!joins)
+          tx.insert(countyTable)
+            .values({ fips, ...countyRow })
+            .onConflictDoUpdate({
+              target: countyTable.fips,
+              set: countyRow,
+            })
+            .run();
 
         // Remove any prior legacy-migrated seed rows so re-seeding after
         // additional legacy fetches cannot collide on index or leave orphans.
@@ -809,15 +1011,39 @@ export async function commitLegacyDbMigration(o: {
           .select({ archiveId: steps.archiveId })
           .from(steps)
           .where(eq(steps.reason, LEGACY_ADOPTED_REASON));
+        // A running county can have such rows of an earlier migration.
+        const ofJoin = joins
+          ? tx
+              .select({ archiveId: records.archiveId })
+              .from(records)
+              .where(inArray(records.sourceId, newSources))
+          : undefined;
+        const priorSteps = and(
+          eq(steps.reason, LEGACY_ADOPTED_REASON),
+          ofJoin && inArray(steps.archiveId, ofJoin),
+        );
+        const prior = tx
+          .select({ archiveId: steps.archiveId })
+          .from(steps)
+          .where(priorSteps)
+          .all();
         tx.delete(records)
           .where(
-            or(
-              eq(records.runId, LEGACY_MIGRATED_RUN),
-              inArray(records.archiveId, priorAdopted),
+            and(
+              joins ? inArray(records.sourceId, newSources) : undefined,
+              or(
+                eq(records.runId, LEGACY_MIGRATED_RUN),
+                inArray(records.archiveId, priorAdopted),
+              ),
             ),
           )
           .run();
-        tx.delete(steps).where(eq(steps.reason, LEGACY_ADOPTED_REASON)).run();
+        if (joins) {
+          for (const { archiveId } of prior)
+            tx.delete(steps).where(eq(steps.archiveId, archiveId)).run();
+          // An attempt at another version must not be the one to continue from.
+          tx.delete(sources).where(inArray(sources.sourceId, newSources)).run();
+        } else tx.delete(steps).where(priorSteps).run();
 
         for (const [sourceId, progress] of progressBySource) {
           tx.insert(sources)
@@ -836,7 +1062,7 @@ export async function commitLegacyDbMigration(o: {
       { behavior: "immediate" },
     );
 
-    // Seed direct CSV rows and already-fetched rows of pending date retries
+    // Seed direct CSV rows and already-fetched rows of unfinished days
     // in bounded chunks so large lists never stall the event loop or Restate.
     for (const { sourceId, runId, rows } of seededRuns) {
       if (!rows.length) continue;
@@ -913,6 +1139,7 @@ export async function commitLegacyDbMigration(o: {
       }
     }
 
+    if (joins) return;
     await writeJson(markerPath, {
       legacySeeded: true,
       configCommit: plan.configCommit,

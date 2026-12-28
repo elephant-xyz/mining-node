@@ -3,6 +3,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import * as r from "@restatedev/restate-sdk";
 import {
   Document,
@@ -235,12 +236,14 @@ export async function openSettings(configPath: string) {
     /**
      * Atomically replaces migrated legacy entries with one shared-input
      * `dataGroups` entry in `config.applied.json` and `counties/<name>.yaml`,
-     * keeping `.legacy.bak` backups of every replaced county YAML file.
+     * keeping `.legacy.bak` backups of every replaced county YAML file. With
+     * `joins` they are added to that entry, which must still be as it was.
      */
     migrateLegacy(input: {
       remove: string[];
       targetName: string;
       county: RawCounty;
+      joins?: RawCounty;
       planned?: Record<string, string[]>;
     }): Promise<void> {
       return serialize(async () => {
@@ -252,6 +255,20 @@ export async function openSettings(configPath: string) {
         if (releases && existsSync(join(releases, "pending")))
           throw Error("Release pending; deferring legacy migration");
         const counties = { ...raw.counties };
+        const targetPath = countyPath(input.targetName);
+        if (input.joins) {
+          if (!isDeepStrictEqual(counties[input.targetName], input.joins))
+            throw Error(`The settings of ${input.targetName} changed`);
+          // Writing over edits that the operator has not applied loses them.
+          for (const name of [input.targetName, ...input.remove]) {
+            const file = await compare(countyPath(name), {
+              ...counties[name],
+              enabled: undefined,
+            });
+            if (file !== "applied")
+              throw Error(`The settings file of ${name} is ${file}`);
+          }
+        }
         for (const name of input.remove) {
           const cur = Object.hasOwn(counties, name)
             ? counties[name]
@@ -274,8 +291,13 @@ export async function openSettings(configPath: string) {
             await save(backupPath, oldText);
           }
         }
+        if (input.joins)
+          await save(
+            join(folder, input.targetName + ".before-join.bak"),
+            await readFile(targetPath, "utf8"),
+          );
         await save(
-          countyPath(input.targetName),
+          targetPath,
           new Document(input.county).toString({ lineWidth: 0 }),
         );
         await use(next, checked);
