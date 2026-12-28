@@ -51,7 +51,7 @@ test("a mining county reports RUNNING with the backfill cursor as prepare progre
     {
       ip_address: "203.0.113.7",
       data_group: "mortgage",
-      source: "https://dallas.tx.publicsearch.us/",
+      source: "https://dallas.tx.publicsearch.us/?fips=48113",
       county: "48113",
       status: "RUNNING",
       stages: {
@@ -268,7 +268,7 @@ test("send without a key to the fixed URL, ignore an old configured one, and sto
   assert.deepEqual(sent[0].headers, { "content-type": "application/json" });
   assert.equal(
     JSON.parse(sent[0].body).input.source,
-    "https://dallas.tx.publicsearch.us/",
+    "https://dallas.tx.publicsearch.us/?fips=48113",
   );
   cfg.counties.dallas = { ...county, enabled: false };
   assert.equal((await beat())[0].status, "STOPPED");

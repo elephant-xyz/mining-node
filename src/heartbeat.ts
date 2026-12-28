@@ -90,6 +90,12 @@ export type Heartbeat = {
   node_version?: string;
   cli_version?: string;
 };
+// Persist keeps one status per miner, data group and source. Counties can share
+// a host, such as services1.arcgis.com, so a host alone let them overwrite each
+// other. The query names the county; the site is never asked for this address.
+const sourceUrl = (host: string, fips: string) =>
+  "https://" + host + "/?fips=" + fips;
+
 // Fields heartbeat-ingest accepts only since it took model#156.
 const NEW_FIELDS = [
   "issue",
@@ -224,7 +230,7 @@ export function heartbeatFor(
   const beat: Heartbeat = {
     ip_address: ipAddress,
     data_group: groupKey(c.dataGroup),
-    source: "https://" + c.hosts[0] + "/",
+    source: sourceUrl(c.hosts[0], c.fips),
     county: c.fips,
     status,
   };
@@ -745,7 +751,7 @@ export function heartbeats(
       return [];
     }
     const stopKeyFor = (group: string) => `${name}\0${groupKey(group)}`;
-    const fallbackSource = "https://" + c.hosts[0] + "/";
+    const fallbackSource = sourceUrl(c.hosts[0], canonical.fips);
     const makeBeat = (
       group: string,
       status: Status,
@@ -1235,8 +1241,11 @@ export function heartbeats(
               ? "COMPLETED"
               : "RUNNING";
 
-      const sourceUrl = "https://" + plan.sources[groupSources[0]].host + "/";
-      lastSource.set(stopKeyFor(group), sourceUrl);
+      const source = sourceUrl(
+        plan.sources[groupSources[0]].host,
+        canonical.fips,
+      );
+      lastSource.set(stopKeyFor(group), source);
       if (pubBlocked) {
         const pub = publisherMap.get(group);
         const reason = reasons.publish ?? {
@@ -1245,7 +1254,7 @@ export function heartbeats(
         reasons.upload ??= reason;
         reasons.publish ??= reason;
       }
-      const made = makeBeat(group, overallStatus, sourceUrl, stages);
+      const made = makeBeat(group, overallStatus, source, stages);
       reasonsOf.set(made.body, reasons);
       if (cliVersion) cliOf.set(made.body, cliVersion);
       out.push(made);
