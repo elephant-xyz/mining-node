@@ -34,6 +34,7 @@ import {
   throwIfNoSpace,
   readJson,
   short,
+  withoutSources,
   writeJson,
   type Cli,
 } from "./mortgage-publish.ts";
@@ -357,6 +358,76 @@ export async function packCar(
   const out = await lstatOrNull(output);
   if (out?.dev === file.dev && out.ino === file.ino) await unlink(output);
   await unlink(car);
+}
+
+/**
+ * Replaces a cached CAR by one with the same records and root, but without the
+ * source archives of `year`. The space comes back when the old file is gone,
+ * which can also have a name under out/. Returns whether it did that.
+ */
+export async function dropSources(
+  work: string,
+  cid: string,
+  output: string,
+  cli: Cli,
+  o: {
+    identity: string[];
+    field: string;
+    year: string;
+    /** The last look before the old file goes. From then on the year can lack them. */
+    replacing: () => Promise<void>;
+  },
+): Promise<boolean> {
+  assertSafeCid(cid);
+  const carsDir = await ensureCarsDir(work);
+  const car = join(carsDir, cid + ".car");
+  const file = await lstatOrNull(car);
+  if (!file?.isFile() || !file.size) return false;
+  const id = randomUUID();
+  const stagePath = join(carsDir, `.tmp-${id}.car`);
+  const csv = join(carsDir, `.validate-${id}.csv`);
+  try {
+    const { ok, report } = await cli([
+      "hash",
+      ...o.identity.flatMap((field) => ["--identity-field", field]),
+      "--base-car",
+      car,
+      "--base-cid",
+      cid,
+      "--by-year",
+      o.field,
+      "--drop-sources",
+      o.year,
+      "--no-output-zip",
+      "--output-csv",
+      csv,
+      "--output-car",
+      stagePath,
+    ]);
+    const root = (report as { car?: { root?: string } } | null)?.car?.root;
+    if (!ok || root !== cid)
+      throw new Error(
+        `Dropping the sources of ${o.year} from ${cid} failed: ${short(report)}`,
+      );
+    const checked = await validateCar(
+      carsDir,
+      stagePath,
+      cid,
+      withoutSources(cli, o.field, [o.year]),
+    );
+    if (!checked.ok)
+      throw new InvalidCar(
+        `CAR validation failed for ${cid} without ${o.year}: ${short(checked.report)}`,
+      );
+    await o.replacing();
+    await commitValidatedCar(carsDir, stagePath, car, cid, "validated-build");
+  } finally {
+    await unlink(stagePath).catch(() => {});
+    await unlink(csv).catch(() => {});
+  }
+  const out = await lstatOrNull(output);
+  if (out?.dev === file.dev && out.ino === file.ino) await unlink(output);
+  return true;
 }
 
 const packedOf = async (carsDir: string, cid: string) =>

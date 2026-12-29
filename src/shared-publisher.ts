@@ -74,6 +74,7 @@ import {
   Blocked,
   publishTimeouts,
   uploadGroupArtifacts,
+  withoutSources,
   groupKey,
   keepFree,
   lock,
@@ -88,6 +89,7 @@ import {
   type CountyPage,
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
+import { dropPublishedYear } from "./published-years.ts";
 import { publicationHandoffKey } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
 import { due, type DueState } from "./publish-schedule.ts";
@@ -667,6 +669,8 @@ export function sharedPublisher(deps: {
   stopping?: AbortSignal;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
+  /** Not while the node may still return to a release that needs them all. */
+  mayDropYears?: () => boolean;
   /** Whether an update waits, so that no publish or compaction may begin. */
   updating?: () => boolean;
   atWork?: PublishersAtWork;
@@ -674,6 +678,8 @@ export function sharedPublisher(deps: {
   compactDone?: (ctx: r.ObjectContext, result: SharedCompactCompletion) => void;
 }) {
   let packing = false;
+  // One year at a time for all groups: the gateway limits what a node may ask.
+  let dropping = false;
   const resolveCli: ResolveCli = async () => {
     const resolved = await deps.resolve();
     const cli: Cli = async (...args) => {
@@ -896,6 +902,58 @@ export function sharedPublisher(deps: {
     key: string,
   ) => ({ key, county, publicationGroup, storageRoot: deps.storage.root });
 
+  /** Deletes the scanned documents of one published year, if one may go. */
+  async function dropDocuments({
+    catalog,
+    assignment,
+    atlasPath,
+    ...o
+  }: {
+    catalog: SharedPublisherCatalog;
+    assignment: FencedAssignment;
+    atlasPath: string;
+    work: string;
+    now: number;
+    output: string;
+    signal?: AbortSignal;
+  }) {
+    const { plan, publish, publicationGroup, groupKey: gKey } = assignment;
+    const { fips } = assignment.county;
+    const field = PACKAGE_FIELDS[gKey];
+    const identity = plan.publicationIdentities?.[publicationGroup];
+    const gc = garbageCollectionConfig(await deps.load());
+    if (!field || !identity || !gc.dropPublishedYears) return;
+    if (dropping || !deps.mayDropYears?.()) return;
+    dropping = true;
+    try {
+      const { cli } = await resolveCli();
+      await dropPublishedYear({
+        ...o,
+        catalog,
+        fips,
+        groupKey: gKey,
+        field,
+        identity,
+        cli: keepFree(
+          groupCli(cli, plan, gKey, catalog),
+          publicationStorage(gc),
+        ),
+        listed: async () => {
+          const atlas = getAtlas(publish, false);
+          const page = await atlas.page(publish.atlasRepo, atlasPath, true);
+          return page?.groups?.[gKey]?.cid;
+        },
+        check: () => checkCleanup(assignment),
+        stopping: deps.stopping,
+      });
+    } catch (e) {
+      if (e instanceof AssignmentAborted || deps.stopping?.aborted) throw e;
+      console.warn(`Documents of ${fips}~${gKey} stay: ${e}`);
+    } finally {
+      dropping = false;
+    }
+  }
+
   /** Deletes what the newest CAR replaced, if that one is `intact`. */
   async function reclaim(
     catalog: SharedPublisherCatalog,
@@ -989,6 +1047,19 @@ export function sharedPublisher(deps: {
     }
     return false;
   }
+
+  /** The CLI of a plan, which knows what the CARs of the group may lack. */
+  const groupCli = (
+    cli: Cli,
+    plan: CountyPlan,
+    gKey: string,
+    catalog: SharedPublisherCatalog,
+  ) =>
+    withoutSources(
+      pinnedCli(cli, scriptsOf(plan)),
+      PACKAGE_FIELDS[gKey],
+      catalog.missingYears(),
+    );
 
   const getAtlas = (publish: FencedAssignment["publish"], dryRun: boolean) =>
     deps.atlas ?? atlasClient({ ...publish, dryRun });
@@ -1225,7 +1296,12 @@ export function sharedPublisher(deps: {
         async () => {
           // Only a build unpacks a CAR, or the deletion of ZIPs that are in it.
           if (!base) {
-            const pinned = pinnedCli((await resolveCli()).cli, scriptsOf(plan));
+            const pinned = groupCli(
+              (await resolveCli()).cli,
+              plan,
+              gKey,
+              catalog,
+            );
             if (
               !catalog.hasTakenZips() &&
               (await packedBaseline(work, newest.cid, pinned))
@@ -1269,7 +1345,12 @@ export function sharedPublisher(deps: {
       // very large CAR when something is actually going to be deleted.
       const confirm = async (download: boolean) => {
         if (last && !base) {
-          const pinned = pinnedCli((await resolveCli()).cli, scriptsOf(plan));
+          const pinned = groupCli(
+            (await resolveCli()).cli,
+            plan,
+            gKey,
+            catalog,
+          );
           const intact =
             !download && (await packedBaseline(work, last.cid, pinned));
           const path = intact
@@ -1575,6 +1656,15 @@ export function sharedPublisher(deps: {
           now,
           effectiveDryRun: false,
         });
+        await dropDocuments({
+          catalog,
+          assignment,
+          atlasPath,
+          work,
+          now,
+          output: recovery.previousOutput,
+          signal: ctx.request?.()?.attemptCompletedSignal,
+        });
         if (packing) return;
         packing = true;
         try {
@@ -1591,7 +1681,7 @@ export function sharedPublisher(deps: {
               work,
               cid,
               recovery.previousOutput,
-              pinnedCli(cli, scriptsOf(plan)),
+              groupCli(cli, plan, gKey, catalog),
               ctx.request?.()?.attemptCompletedSignal,
             );
           }
@@ -2506,7 +2596,7 @@ export function sharedPublisher(deps: {
             );
 
           const { cli, version } = await resolveCli();
-          const pinned = keepFree(pinnedCli(cli, scriptsOf(plan)), storage);
+          const pinned = keepFree(groupCli(cli, plan, gKey, catalog), storage);
           if (identity && meta.last && publishedCid !== meta.last.cid)
             throw new Blocked("Atlas no longer references the confirmed CAR");
           // On an authorized takeover the live Atlas root is the only baseline.
@@ -3032,7 +3122,8 @@ export function sharedPublisher(deps: {
             };
 
           // Before anything can merge, or the group would look foreign.
-          if (packages) await catalog.insertPackaged(entry.cid, cid);
+          if (packages)
+            await catalog.insertPackaged(entry.cid, cid, packages, now);
           return {
             ok: true as const,
             action: "ready-to-upload" as const,
@@ -3246,6 +3337,10 @@ export function sharedPublisher(deps: {
                     root,
                   ]),
                 ),
+                missing: catalog.missingYears(),
+                reserveGB: publicationStorage(
+                  garbageCollectionConfig(await deps.load()),
+                ).reserveGB,
                 has: (root) => catalog.hasCid(root),
                 sent: (root) => catalog.insertCid(root),
               },

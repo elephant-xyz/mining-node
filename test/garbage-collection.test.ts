@@ -69,6 +69,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
     enabled: true,
     dryRun: false,
     packCars: true,
+    dropPublishedYears: true,
     schedule: "0 * * * *",
     retention: {
       abandonedScratchHours: 24,
@@ -113,6 +114,7 @@ test("garbageCollection is optional on Config and resolves documented defaults w
     enabled: true,
     dryRun: true,
     packCars: true,
+    dropPublishedYears: true,
     schedule: "15 */2 * * *",
     retention: {
       abandonedScratchHours: 24,

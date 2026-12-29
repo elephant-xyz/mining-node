@@ -15,7 +15,11 @@ import {
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
-import { cacheCandidate, requireBaseline } from "../src/car-cache.ts";
+import {
+  cacheCandidate,
+  dropSources,
+  requireBaseline,
+} from "../src/car-cache.ts";
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
@@ -26,6 +30,7 @@ import {
 } from "../src/cli-publish.ts";
 import {
   countMined,
+  readMissingYears,
   SharedPublisherCatalog,
 } from "../src/shared-publisher-catalog.ts";
 import AdmZip from "adm-zip";
@@ -33,11 +38,18 @@ import type {
   SharedCompactInput,
   SharedPublisherStatus,
 } from "../src/shared-publisher.ts";
-import { elephantCli, type Cli } from "../src/mortgage-publish.ts";
+import {
+  elephantCli,
+  keepFree,
+  withoutSources,
+  type Cli,
+} from "../src/mortgage-publish.ts";
 import {
   moveRowsNext,
   addUnplanned,
-  carText,
+  fakeCar,
+  mayLack,
+  readFakeCar,
   cliFlag,
   COMMIT_A,
   COMMIT_B,
@@ -194,6 +206,14 @@ async function makePublisher(
         );
       throw Error("crash");
     }
+    if (args.includes("--drop-sources")) {
+      const base = await readFakeCar(cliFlag(args, "--base-car"));
+      assert.ok(mayLack(args, base.lacks));
+      const lacks = [...base.lacks, cliFlag(args, "--drop-sources")];
+      await writeFile(cliFlag(args, "--output-car"), fakeCar(base.text, lacks));
+      const root = "bagu" + sha256(base.text).slice(0, 16);
+      return { ok: true, report: { car: { root } } };
+    }
     if (args[0] === "hash") {
       const changes = (
         await Promise.all(
@@ -232,8 +252,12 @@ async function makePublisher(
         );
       }
       const records = new Map<string, string>();
+      let lacks: string[] = [];
       if (args.includes("--base-car")) {
-        const base = await carText(cliFlag(args, "--base-car"));
+        const car = await readFakeCar(cliFlag(args, "--base-car"));
+        const base = car.text;
+        lacks = car.lacks;
+        assert.ok(mayLack(args, lacks), "a source archive is missing");
         assert.equal(
           "bagu" + sha256(base).slice(0, 16),
           cliFlag(args, "--base-cid"),
@@ -255,7 +279,7 @@ async function makePublisher(
       if (faults.lose) records.delete(faults.lose);
       await writeFile(
         cliFlag(args, "--output-car"),
-        [...records.values()].sort().join(","),
+        fakeCar([...records.values()].sort().join(","), lacks),
       );
       return {
         ok: true,
@@ -289,8 +313,10 @@ async function makePublisher(
       validations.push(args[1]);
       if (network.validate && args.some((x) => x.includes(".validate-")))
         return network.validate(args);
-      const car = await carText(args[1]);
+      const { text: car, lacks } = await readFakeCar(args[1]);
       const root = "bagu" + sha256(car).slice(0, 16);
+      if (!mayLack(args, lacks))
+        return { ok: false, report: { valid: false, root, error_count: 1 } };
       return {
         ok:
           !args.includes("--expected-root") ||
@@ -3038,6 +3064,170 @@ test("a group stays split below the limit, and without its CAR it waits for a ba
   assert.ok(existsSync(zip));
   await writeFile(cached, saved);
   await publish();
+});
+
+/** One mortgage of each year, published and merged, and the public index. */
+async function publishedYears(t: TestContext) {
+  const p = await mortgages(t);
+  t.mock.method(process, "uptime", () => 3600);
+  // As the fakes count, "9999" is the only year that is not over.
+  for (const year of ["2021", "2022", "2023", "9999"])
+    await p.seed(year, `${year}-1=one`);
+  const index = { cid: undefined as string | undefined, asked: 0 };
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.match(url, /\/ipns\/k51\w+\?format=raw$/);
+    index.asked++;
+    const cid = index.cid ?? p.listed().cid;
+    const groups = { mortgage: { cid } };
+    return Response.json({ counties: [{ fips: "04021", groups }] });
+  });
+  const { last } = await p.merge((await p.publish()).pending!.pr);
+  p.uploads.length = 0;
+  const lacks = async (cid = last!.cid) =>
+    (await readFakeCar(join(p.dir, "cars", cid + ".car"))).lacks;
+  const day = () => p.h.advanceClock(86_400_000);
+  return { ...p, cid: last!.cid, index, lacks, day };
+}
+
+test("the documents of finished years go once their packages were read back", async (t) => {
+  const p = await publishedYears(t);
+  const { compact, uploads, lacks, day, dir, seed, publish, merge } = p;
+  const link = join(dir, "out", "pinal-mortgage.car");
+  await compact();
+  assert.deepEqual([uploads, await lacks()], [[], []]);
+
+  day();
+  assert.ok(existsSync(link));
+  await compact();
+  assert.deepEqual([uploads, await lacks()], [["read 2022"], ["2022"]]);
+  // With a second name the old file would keep its space.
+  assert.ok(!existsSync(link));
+  // The oldest year can still grow, and the last one is not over.
+  await compact();
+  await compact();
+  assert.deepEqual(uploads, ["read 2022", "read 2023"]);
+  assert.deepEqual(await lacks(), ["2022", "2023"]);
+
+  // A build goes on from such a CAR.
+  await seed("a", "9999-2=two");
+  const next = await publish();
+  assert.deepEqual(sentYears(uploads), ["9999", "tables"]);
+  await merge(next.pending!.pr);
+  assert.deepEqual(await lacks(next.pending!.cid), ["2022", "2023"]);
+
+  // A change to one of these years needs its documents once more.
+  await seed("b", "2022-2=late");
+  const late = await publish();
+  assert.deepEqual(sentYears(uploads), ["2022 with its documents", "tables"]);
+  await merge(late.pending!.pr);
+  await compact();
+  assert.deepEqual(sentYears(uploads).slice(2), []);
+});
+
+test("documents stay until everything proves that Atlas has them", async (t) => {
+  const p = await publishedYears(t);
+  const { compact, uploads, lacks, day, index, cfg, faults, seed, atlas } = p;
+  const stays = async (why: string, read: string[] = []) => {
+    uploads.length = 0;
+    await compact();
+    assert.deepEqual([uploads, await lacks()], [read, []], why);
+  };
+  day();
+  index.cid = "bafkreibefore";
+  await stays("the public index has the list before");
+  assert.ok(index.asked);
+  index.cid = undefined;
+
+  const page = atlas.pages.get(PAGE)!;
+  const mortgage = page.groups.mortgage;
+  page.groups.mortgage = { ...mortgage, cid: "bafkreiother" };
+  await stays("the Atlas repository has another list");
+  page.groups.mortgage = mortgage;
+
+  Object.assign(cfg, { garbageCollection: { dropPublishedYears: false } });
+  await stays("switched off");
+  Reflect.deleteProperty(cfg, "garbageCollection");
+
+  const uptime = t.mock.method(process, "uptime", () => 3599);
+  await stays("the node may still go back to the release before");
+  uptime.mock.mockImplementation(() => 3600);
+
+  faults.before = async (command) => {
+    if (command === "upload") throw Error("HTTP 504");
+  };
+  await stays("the package cannot be read");
+  delete faults.before;
+  day();
+  await seed("a", "9999-2=two");
+  await p.publish();
+  await stays("a proposal is open");
+});
+
+test("a node that stops before the old CAR is replaced goes on with it", async (t) => {
+  const { cid, dir, compact, uploads, lacks, day } = await publishedYears(t);
+  day();
+  const car = join(dir, "cars", cid + ".car");
+  const before = await readFile(car);
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  const { year, root } = catalog.yearsOf(catalog.packagedAs(cid)!)[1];
+  const cli: Cli = async (args) => {
+    if (args[0] === "hash")
+      await writeFile(cliFlag(args, "--output-car"), "slim");
+    return { ok: true, report: { car: { root: cid }, valid: true, root: cid } };
+  };
+  const stopped = dropSources(dir, cid, join(dir, "out", "x.car"), cli, {
+    identity: ["loan_identifier"],
+    field: "recording_date",
+    year,
+    replacing: async () => {
+      await catalog.markYear(year, root, "dropping", Date.now());
+      throw Error("stopped");
+    },
+  });
+  await assert.rejects(stopped, /stopped/);
+  assert.deepEqual(await readFile(car), before);
+  assert.deepEqual(catalog.missingYears(), [year]);
+  // Reading it once more does not bring the documents back.
+  await catalog.markYear(year, root, "reading", Date.now());
+  assert.deepEqual(catalog.missingYears(), [year]);
+  await catalog.close();
+  assert.deepEqual(await readMissingYears(dir), [year]);
+  assert.deepEqual(await carNames(dir), [cid]);
+  await compact();
+  assert.deepEqual([uploads, await lacks()], [["read " + year], [year]]);
+});
+
+test("an elephant-cli from before this option takes no CAR without documents", async () => {
+  const old: Cli = async (args) => {
+    if (args.includes("--missing-sources"))
+      throw Error("error: unexpected argument '--missing-sources' found");
+    return { ok: true, report: null };
+  };
+  const cli = keepFree(withoutSources(old, "recording_date", ["2022"]), {});
+  await assert.rejects(cli(["hash", "--base-car", "x.car"]), /unexpected/);
+  await assert.rejects(cli(["validate", "x.car"]), /unexpected/);
+  assert.ok((await cli(["hash", "--input-list", "x"])).ok);
+});
+
+test("a package that could not be read back is tried again a day later", async (t) => {
+  const { compact, uploads, lacks, day, faults } = await publishedYears(t);
+  let tries = 0;
+  faults.before = async (command) => {
+    if (command !== "upload") return;
+    tries++;
+    throw Error("HTTP 504");
+  };
+  day();
+  await compact();
+  assert.equal(tries, 1);
+  // The next year does not wait for it.
+  await compact();
+  await compact();
+  assert.equal(tries, 2);
+  delete faults.before;
+  day();
+  await compact();
+  assert.deepEqual([uploads, await lacks()], [["read 2022"], ["2022"]]);
 });
 
 test("another publisher's packages are replaced only by name", async (t) => {

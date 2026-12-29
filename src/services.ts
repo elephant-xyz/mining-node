@@ -1,7 +1,7 @@
 import { publicationStorage } from "./build-space.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { rejected } from "./platform.ts";
 import * as r from "@restatedev/restate-sdk";
 import {
@@ -113,7 +113,9 @@ import {
 import { cachedCarIntact } from "./car-cache.ts";
 import { countyDbs, countyMigrated } from "./county-db.ts";
 import { countyJobs } from "./county-jobs.ts";
-import type { AtlasClient } from "./mortgage-publish.ts";
+import { PACKAGE_FIELDS } from "./cli-publish.ts";
+import { withoutSources, type AtlasClient } from "./mortgage-publish.ts";
+import { readMissingYears } from "./shared-publisher-catalog.ts";
 import {
   ownerKey,
   ownerMarker,
@@ -183,7 +185,15 @@ export function services(
     probe: options?.diskProbe,
     collect: options?.collectGarbage,
     carIntact: async (work, cid) =>
-      cachedCarIntact(work, cid, (await resolveSharedCli()).cli),
+      cachedCarIntact(
+        work,
+        cid,
+        withoutSources(
+          (await resolveSharedCli()).cli,
+          PACKAGE_FIELDS[basename(work)],
+          await readMissingYears(work),
+        ),
+      ),
   });
   const cliConfigs = options?.cliConfigsWatcher;
   const switchConfig = configSwitcher(root);
@@ -1096,6 +1106,7 @@ export function services(
     stopping: stopping.signal,
     mayPackCars: () =>
       !pendingRelease() && (canGoBackPacked || process.uptime() >= 3600),
+    mayDropYears: () => !pendingRelease() && process.uptime() >= 3600,
     done: (ctx, result) =>
       ctx.objectSendClient(fleet, initial.nodeId).sharedPublishDone(result),
     compactDone: (ctx, result) =>
