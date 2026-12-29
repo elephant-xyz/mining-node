@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import { test } from "node:test";
 import type { Config } from "../src/config.ts";
 import { publishPhase } from "../src/heartbeat.ts";
 import {
+  CONFIG_FIELDS,
   installedCliVersion,
   NODE_BEAT_MS,
   NODE_HEARTBEAT_URL,
@@ -40,6 +42,9 @@ const readings: NodeReadings = {
   ip: "203.0.113.7",
   cliVersion: "2.4.1",
   cores: 10,
+  os: "darwin",
+  arch: "arm64",
+  cpuModel: "Apple M2 Ultra",
   usedCores: 2.345,
   memoryTotal: 32 * GB,
   memoryFree: 8 * GB,
@@ -68,19 +73,66 @@ test("a node beat carries the machine, the settings hash and no config text", ()
   assert.equal(beat.publish_concurrency, 6);
   // Only counties this node owns.
   assert.equal(beat.counties_enabled_count, 1);
-  assert.match(beat.config_sha256!, /^[0-9a-f]{64}$/);
+  assert.match(beat.config_sha256, /^[0-9a-f]{64}$/);
   assert.equal(beat.issue, undefined);
   const raw = JSON.stringify(beat);
   for (const secret of ["secret", "proxy", "/data", "pinal"])
     assert.ok(!raw.includes(secret), secret + " was sent");
 });
 
-test("the settings hash changes with the safe settings only", () => {
-  const hash = (cfg: Config) =>
-    nodeHeartbeatFor(cfg, readings, () => undefined)!.config_sha256;
+test("the settings hash changes with the configuration fields only", () => {
+  const hash = (cfg: Config, r = readings) =>
+    nodeHeartbeatFor(cfg, r, () => undefined)!.config_sha256;
   const base = hash(config("/data"));
   assert.equal(hash(config("/elsewhere")), base);
   assert.notEqual(hash(config("/data", { transformConcurrency: 4 })), base);
+  // Readings are not configuration: the same vertex on every beat.
+  assert.equal(
+    hash(config("/data"), {
+      ...readings,
+      memoryFree: 1,
+      diskFree: 2,
+      usedCores: 9,
+    }),
+    base,
+  );
+  // The machine is.
+  assert.notEqual(
+    hash(config("/data"), {
+      ...readings,
+      memoryTotal: readings.memoryTotal * 2,
+    }),
+    base,
+  );
+  assert.notEqual(
+    hash(config("/data"), { ...readings, cpuModel: "Other CPU" }),
+    base,
+  );
+});
+
+test("config_sha256 is heartbeat-node-ingest's: sorted configuration fields, no whitespace", () => {
+  const beat = nodeHeartbeatFor(config("/data"), readings, () => undefined)!;
+  const sent = Object.fromEntries(
+    [...CONFIG_FIELDS]
+      .sort()
+      .filter((k) => beat[k] !== undefined)
+      .map((k) => [k, beat[k]]),
+  );
+  assert.equal(
+    beat.config_sha256,
+    createHash("sha256").update(JSON.stringify(sent)).digest("hex"),
+  );
+  assert.equal(beat.os, "darwin");
+  assert.equal(beat.arch, "arm64");
+  assert.equal(beat.cpu_model, "Apple M2 Ultra");
+  // Blank or overlong facts are left out rather than refused.
+  const odd = nodeHeartbeatFor(
+    config("/data"),
+    { ...readings, cpuModel: "  ", os: "x".repeat(65) },
+    () => undefined,
+  )!;
+  assert.equal(odd.cpu_model, undefined);
+  assert.equal(odd.os, undefined);
 });
 
 test("Restate down or a full disk makes the node BLOCKED with a STOP issue", () => {

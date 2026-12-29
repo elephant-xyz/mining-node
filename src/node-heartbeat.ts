@@ -6,7 +6,14 @@
 // proxies or keys.
 import { createHash } from "node:crypto";
 import { statfs, readdir } from "node:fs/promises";
-import { availableParallelism, cpus, freemem, totalmem } from "node:os";
+import {
+  arch,
+  availableParallelism,
+  cpus,
+  freemem,
+  platform,
+  totalmem,
+} from "node:os";
 import {
   garbageCollectionConfig,
   isSharedInputCounty,
@@ -35,6 +42,9 @@ export type NodeHeartbeat = {
   node_version: string;
   cli_version: string;
   cpu_cores: number;
+  os?: string;
+  arch?: string;
+  cpu_model?: string;
   memory_total_bytes: number;
   memory_used_bytes: number;
   disk_total_bytes: number;
@@ -44,6 +54,7 @@ export type NodeHeartbeat = {
   draining?: boolean;
   restate_up?: boolean;
   dashboard_enabled?: boolean;
+  dashboard_version?: string;
   cpu_used_cores?: number;
   disk_level?: "NORMAL" | "LOW" | "CRITICAL";
   disk_low_at_bytes?: number;
@@ -51,7 +62,7 @@ export type NodeHeartbeat = {
   transform_concurrency?: number;
   publish_concurrency?: number;
   counties_enabled_count?: number;
-  config_sha256?: string;
+  config_sha256: string;
   issue?: Issue;
   issue_detail?: string;
   issue_severity?: "STOP" | "SLOW";
@@ -63,6 +74,9 @@ export type NodeReadings = {
   ip: string;
   cliVersion: string;
   cores: number;
+  os?: string;
+  arch?: string;
+  cpuModel?: string;
   usedCores?: number;
   memoryTotal: number;
   memoryFree: number;
@@ -77,6 +91,50 @@ export type NodeReadings = {
 };
 
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/**
+ * The fields Persist keeps on the node's mining_node_configuration vertex: what changes only when the machine, the
+ * release or the settings do. Everything else in a node heartbeat is a reading on the mining_has_node_status edge.
+ */
+export const CONFIG_FIELDS = [
+  "cpu_cores",
+  "memory_total_bytes",
+  "disk_total_bytes",
+  "os",
+  "arch",
+  "cpu_model",
+  "node_version",
+  "cli_version",
+  "dashboard_enabled",
+  "dashboard_version",
+  "transform_concurrency",
+  "publish_concurrency",
+  "counties_enabled_count",
+  "disk_low_at_bytes",
+  "disk_stop_at_bytes",
+] as const;
+
+/**
+ * config_sha256, as heartbeat-node-ingest defines it: SHA-256 (lowercase hex) of the UTF-8 JSON of exactly the
+ * configuration fields the beat sends, keys sorted, no whitespace. It names the configuration vertex, so an unchanged
+ * configuration is the same vertex on every beat.
+ */
+export function configSha256(
+  beat: Omit<NodeHeartbeat, "config_sha256">,
+): string {
+  const sent: Record<string, unknown> = {};
+  for (const key of [...CONFIG_FIELDS].sort()) {
+    const value = beat[key];
+    if (value !== undefined) sent[key] = value;
+  }
+  return createHash("sha256").update(JSON.stringify(sent)).digest("hex");
+}
+
+const MAX_TEXT = { os: 64, arch: 64, cpu_model: 200 } as const;
+const fact = (value: string | undefined, max: number) => {
+  const text = value?.trim();
+  return text && text.length <= max ? text : undefined;
+};
 
 /** The safe settings, and only those, as one stable string to hash. */
 export function safeSettings(cfg: Config) {
@@ -117,7 +175,7 @@ export function nodeHeartbeatFor(
     : level === "critical"
       ? "DISK_FULL"
       : undefined;
-  const beat: NodeHeartbeat = {
+  const beat: Omit<NodeHeartbeat, "config_sha256"> = {
     ip_address: r.ip,
     node_id: cfg.nodeId,
     status: issue ? "BLOCKED" : "RUNNING",
@@ -136,10 +194,13 @@ export function nodeHeartbeatFor(
     disk_low_at_bytes: Math.round(pressure.lowWatermarkGB * DECIMAL_GB),
     disk_stop_at_bytes: Math.round(pressure.criticalWatermarkGB * DECIMAL_GB),
     counties_enabled_count: settings.counties.length,
-    config_sha256: createHash("sha256")
-      .update(JSON.stringify(settings))
-      .digest("hex"),
   };
+  const os = fact(r.os, MAX_TEXT.os);
+  if (os) beat.os = os;
+  const machine = fact(r.arch, MAX_TEXT.arch);
+  if (machine) beat.arch = machine;
+  const model = fact(r.cpuModel, MAX_TEXT.cpu_model);
+  if (model) beat.cpu_model = model;
   if (r.usedCores !== undefined)
     beat.cpu_used_cores = Math.round(r.usedCores * 100) / 100;
   if (settings.transformConcurrency !== null)
@@ -159,7 +220,7 @@ export function nodeHeartbeatFor(
     const since = issueSince(issue, now);
     if (since !== undefined) beat.issue_since = iso(since);
   }
-  return beat;
+  return { ...beat, config_sha256: configSha256(beat) };
 }
 
 /** The newest elephant-cli this node installed, from its release caches. */
@@ -258,6 +319,9 @@ export function nodeHeartbeats(
         ip,
         cliVersion,
         cores,
+        os: platform(),
+        arch: arch(),
+        cpuModel: cpus()[0]?.model,
         usedCores,
         memoryTotal: totalmem(),
         memoryFree: freemem(),
