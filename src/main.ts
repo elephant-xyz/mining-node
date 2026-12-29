@@ -8,6 +8,7 @@ import { createCliConfigsWatcher } from "./cli-configs-watch.ts";
 import { upgradeCountyDbs } from "./county-db.ts";
 import { services, workRoot, type ServiceOptions } from "./services.ts";
 import { heartbeats } from "./heartbeat.ts";
+import { nodeHeartbeats } from "./node-heartbeat.ts";
 import { removeBuildLinks } from "./remove-tree.ts";
 import { nodeSettings, openSettings } from "./settings.ts";
 
@@ -229,12 +230,17 @@ export async function start({
   }
   feedTimer = setTimeout(feed, 5000);
   const beat = heartbeats(ingress, load, runtime.countyDbs);
+  // Once in five minutes, beside the county beats: the machine itself.
+  const nodeBeat = nodeHeartbeats(ingress, load);
   async function pulse() {
     let interval = 60000;
     try {
       const hb = (await load()).heartbeat;
       if (hb) interval = hb.intervalMs;
       await beat();
+      await nodeBeat().catch((e) => {
+        if (!stopped) console.warn("Node heartbeat skipped", String(e));
+      });
     } catch (e) {
       if (!stopped) console.warn("Heartbeat skipped", String(e));
     } finally {

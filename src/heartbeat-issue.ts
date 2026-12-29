@@ -35,6 +35,8 @@ export const ISSUES = [
   "NODE_OUTDATED",
   "DISK_FULL",
   "RESOURCE_EXHAUSTED",
+  // Sent only on the node heartbeat: Restate, which runs the pipeline, is down.
+  "RESTATE_DOWN",
   "UNKNOWN",
 ] as const;
 export type Issue = (typeof ISSUES)[number];
@@ -59,6 +61,7 @@ const SELF_EXPLAINED = new Set<Issue>([
   "HOST_NOT_CONSENTED",
   "NODE_OUTDATED",
   "DISK_FULL",
+  "RESTATE_DOWN",
 ]);
 export const needsLog = (issue: Issue) => !SELF_EXPLAINED.has(issue);
 
