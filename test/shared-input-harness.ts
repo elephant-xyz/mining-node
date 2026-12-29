@@ -663,6 +663,20 @@ export async function carText(path: string) {
   return text;
 }
 
+/** The packages of a fake CAR such as `2025-1=one,2026-1=two`, by year. */
+export function fakePackages(car: string): Record<string, string> {
+  const years = Object.groupBy(car.split(","), (record) => record.slice(0, 4));
+  return Object.fromEntries(
+    Object.entries(years).map(([year, records]) => [
+      year,
+      "bagu" + sha256(records!.join(",")).slice(0, 16),
+    ]),
+  );
+}
+
+export const fakeList = (packages: Record<string, string>) =>
+  "bafkrei" + sha256(JSON.stringify(packages)).slice(0, 16);
+
 export function fakePublishCli(planReport: unknown) {
   const uploads: string[] = [];
   const cli: Cli = async (args) => {
@@ -740,8 +754,14 @@ export function fakePublishCli(planReport: unknown) {
         };
       }
       const groupName = args[1].match(/-([a-z0-9_]+)\.car$/)?.[1] ?? "county";
+      const packages =
+        args.includes("--by-year") &&
+        (!args.includes("--by-year-over") ||
+          car.length > Number(cliFlag(args, "--by-year-over")))
+          ? fakePackages(car)
+          : undefined;
       page.groups[groupName] = {
-        cid,
+        cid: packages ? fakeList(packages) : cid,
         schema: "bafkschema" + groupName,
         tables: "bafktables" + cid.slice(-8),
       };
@@ -752,15 +772,32 @@ export function fakePublishCli(planReport: unknown) {
         JSON.stringify({ ok: true }),
       );
       await writeFile(atlasPagePath, JSON.stringify(page, null, 2) + "\n");
-      return { ok: true, report: { command: "export-tables", ok: true } };
+      return {
+        ok: true,
+        report: {
+          command: "export-tables",
+          ok: true,
+          ...(packages && {
+            car_root: cid,
+            packages: Object.fromEntries(
+              Object.entries(packages).map(([year, root]) => [
+                year,
+                { root, records: 1 },
+              ]),
+            ),
+          }),
+        },
+      };
     }
     if (args[0] === "upload") {
-      uploads.push(args[1]);
+      const name = args.includes("--package") && cliFlag(args, "--package");
+      uploads.push(name || args[1]);
       await writeFile(
         cliFlag(args, "--output-json"),
         JSON.stringify({ ok: true }),
       );
-      return { ok: true, report: { command: "upload", ok: true } };
+      const root = name && fakePackages(await carText(args[1]))[name];
+      return { ok: true, report: { command: "upload", ok: true, root } };
     }
     throw Error("Unexpected CLI command: " + args.join(" "));
   };

@@ -12,6 +12,7 @@
 // stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
 import { cleanPublishedFiles, type PublicationStorage } from "./build-space.ts";
+import type { Config } from "./config.ts";
 import {
   mkdir,
   readFile,
@@ -34,6 +35,7 @@ import {
   type AtlasClient,
   type Cli,
   type CountyPage,
+  type GroupEntry,
 } from "./mortgage-publish.ts";
 
 export type PublishOptions = PublicationStorage & {
@@ -253,9 +255,37 @@ export async function buildGroupCar(
   return { car, cid: report?.root, records: delta?.total, delta };
 }
 
-/** Writes the tables of the checked CAR `cid` and its entry on the Atlas page. */
+/** The date field whose year splits a large CAR into packages, by group key. */
+export const PACKAGE_FIELDS: Record<string, string | undefined> = {
+  mortgage: "recording_date",
+};
+// Below this, sending all of it again is cheap enough. One request to Filebase takes 100 GiB.
+const PACKAGE_BY_YEAR_GB = 90;
+
+/** How to split the CAR of a group into packages, if it may be split. */
+export function packagesOf(
+  groupKey: string,
+  isSplit: boolean,
+  configured: Config["packageByYearGB"],
+) {
+  const field = PACKAGE_FIELDS[groupKey];
+  if (!field) return undefined;
+  // Once split, a group stays so: going back would upload everything again.
+  if (isSplit) return { field };
+  if (configured === false) return undefined;
+  return { field, overBytes: (configured ?? PACKAGE_BY_YEAR_GB) * 1e9 };
+}
+
+/**
+ * Writes the tables of the checked CAR `cid` and its entry on the Atlas page.
+ * With `byYear` the entry of a larger CAR names a list of one package per year.
+ */
 export async function exportGroupCar(
-  o: CarTarget & { car: string; cid?: string },
+  o: CarTarget & {
+    car: string;
+    cid?: string;
+    byYear?: ReturnType<typeof packagesOf>;
+  },
 ) {
   const { car } = o;
   const tablesDir = join(o.outDir, "tables");
@@ -271,7 +301,7 @@ export async function exportGroupCar(
   });
   if (o.page)
     await writeFile(atlasPage, JSON.stringify(o.page, null, 2) + "\n");
-  const res = await o.cli([
+  const args = [
     "export-tables",
     car,
     "--output",
@@ -286,7 +316,27 @@ export async function exportGroupCar(
     o.state,
     "--fips",
     o.fips,
-  ]);
+  ];
+  const { byYear } = o;
+  const split = byYear
+    ? [
+        "--by-year",
+        byYear.field,
+        ...(byYear.overBytes === undefined
+          ? []
+          : ["--by-year-over", String(Math.ceil(byYear.overBytes))]),
+      ]
+    : [];
+  const res = await o.cli([...args, ...split]).catch((e) => {
+    // A CLI from before packages writes one CAR, as it always did. A group
+    // that already has packages must wait for a newer one.
+    if (
+      byYear?.overBytes === undefined ||
+      !String(e).includes("unexpected argument '--by-year'")
+    )
+      throw e;
+    return o.cli(args);
+  });
   if (!res.ok) throw Error("export-tables failed: " + short(res.report));
   const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
   if (o.page?.groups) {
@@ -298,9 +348,16 @@ export async function exportGroupCar(
   }
   const entry = updated.groups?.[o.groupKey];
   if (!entry?.cid) throw Error(`export-tables wrote no ${o.groupKey} group`);
-  if (o.cid && entry.cid !== o.cid)
+  // The page names the list of the packages then, not the CAR.
+  const report = res.report as {
+    car_root?: string;
+    packages?: Record<string, { root: string; records: number }>;
+  } | null;
+  const packages = byYear && report?.packages;
+  const cid = packages ? report.car_root : entry.cid;
+  if (!cid || (o.cid && cid !== o.cid))
     throw Error("export-tables changed the validated CAR root");
-  return { tablesDir, updated, entry };
+  return { tablesDir, updated, entry, cid, packages };
 }
 
 export function formatGroupPr(o: {
@@ -310,7 +367,8 @@ export function formatGroupPr(o: {
   dataGroup: string;
   groupKey: string;
   sourceLabel: string;
-  entry: { cid: string; tables: string; schema: string };
+  entry: GroupEntry;
+  packages?: Record<string, { root: string; records: number }>;
   totalRecords: number;
   deltaNote: string;
   previousCid?: string;
@@ -326,6 +384,10 @@ export function formatGroupPr(o: {
     "| | |",
     "| --- | --- |",
     `| groups.${o.groupKey} cid | \`${o.entry.cid}\` |`,
+    ...Object.entries(o.packages ?? {}).map(
+      ([name, { root, records }]) =>
+        `| package ${name} | \`${root}\`, ${records} records |`,
+    ),
     `| tables | \`${o.entry.tables}\` |`,
     `| schema | \`${o.entry.schema}\` |`,
     `| records | ${o.totalRecords} (${o.deltaNote}) |`,
@@ -339,6 +401,12 @@ export function formatGroupPr(o: {
     `| elephant-cli | ${o.cliVersion} |`,
     "",
     "Every record passed `elephant-cli transform` and `elephant-cli validate`. The county CAR also passed validation.",
+    ...(o.packages
+      ? [
+          "",
+          "The county CAR is large, so it is published as one package per year. The `cid` is the list of them, and the tables hold the records of all.",
+        ]
+      : []),
     ...(o.dryRun
       ? ["", "**Dry run**: nothing was uploaded; do not merge."]
       : []),
@@ -579,12 +647,13 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     page,
   };
   const { car, cid } = await buildGroupCar({ ...target, list });
-  const { tablesDir, updated, entry } = await exportGroupCar({
-    ...target,
-    car,
-    cid,
-  });
-  result.cid = entry.cid;
+  const {
+    tablesDir,
+    updated,
+    entry,
+    cid: root,
+  } = await exportGroupCar({ ...target, car, cid });
+  result.cid = root;
 
   const { title, body } = formatGroupPr({
     state: o.state,
@@ -605,7 +674,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   await writeFile(join(out, "pr.md"), `# ${title}\n\n${body}\n`);
 
   if (o.dryRun) return { ...result, outcome: "dry-run" };
-  if (state.pending?.cid === entry.cid) {
+  if (state.pending?.cid === root) {
     state.pending.names = names;
     await writeJson(join(o.work, "state.json"), state);
     return { ...result, outcome: "unchanged", pr: state.pending.pr };
@@ -613,11 +682,11 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
   if (
     !state.pending &&
     !foreign &&
-    (published === entry.cid || state.last?.cid === entry.cid)
+    (published === root || state.last?.cid === root)
   ) {
     // Atlas already has this snapshot, even if GitHub lost the proposal response.
-    const pr = state.last?.cid === entry.cid ? state.last.pr : undefined;
-    await recordPublished(o, state, names, entry.cid, pr);
+    const pr = state.last?.cid === root ? state.last.pr : undefined;
+    await recordPublished(o, state, names, root, pr);
     return { ...result, outcome: "unchanged", pr };
   }
   if (!o.atlas.propose) throw Error("Publishing needs a GitHub Atlas client");
@@ -632,7 +701,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     signal: o.signal,
   });
   // GitHub can merge our commit even if its response never reaches us.
-  if (!state.cids.includes(entry.cid)) state.cids.push(entry.cid);
+  if (!state.cids.includes(root)) state.cids.push(root);
   state.uploaded = result.records;
   await writeJson(join(o.work, "state.json"), state);
   await o.beforeUpload?.();
@@ -645,7 +714,7 @@ export async function publishValidated(o: PublishOptions): Promise<Published> {
     title,
     body,
   });
-  state.pending = { pr, cid: entry.cid, names };
+  state.pending = { pr, cid: root, names };
   await writeJson(join(o.work, "state.json"), state);
   if (o.cleanBuildFiles !== false) await cleanPublishedFiles(out);
   o.log?.(`${o.county}: proposed ${pr}`);

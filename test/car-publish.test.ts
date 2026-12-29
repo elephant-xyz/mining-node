@@ -47,6 +47,8 @@ import {
   pinalCountyCfg,
   seedValidatedOutput,
   sha256,
+  fakeList,
+  fakePackages,
   fakePublishCli,
   listedZips,
   noRoom,
@@ -930,7 +932,7 @@ counties:
       return { ...built, ...(await exportGroupCar({ ...target, ...built })) };
     };
     const first = await run("first", { "12345": "A LLC", "12346": "B LLC" });
-    const cid = first.entry.cid;
+    const cid = first.cid;
     await cacheCandidate(root, first.car, cid, cli);
     await rm(join(root, "first"), { recursive: true });
     const path = await requireBaseline(root, cid, cli, undefined, {
@@ -983,7 +985,7 @@ counties:
       /took 1 of 2 changed records/,
     );
     await assert.rejects(
-      run("wrong", { "12345": "E LLC" }, { ...base, cid: changed.entry.cid }),
+      run("wrong", { "12345": "E LLC" }, { ...base, cid: changed.cid }),
     );
   },
 );
@@ -2930,6 +2932,168 @@ test("another publisher's group on Atlas is not overwritten by a newest CAR with
   assert.match(blocked.error!, /records are not in this node's newest CAR/);
   assert.ok(existsSync(zip));
   assert.equal(uploads.length, 0);
+});
+
+const PAGE = "counties/AZ/pinal.json";
+
+/** A Mortgage group whose CAR is split from 20 bytes on. */
+async function mortgages(t: TestContext) {
+  const p = await makePublisher(t, false, "Mortgage");
+  Object.assign(p.cfg, { packageByYearGB: 20e-9 });
+  const { run, atlas } = p;
+  const listed = () => atlas.pages.get(PAGE)!.groups.mortgage;
+  const publish = async () => {
+    p.uploads.length = 0;
+    const s = await run();
+    assert.equal(s.stage, "published", s.error);
+    return s;
+  };
+  const merge = async (pr: string) => {
+    atlas.setPrStatus(pr, "merged");
+    const s = await run();
+    assert.equal(s.stage, "unchanged", s.error);
+    assert.equal(s.pending, undefined);
+    return s;
+  };
+  return { ...p, listed, publish, merge };
+}
+const sentYears = (uploads: string[]) =>
+  uploads.map((file) => (file.endsWith("/tables") ? "tables" : file));
+
+test("a large mortgage CAR goes out by year, and later only the years that changed", async (t) => {
+  const { seed, publish, merge, listed, uploads, atlas, run, dir } =
+    await mortgages(t);
+  await seed("1", "2025-1=a");
+  await seed("2", "2026-2=b");
+  const whole = await publish();
+  // Up to the limit nothing changes.
+  assert.match(uploads[0], /pinal-mortgage\.car$/);
+  await merge(whole.pending!.pr);
+  assert.equal(listed().cid, whole.pending!.cid);
+
+  await seed("3", "2026-3=three");
+  const split = await publish();
+  assert.deepEqual(sentYears(uploads), ["2025", "2026", "tables"]);
+  const { content, body } = atlas.proposals.at(-1)!;
+  const group = JSON.parse(content).groups.mortgage;
+  const car = "2025-1=a,2026-2=b,2026-3=three";
+  const packages = fakePackages(car);
+  assert.equal(group.cid, fakeList(packages));
+  assert.match(body, new RegExp(`package 2026 \\| \`${packages[2026]}\``));
+
+  // An open proposal is found by what Atlas lists, not by the CAR.
+  await run();
+  assert.equal(atlas.refreshed.at(-1)!.cid, group.cid);
+
+  const { last } = await merge(split.pending!.pr);
+  assert.equal(last!.cid, split.pending!.cid);
+  assert.equal(listed().cid, group.cid);
+  assert.equal(await readCar(dir, last!.cid), car);
+
+  await seed("4", "2026-4=four");
+  const next = await publish();
+  assert.deepEqual(sentYears(uploads), ["2026", "tables"]);
+  await merge(next.pending!.pr);
+  assert.equal(listed().cid, fakeList(fakePackages(car + ",2026-4=four")));
+});
+
+test("an upload that fails between two years goes on with the rest", async (t) => {
+  const { seed, run, publish, uploads, faults } = await mortgages(t);
+  await seed("1", "2024-1=one");
+  await seed("2", "2025-2=two");
+  await seed("3", "2026-3=three");
+  faults.before = async (command) => {
+    if (command === "upload" && uploads.length === 2) throw Error("cut off");
+  };
+  assert.match((await run()).error!, /cut off/);
+  assert.deepEqual(uploads, ["2024", "2025"]);
+  delete faults.before;
+  await publish();
+  assert.deepEqual(sentYears(uploads), ["2026", "tables"]);
+});
+
+test("a group stays split below the limit, and without its CAR it waits for a backup", async (t) => {
+  const p = await mortgages(t);
+  const { seed, run, publish, merge, listed, dir, cfg } = p;
+  await seed("1", "2025-1=one");
+  await seed("2", "2026-2=two");
+  await merge((await publish()).pending!.pr);
+  Object.assign(cfg, { packageByYearGB: false });
+  await seed("3", "2026-3=three");
+  const { last } = await merge((await publish()).pending!.pr);
+  assert.match(listed().cid, /^bafkrei/);
+
+  const cached = join(dir, "cars", last!.cid + ".car");
+  const saved = await readFile(cached);
+  await rm(join(dir, "out"), { recursive: true });
+  await writeFile(cached, "broken");
+  const fetched = t.mock.method(globalThis, "fetch", async () => {
+    throw Error("must not be asked for");
+  });
+  const zip = await seed("4", "2026-4=four");
+  const blocked = await run();
+  assert.equal(blocked.stage, "blocked");
+  assert.match(blocked.error!, /cannot join those. Restore the file/);
+  assert.equal(fetched.mock.callCount(), 0);
+  assert.ok(existsSync(zip));
+  await writeFile(cached, saved);
+  await publish();
+});
+
+test("another publisher's packages are replaced only by name", async (t) => {
+  const { seed, run, publish, cfg, atlas, uploads } = await mortgages(t);
+  const settings = cfg.counties.pinal.publish!;
+  atlas.pages.set(PAGE, {
+    county: "pinal",
+    state: "AZ",
+    fips: "04021",
+    groups: {
+      mortgage: {
+        cid: "bafkreiother",
+        schema: "schema",
+        tables: "tables",
+      },
+    },
+  });
+  await seed("1", "2026-1=one");
+  assert.match(
+    (await run()).error!,
+    /\(bafkreiother\) this node did not publish/,
+  );
+  settings.allowReplace = true;
+  assert.match((await run()).error!, /another publisher as packages by year/);
+  assert.equal(uploads.length, 0);
+  settings.replaceGroups = { Mortgage: "bafkreiother" };
+  await publish();
+  assert.equal(atlas.proposals.at(-1)!.replaces, "bafkreiother");
+});
+
+test("an elephant-cli from before packages publishes one CAR, but not over packages", async (t) => {
+  const root = await tmpRoot(t, "old-cli-");
+  const { cli } = fakePublishCli(pinalPlanReport());
+  const car = join(root, "pinal-mortgage.car");
+  await writeFile(car, "2025-1=one,2026-2=two");
+  const old: Cli = async (args) => {
+    if (args.includes("--by-year"))
+      throw Error("error: unexpected argument '--by-year' found");
+    return cli(args);
+  };
+  const run = (byYear: { field: string; overBytes?: number }) =>
+    exportGroupCar({
+      cli: old,
+      outDir: root,
+      state: "AZ",
+      county: "pinal",
+      fips: "04021",
+      groupKey: "mortgage",
+      page: null,
+      car,
+      byYear,
+    });
+  const field = "recording_date";
+  const { entry, cid } = await run({ field, overBytes: 1 });
+  assert.equal(entry.cid, cid);
+  await assert.rejects(run({ field }), /unexpected argument/);
 });
 
 test("two published records with one key fail with a message and delete nothing", async (t) => {

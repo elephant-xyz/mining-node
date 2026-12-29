@@ -391,6 +391,7 @@ const WRITES = [
   "ingestOutputs",
   "ingestPage",
   "insertCid",
+  "insertPackaged",
   "recordBuild",
   "recoverPendingOp",
   "retireTakenPage",
@@ -1289,6 +1290,17 @@ export class SharedPublisherCatalog {
     this.addCid(cid);
   }
 
+  /** Before the proposal, so that a merge can always be told as our own. */
+  async insertPackaged(list: string, cid: string) {
+    // Atlas names the list of the packages of such a CAR, not the CAR.
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS packaged (list TEXT PRIMARY KEY, cid TEXT NOT NULL)",
+    );
+    this.db
+      .prepare("INSERT OR REPLACE INTO packaged (list, cid) VALUES (?, ?)")
+      .run(list, cid);
+  }
+
   private addCid(cid: string) {
     this.db.prepare("INSERT OR IGNORE INTO cids (cid) VALUES (?)").run(cid);
   }
@@ -1868,6 +1880,32 @@ export class SharedPublisherCatalog {
     return Boolean(
       this.db.prepare("SELECT 1 FROM cids WHERE cid = ? LIMIT 1").get(cid),
     );
+  }
+
+  private hasPackaged() {
+    return this.hasRow("SELECT 1 FROM sqlite_master WHERE name = 'packaged'");
+  }
+
+  /** The CAR behind what Atlas lists for this group. */
+  carOf(listed: string): string;
+  carOf(listed: string | undefined): string | undefined;
+  carOf(listed: string | undefined) {
+    if (listed === undefined || !this.hasPackaged()) return listed;
+    const row = this.db
+      .prepare("SELECT cid FROM packaged WHERE list = ?")
+      .get(listed) as { cid: string } | undefined;
+    return row?.cid ?? listed;
+  }
+
+  /** The list under which Atlas has a CAR that went out as packages. */
+  packagedAs(cid: string): string | undefined {
+    if (!this.hasPackaged()) return undefined;
+    const row = this.db
+      .prepare(
+        "SELECT list FROM packaged WHERE cid = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(cid) as { list: string } | undefined;
+    return row?.list;
   }
 
   readAttempt(cid: string): AttemptMeta | null {
