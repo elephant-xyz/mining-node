@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +6,8 @@ import { test } from "node:test";
 import type { Config } from "../src/config.ts";
 import { publishPhase } from "../src/heartbeat.ts";
 import {
-  CONFIG_FIELDS,
+  effectiveTimes,
+  isoSecond,
   installedCliVersion,
   NODE_BEAT_MS,
   NODE_HEARTBEAT_URL,
@@ -54,7 +54,7 @@ const readings: NodeReadings = {
   startedAt: Date.parse("2026-12-28T10:00:00Z"),
 };
 
-test("a node beat carries the machine, the settings hash and no config text", () => {
+test("a node beat carries the machine, the settings and no config text", () => {
   const beat = nodeHeartbeatFor(config("/data"), readings, () => undefined)!;
   assert.equal(beat.ip_address, "203.0.113.7");
   assert.equal(beat.node_id, "studio");
@@ -73,59 +73,81 @@ test("a node beat carries the machine, the settings hash and no config text", ()
   assert.equal(beat.publish_concurrency, 6);
   // Only counties this node owns.
   assert.equal(beat.counties_enabled_count, 1);
-  assert.match(beat.config_sha256, /^[0-9a-f]{64}$/);
+  assert.match(beat.machine_effective_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  assert.match(beat.settings_effective_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
   assert.equal(beat.issue, undefined);
   const raw = JSON.stringify(beat);
   for (const secret of ["secret", "proxy", "/data", "pinal"])
     assert.ok(!raw.includes(secret), secret + " was sent");
 });
 
-test("the settings hash changes with the configuration fields only", () => {
-  const hash = (cfg: Config, r = readings) =>
-    nodeHeartbeatFor(cfg, r, () => undefined)!.config_sha256;
-  const base = hash(config("/data"));
-  assert.equal(hash(config("/elsewhere")), base);
-  assert.notEqual(hash(config("/data", { transformConcurrency: 4 })), base);
-  // Readings are not configuration: the same vertex on every beat.
-  assert.equal(
-    hash(config("/data"), {
-      ...readings,
-      memoryFree: 1,
-      diskFree: 2,
-      usedCores: 9,
-    }),
-    base,
+test("effective_at stays put until the machine or the settings change", () => {
+  const times = effectiveTimes("/nonexistent/never-written.json");
+  const t0 = Date.parse("2026-12-28T10:00:00.700Z");
+  const beat = (cfg: Config, r: NodeReadings, now: number) =>
+    nodeHeartbeatFor(cfg, r, () => undefined, now, times.at)!;
+  const first = beat(config("/data"), readings, t0);
+  assert.equal(first.machine_effective_at, "2026-12-28T10:00:00Z");
+  assert.equal(first.settings_effective_at, "2026-12-28T10:00:00Z");
+  // Readings and paths are not the machine or the settings.
+  const later = beat(
+    config("/elsewhere"),
+    { ...readings, memoryFree: 1, diskFree: 2, usedCores: 9 },
+    t0 + 3600_000,
   );
-  // The machine is.
-  assert.notEqual(
-    hash(config("/data"), {
-      ...readings,
-      memoryTotal: readings.memoryTotal * 2,
-    }),
-    base,
+  assert.equal(later.machine_effective_at, first.machine_effective_at);
+  assert.equal(later.settings_effective_at, first.settings_effective_at);
+  // A settings edit moves only settings_effective_at.
+  const edited = beat(
+    config("/data", { transformConcurrency: 4 }),
+    readings,
+    t0 + 7200_000,
   );
-  assert.notEqual(
-    hash(config("/data"), { ...readings, cpuModel: "Other CPU" }),
-    base,
+  assert.equal(edited.settings_effective_at, "2026-12-28T12:00:00Z");
+  assert.equal(edited.machine_effective_at, first.machine_effective_at);
+  // A hardware change moves only machine_effective_at.
+  const upgraded = beat(
+    config("/data", { transformConcurrency: 4 }),
+    { ...readings, memoryTotal: readings.memoryTotal * 2 },
+    t0 + 10800_000,
   );
+  assert.equal(upgraded.machine_effective_at, "2026-12-28T13:00:00Z");
+  assert.equal(upgraded.settings_effective_at, edited.settings_effective_at);
+  assert.equal(upgraded.os, "darwin");
+  assert.equal(upgraded.arch, "arm64");
+  assert.equal(upgraded.cpu_model, "Apple M2 Ultra");
 });
 
-test("config_sha256 is heartbeat-node-ingest's: sorted configuration fields, no whitespace", () => {
-  const beat = nodeHeartbeatFor(config("/data"), readings, () => undefined)!;
-  const sent = Object.fromEntries(
-    [...CONFIG_FIELDS]
-      .sort()
-      .filter((k) => beat[k] !== undefined)
-      .map((k) => [k, beat[k]]),
-  );
-  assert.equal(
-    beat.config_sha256,
-    createHash("sha256").update(JSON.stringify(sent)).digest("hex"),
-  );
-  assert.equal(beat.os, "darwin");
-  assert.equal(beat.arch, "arm64");
-  assert.equal(beat.cpu_model, "Apple M2 Ultra");
-  // Blank or overlong facts are left out rather than refused.
+test("effective times survive a restart through their file", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "node-effective-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "node-heartbeat-effective.json");
+  const t0 = Date.parse("2026-12-28T10:00:00Z");
+  const before = effectiveTimes(file);
+  await before.load();
+  const at = nodeHeartbeatFor(
+    config("/data"),
+    readings,
+    () => undefined,
+    t0,
+    before.at,
+  )!;
+  await before.save();
+  const after = effectiveTimes(file);
+  await after.load();
+  const again = nodeHeartbeatFor(
+    config("/data"),
+    readings,
+    () => undefined,
+    t0 + 86_400_000,
+    after.at,
+  )!;
+  assert.equal(again.machine_effective_at, at.machine_effective_at);
+  assert.equal(again.settings_effective_at, at.settings_effective_at);
+  assert.equal(isoSecond(t0 + 999), "2026-12-28T10:00:00Z");
+});
+
+test("blank or overlong machine facts are left out rather than refused", () => {
   const odd = nodeHeartbeatFor(
     config("/data"),
     { ...readings, cpuModel: "  ", os: "x".repeat(65) },

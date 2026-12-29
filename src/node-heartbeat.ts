@@ -5,7 +5,8 @@
 // mining, and it carries counts and states only: never config text, paths,
 // proxies or keys.
 import { createHash } from "node:crypto";
-import { statfs, readdir } from "node:fs/promises";
+import { readFile, readdir, statfs, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   arch,
   availableParallelism,
@@ -62,7 +63,8 @@ export type NodeHeartbeat = {
   transform_concurrency?: number;
   publish_concurrency?: number;
   counties_enabled_count?: number;
-  config_sha256: string;
+  machine_effective_at: string;
+  settings_effective_at: string;
   issue?: Issue;
   issue_detail?: string;
   issue_severity?: "STOP" | "SLOW";
@@ -92,43 +94,41 @@ export type NodeReadings = {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/**
- * The fields Persist keeps on the node's mining_node_configuration vertex: what changes only when the machine, the
- * release or the settings do. Everything else in a node heartbeat is a reading on the mining_has_node_status edge.
- */
-export const CONFIG_FIELDS = [
+/** The fields Persist keeps on the node's mining_machine_configuration vertex: the machine. */
+export const MACHINE_FIELDS = [
   "cpu_cores",
   "memory_total_bytes",
   "disk_total_bytes",
   "os",
   "arch",
   "cpu_model",
-  "node_version",
-  "cli_version",
-  "dashboard_enabled",
-  "dashboard_version",
+] as const;
+
+/** The fields Persist keeps on the node's mining_node_settings vertex: the safe settings. */
+export const SETTINGS_FIELDS = [
   "transform_concurrency",
   "publish_concurrency",
   "counties_enabled_count",
   "disk_low_at_bytes",
   "disk_stop_at_bytes",
+  "dashboard_enabled",
 ] as const;
 
-/**
- * config_sha256, as heartbeat-node-ingest defines it: SHA-256 (lowercase hex) of the UTF-8 JSON of exactly the
- * configuration fields the beat sends, keys sorted, no whitespace. It names the configuration vertex, so an unchanged
- * configuration is the same vertex on every beat.
- */
-export function configSha256(
-  beat: Omit<NodeHeartbeat, "config_sha256">,
-): string {
-  const sent: Record<string, unknown> = {};
-  for (const key of [...CONFIG_FIELDS].sort()) {
-    const value = beat[key];
-    if (value !== undefined) sent[key] = value;
-  }
-  return createHash("sha256").update(JSON.stringify(sent)).digest("hex");
+export type EffectiveKind = "machine" | "settings";
+
+/** The values a beat sends for some fields, as one stable string: what effective_at follows. */
+export function fieldsKey(
+  beat: Partial<NodeHeartbeat>,
+  fields: readonly (keyof NodeHeartbeat)[],
+) {
+  return createHash("sha256")
+    .update(JSON.stringify(fields.map((f) => [f, beat[f] ?? null])))
+    .digest("hex");
 }
+
+/** UTC to the second with Z, the form Persist's effective_at and reported_at use. */
+export const isoSecond = (ms: number) =>
+  new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
 
 const MAX_TEXT = { os: 64, arch: 64, cpu_model: 200 } as const;
 const fact = (value: string | undefined, max: number) => {
@@ -158,6 +158,11 @@ export function nodeHeartbeatFor(
   r: NodeReadings,
   issueSince: (issue: Issue | undefined, now: number) => number | undefined,
   now = Date.now(),
+  effectiveAt: (kind: EffectiveKind, key: string, now: number) => number = (
+    _kind,
+    _key,
+    t,
+  ) => t,
 ): NodeHeartbeat | null {
   if (!NODE_ID.test(cfg.nodeId) || !SEMVER.test(r.cliVersion)) return null;
   const pressure = garbageCollectionConfig(cfg).diskPressure;
@@ -175,7 +180,10 @@ export function nodeHeartbeatFor(
     : level === "critical"
       ? "DISK_FULL"
       : undefined;
-  const beat: Omit<NodeHeartbeat, "config_sha256"> = {
+  const beat: Omit<
+    NodeHeartbeat,
+    "machine_effective_at" | "settings_effective_at"
+  > = {
     ip_address: r.ip,
     node_id: cfg.nodeId,
     status: issue ? "BLOCKED" : "RUNNING",
@@ -220,7 +228,54 @@ export function nodeHeartbeatFor(
     const since = issueSince(issue, now);
     if (since !== undefined) beat.issue_since = iso(since);
   }
-  return { ...beat, config_sha256: configSha256(beat) };
+  return {
+    ...beat,
+    machine_effective_at: isoSecond(
+      effectiveAt("machine", fieldsKey(beat, MACHINE_FIELDS), now),
+    ),
+    settings_effective_at: isoSecond(
+      effectiveAt("settings", fieldsKey(beat, SETTINGS_FIELDS), now),
+    ),
+  };
+}
+
+type Effective = { key: string; at: number };
+type EffectiveState = Partial<Record<EffectiveKind, Effective>>;
+
+/**
+ * Since when the node's machine and settings are what they are: the first time this node saw each, kept in a small
+ * file beside its data so a restart alone does not make a new effective_at (nor a new edge in Persist). The file holds
+ * hashes and times only.
+ */
+export function effectiveTimes(file: string) {
+  let state: EffectiveState | undefined;
+  let dirty = false;
+  return {
+    async load() {
+      if (state) return;
+      try {
+        state = JSON.parse(await readFile(file, "utf8")) as EffectiveState;
+      } catch {
+        state = {};
+      }
+    },
+    at(kind: EffectiveKind, key: string, now: number) {
+      state ??= {};
+      const known = state[kind];
+      if (known && known.key === key && Number.isFinite(known.at))
+        return known.at;
+      state[kind] = { key, at: now };
+      dirty = true;
+      return now;
+    },
+    async save() {
+      if (!dirty || !state) return;
+      dirty = false;
+      await writeFile(file, JSON.stringify(state)).catch(() => {
+        dirty = true;
+      });
+    },
+  };
 }
 
 /** The newest elephant-cli this node installed, from its release caches. */
@@ -276,6 +331,7 @@ export function nodeHeartbeats(
     return since.get(issue);
   };
   const startedAt = Date.now() - process.uptime() * 1000;
+  let effective: ReturnType<typeof effectiveTimes> | undefined;
 
   // Restate answers every ingress request, even one it refuses: any answer
   // means it is up.
@@ -313,6 +369,10 @@ export function nodeHeartbeats(
           cores
         : undefined;
     previous = times;
+    effective ??= effectiveTimes(
+      join(cfg.storage.root, "node-heartbeat-effective.json"),
+    );
+    await effective.load();
     const beat = nodeHeartbeatFor(
       cfg,
       {
@@ -335,8 +395,10 @@ export function nodeHeartbeats(
       },
       issueSince,
       now,
+      effective.at,
     );
     if (!beat) return undefined;
+    await effective.save();
     last = now;
     try {
       const res = await send(NODE_HEARTBEAT_URL, {
