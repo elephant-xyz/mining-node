@@ -784,7 +784,7 @@ Mortgage CARs contain the scanned documents, so they can have more than 100 GB, 
 - The CAR of all years stays on this machine, as the next build starts from it. The packages are read out of it during the upload and take no space of their own.
 - The scanned documents are nearly all of it, and a build does not need those of finished years. So the node deletes them, [one year at a time](#documents-of-finished-years).
 - The node cannot rebuild the CAR from its packages. If the file is lost, the group blocks until you restore it from a backup.
-- Atlas and the Elephant MCP must know package lists before the first one is published. Releases of elephant-cli without `export-tables --by-year` publish one file, as before.
+- Atlas must know package lists before the first one is published. Releases of elephant-cli without `export-tables --by-year` publish one file, as before.
 
 #### Documents of finished years
 
