@@ -5,7 +5,7 @@
 // mining, and it carries counts and states only: never config text, paths,
 // proxies or keys.
 import { createHash } from "node:crypto";
-import { readFile, readdir, statfs, writeFile } from "node:fs/promises";
+import { readdir, statfs } from "node:fs/promises";
 import { join } from "node:path";
 import {
   arch,
@@ -27,6 +27,11 @@ import {
   evaluateDiskPressure,
   type DiskPressureLevel,
 } from "./disk-pressure.ts";
+import {
+  effectiveTimes,
+  isoSecond,
+  type EffectiveKind,
+} from "./effective-times.ts";
 import { HEARTBEAT_URL, publicIp, type Status } from "./heartbeat.ts";
 import type { Issue } from "./heartbeat-issue.ts";
 import { runningVersion } from "./updates.ts";
@@ -114,8 +119,6 @@ export const SETTINGS_FIELDS = [
   "dashboard_enabled",
 ] as const;
 
-export type EffectiveKind = "machine" | "settings";
-
 /** The values a beat sends for some fields, as one stable string: what effective_at follows. */
 export function fieldsKey(
   beat: Partial<NodeHeartbeat>,
@@ -125,10 +128,6 @@ export function fieldsKey(
     .update(JSON.stringify(fields.map((f) => [f, beat[f] ?? null])))
     .digest("hex");
 }
-
-/** UTC to the second with Z, the form Persist's effective_at and reported_at use. */
-export const isoSecond = (ms: number) =>
-  new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
 
 const MAX_TEXT = { os: 64, arch: 64, cpu_model: 200 } as const;
 const fact = (value: string | undefined, max: number) => {
@@ -236,45 +235,6 @@ export function nodeHeartbeatFor(
     settings_effective_at: isoSecond(
       effectiveAt("settings", fieldsKey(beat, SETTINGS_FIELDS), now),
     ),
-  };
-}
-
-type Effective = { key: string; at: number };
-type EffectiveState = Partial<Record<EffectiveKind, Effective>>;
-
-/**
- * Since when the node's machine and settings are what they are: the first time this node saw each, kept in a small
- * file beside its data so a restart alone does not make a new effective_at (nor a new edge in Persist). The file holds
- * hashes and times only.
- */
-export function effectiveTimes(file: string) {
-  let state: EffectiveState | undefined;
-  let dirty = false;
-  return {
-    async load() {
-      if (state) return;
-      try {
-        state = JSON.parse(await readFile(file, "utf8")) as EffectiveState;
-      } catch {
-        state = {};
-      }
-    },
-    at(kind: EffectiveKind, key: string, now: number) {
-      state ??= {};
-      const known = state[kind];
-      if (known && known.key === key && Number.isFinite(known.at))
-        return known.at;
-      state[kind] = { key, at: now };
-      dirty = true;
-      return now;
-    },
-    async save() {
-      if (!dirty || !state) return;
-      dirty = false;
-      await writeFile(file, JSON.stringify(state)).catch(() => {
-        dirty = true;
-      });
-    },
   };
 }
 
@@ -418,3 +378,5 @@ export function nodeHeartbeats(
     }
   };
 }
+
+export { effectiveTimes, isoSecond, type EffectiveKind };

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { effectiveTimes, isoSecond } from "./effective-times.ts";
 import { count, eq, sql } from "drizzle-orm";
 import { day } from "./schedule.ts";
 import { recordDays, uploadedRecords } from "./cli-publish.ts";
@@ -119,6 +122,8 @@ export type StreamDetail = {
   issue_since: string;
   issue_retry_at: string;
   issue_count: number;
+  /** When the stream's settings (concurrency, gap_ms, daily_cap, publish_dry_run) took effect: the same until they change. */
+  settings_effective_at: string;
 };
 export type PublishPhase =
   | "IDLE"
@@ -127,6 +132,13 @@ export type PublishPhase =
   | "REVIEW"
   | "FAILED"
   | "BLOCKED";
+// A county stream's settings, stored in Persist as a mining_source_settings vertex.
+const STREAM_SETTINGS = [
+  "concurrency",
+  "gap_ms",
+  "daily_cap",
+  "publish_dry_run",
+] as const;
 // Fields heartbeat-ingest accepts only since heartbeat v2.
 export const V2_FIELDS: (keyof StreamDetail)[] = [
   "node_id",
@@ -155,6 +167,7 @@ export const V2_FIELDS: (keyof StreamDetail)[] = [
   "issue_since",
   "issue_retry_at",
   "issue_count",
+  "settings_effective_at",
 ];
 const iso = (ms: number) => new Date(ms).toISOString();
 // The shared publisher's stage as one of the lexicon's publish phases.
@@ -1452,6 +1465,7 @@ export function heartbeats(
     return out;
   }
 
+  let streamSettings: ReturnType<typeof effectiveTimes> | undefined;
   return async function beat() {
     const cfg = await load();
     const hb = cfg.heartbeat;
@@ -1472,6 +1486,21 @@ export function heartbeats(
       const cli = cliOf.get(body);
       if (cli) body.cli_version = cli;
       const streamKey = name + "\0" + body.data_group;
+      // The stream's settings are a mining_source_settings vertex in Persist, dated by when they took effect here.
+      const settings = STREAM_SETTINGS.map((f) => [f, body[f] ?? null]);
+      if (settings.some(([, v]) => v !== null)) {
+        streamSettings ??= effectiveTimes(
+          join(cfg.storage.root, "stream-settings-effective.json"),
+        );
+        await streamSettings.load();
+        const key = createHash("sha256")
+          .update(JSON.stringify(settings))
+          .digest("hex");
+        body.settings_effective_at = isoSecond(
+          streamSettings.at(`stream:${streamKey}`, key, Date.now()),
+        );
+        await streamSettings.save();
+      }
       if (body.status !== "BLOCKED") {
         issueSince.delete(streamKey);
         return;
