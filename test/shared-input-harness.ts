@@ -650,6 +650,32 @@ export const NO_ROOM =
 
 /** A CAR as elephant-cli reads it, plain or packed. */
 export async function carText(path: string) {
+  return (await readFakeCar(path)).text;
+}
+
+const NO_DOCUMENTS = "\nwithout the documents of ";
+
+/** The text of a fake CAR that lacks the documents of some years. */
+export const fakeCar = (text: string, lacks: Iterable<string>) => {
+  const years = [...new Set(lacks)].sort();
+  return text + (years.length ? NO_DOCUMENTS + years : "");
+};
+
+/** The records of a fake CAR, which give its root, and the years it lacks. */
+export async function readFakeCar(path: string) {
+  const [text, lacks] = (await unpackedText(path)).split(NO_DOCUMENTS);
+  return { text, lacks: lacks?.split(",") ?? [] };
+}
+
+/** Whether the arguments allow what a fake CAR lacks. */
+export const mayLack = (args: string[], lacks: string[]) => {
+  const missing = args.flatMap((arg, i) =>
+    arg === "--missing-sources" ? args[i + 1].split(",") : [],
+  );
+  return lacks.every((year) => missing.includes(year));
+};
+
+async function unpackedText(path: string) {
   const file = await readFile(path);
   if (file.length < 12 || file.readUInt32LE() !== 0x184d2a50)
     return file.toString();
@@ -739,7 +765,7 @@ export function fakePublishCli(planReport: unknown) {
     }
     if (args[0] === "validate") return validateOk();
     if (args[0] === "export-tables") {
-      const car = await readFile(args[1], "utf8");
+      const car = await carText(args[1]);
       const cid = "bagu" + sha256(car).slice(0, 16);
       const atlasPagePath = cliFlag(args, "--atlas-page");
       let page: CountyPage;
@@ -791,7 +817,17 @@ export function fakePublishCli(planReport: unknown) {
     }
     if (args[0] === "upload") {
       const name = args.includes("--package") && cliFlag(args, "--package");
-      uploads.push(name || args[1]);
+      if (args.includes("--read-back")) {
+        uploads.push("read " + name);
+        const packages = fakePackages(await carText(args[1]));
+        const root = packages[name as string];
+        return { ok: true, report: { root, read_back: true, records: 1 } };
+      }
+      // Not of a whole CAR, which can be a sparse file of any size.
+      const lacks = name ? (await readFakeCar(args[1])).lacks : [];
+      const fetches = args.includes("--fetch-sources");
+      assert.equal(fetches, Boolean(name && lacks.includes(name)));
+      uploads.push(fetches ? `${name} with its documents` : name || args[1]);
       await writeFile(
         cliFlag(args, "--output-json"),
         JSON.stringify({ ok: true }),

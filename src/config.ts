@@ -620,6 +620,12 @@ const garbageCollection = z.strictObject({
     .boolean()
     .default(true)
     .describe("Keep uploaded CARs compressed until a build needs them"),
+  dropPublishedYears: z
+    .boolean()
+    .default(true)
+    .describe(
+      "Delete the scanned documents of a finished year from this machine once its package is in the public Atlas and was read back in full",
+    ),
   schedule: z
     .string()
     .refine(validCron, "Invalid cron expression")

@@ -142,3 +142,7 @@ To go back by hand, stop the node first. Unpack everything with the release that
 ```
 
 It needs the space of the unpacked CARs and always leaves 2 GB free. It only unpacks `.car.zst` files. A `cars/<cid>.car` that elephant-cli wrote compressed can stay: older node releases can use it with elephant-cli 2.21 or newer, and a node never goes back to an older CLI. It ends with `No CAR is packed`, or names each file that is still packed and keeps it. You can run it again. If you have set `garbageCollection.packCars`, remove it from `config.yaml` and `config.applied.json` as well, because older releases refuse a setting they do not know. Then start the older release.
+
+## CARs without the documents of finished years
+
+Once the node has [deleted the documents of a year](../README.md#documents-of-finished-years), an older release takes the CAR of that group for a damaged one. It deletes nothing and publishes nothing for the group until you start a release that knows such CARs again. The node deletes no documents in the first hour after a start or while an update waits to be accepted, so an automatic rollback never gets there. The setting `garbageCollection.dropPublishedYears` has to be removed from `config.yaml` and `config.applied.json` before you start an older release.

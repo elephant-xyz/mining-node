@@ -32,7 +32,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import AdmZip from "adm-zip";
 import {
@@ -183,6 +183,27 @@ export function keepFree(
         options = known;
       }
     }
+  };
+}
+
+/**
+ * Tells the CLI which years of a CAR can lack their source archives. An older
+ * CLI refuses the option, and the build with it: it would call the CAR damaged.
+ */
+export function withoutSources(
+  cli: Cli,
+  field: string | undefined,
+  years: readonly string[],
+): Cli {
+  if (!field || !years.length) return cli;
+  return (args, ...rest) => {
+    const reads =
+      args[0] === "validate" ||
+      (args[0] === "hash" && args.includes("--base-car"));
+    if (!reads) return cli(args, ...rest);
+    const byYear = args.includes("--by-year") ? [] : ["--by-year", field];
+    const missing = ["--missing-sources", years.join(",")];
+    return cli([...args, ...byYear, ...missing], ...rest);
   };
 }
 
@@ -1343,7 +1364,14 @@ export type PackageUpload = {
   roots: Record<string, string>;
   has(root: string): boolean;
   sent(root: string): Promise<void>;
+  /** Years without all of their source archives in the CAR. */
+  missing?: readonly string[];
+  /** What fetching those archives has to leave free. */
+  reserveGB?: number;
 };
+
+// A gateway answers a few requests per second, and each record is one.
+export const READ_YEAR_HOURS = 12;
 
 // A single durable step can upload both files in sequence, plus queue and build
 // time. If many packages take longer, the next attempt goes on after the last.
@@ -1379,16 +1407,25 @@ export async function uploadGroupArtifacts({
     file: string;
     options?: string[];
     root?: string;
+    hours?: number;
   }[] = packages
-    ? Object.entries(packages.roots).map(([name, root]) => ({
-        kind: "package-" + name,
-        file: o.car,
-        options: ["--by-year", packages.field, "--package", name],
-        root,
-      }))
+    ? Object.entries(packages.roots).map(([name, root]) => {
+        const options = ["--by-year", packages.field, "--package", name];
+        const upload = { kind: "package-" + name, file: o.car, options, root };
+        if (!packages.missing?.includes(name)) return upload;
+        // They come from the last package of that year. After a failure the next
+        // attempt goes on with the file, so it is not in the folder of a build.
+        options.push(
+          "--fetch-sources",
+          join(dirname(o.outDir), `sources-${name}.car`),
+          "--keep-free",
+          String(Math.ceil((packages.reserveGB ?? 0) * 1e9)),
+        );
+        return { ...upload, hours: READ_YEAR_HOURS };
+      })
     : [{ kind: "car", file: o.car }];
   uploads.push({ kind: "tables", file: o.tablesDir });
-  for (const { kind, file, options = [], root } of uploads) {
+  for (const { kind, file, options = [], root, hours = 6 } of uploads) {
     // A year without changes, or one that went up before a failure.
     if (root && packages?.has(root)) continue;
     await o.beforeUpload?.();
@@ -1402,7 +1439,7 @@ export async function uploadGroupArtifacts({
           "--output-json",
           join(o.outDir, `upload-${kind}.json`),
         ],
-        6 * 60 * 60 * 1000,
+        hours * 60 * 60 * 1000,
       )
       .catch((e) => {
         const message = localCliFailure(label, cliFailureReport(e), 16384);

@@ -1,6 +1,6 @@
 import { rmSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { mkdir, stat } from "node:fs/promises";
+import { lstat, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
@@ -247,6 +247,50 @@ async function runBounded<T>(
   }
 }
 
+/** `kept`: its package was read back, but the deletion after that failed. */
+type YearState =
+  | "reading"
+  | "failed"
+  | "read"
+  | "dropping"
+  | "kept"
+  | "dropped";
+
+export type PackagedYear = {
+  year: string;
+  root: string;
+  records: number;
+  /** When a list first had this package of the year. */
+  since: number;
+  mark?: { root: string; state: YearState; at: number };
+};
+
+const hasTable = (db: DatabaseSync, name: string) =>
+  Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(name));
+
+const missingYearsIn = (db: DatabaseSync) =>
+  hasTable(db, "dropped_years")
+    ? db
+        .prepare(
+          "SELECT year FROM dropped_years WHERE missing = 1 ORDER BY year",
+        )
+        .all()
+        .map((row) => String(row.year))
+    : [];
+
+/** The same as `missingYears`, for a reader that opens no catalog. */
+export async function readMissingYears(work: string): Promise<string[]> {
+  const path = catalogDbPath(work);
+  if (!(await lstat(path).catch(() => null))) return [];
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    return missingYearsIn(db);
+  } finally {
+    db.close();
+  }
+}
+
 export function catalogDbPath(work: string): string {
   return join(work, "catalog.sqlite");
 }
@@ -392,6 +436,7 @@ const WRITES = [
   "ingestPage",
   "insertCid",
   "insertPackaged",
+  "markYear",
   "recordBuild",
   "recoverPendingOp",
   "retireTakenPage",
@@ -1291,7 +1336,12 @@ export class SharedPublisherCatalog {
   }
 
   /** Before the proposal, so that a merge can always be told as our own. */
-  async insertPackaged(list: string, cid: string) {
+  async insertPackaged(
+    list: string,
+    cid: string,
+    years: Record<string, { root: string; records: number }>,
+    now: number,
+  ) {
     // Atlas names the list of the packages of such a CAR, not the CAR.
     this.db.exec(
       "CREATE TABLE IF NOT EXISTS packaged (list TEXT PRIMARY KEY, cid TEXT NOT NULL)",
@@ -1299,6 +1349,37 @@ export class SharedPublisherCatalog {
     this.db
       .prepare("INSERT OR REPLACE INTO packaged (list, cid) VALUES (?, ?)")
       .run(list, cid);
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS packaged_years (
+         list TEXT NOT NULL, year TEXT NOT NULL, root TEXT NOT NULL,
+         records INTEGER NOT NULL, at INTEGER NOT NULL,
+         PRIMARY KEY (list, year)) WITHOUT ROWID`,
+    );
+    const insert = this.db.prepare(
+      "INSERT OR IGNORE INTO packaged_years VALUES (?, ?, ?, ?, ?)",
+    );
+    for (const [year, { root, records }] of Object.entries(years))
+      insert.run(list, year, root, records, now);
+  }
+
+  /**
+   * Where the package `root` of a year stands on the way to being only on IPFS.
+   * Once a year was `dropping`, the CAR may lack source archives of it for good.
+   */
+  async markYear(year: string, root: string, state: YearState, now: number) {
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS dropped_years (
+         year TEXT PRIMARY KEY, root TEXT NOT NULL, state TEXT NOT NULL,
+         at INTEGER NOT NULL, missing INTEGER NOT NULL)`,
+    );
+    this.db
+      .prepare(
+        `INSERT INTO dropped_years VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (year) DO UPDATE SET root = excluded.root,
+           state = excluded.state, at = excluded.at,
+           missing = MAX(missing, excluded.missing)`,
+      )
+      .run(year, root, state, now, state === "dropping" ? 1 : 0);
   }
 
   private addCid(cid: string) {
@@ -1895,6 +1976,33 @@ export class SharedPublisherCatalog {
       .prepare("SELECT cid FROM packaged WHERE list = ?")
       .get(listed) as { cid: string } | undefined;
     return row?.cid ?? listed;
+  }
+
+  /** The years whose source archives the CARs of this group may lack. */
+  missingYears(): string[] {
+    return missingYearsIn(this.db);
+  }
+
+  /** The packages of a list, from the oldest year on. */
+  yearsOf(list: string): PackagedYear[] {
+    if (!hasTable(this.db, "packaged_years")) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT year, root, records,
+           (SELECT MIN(at) FROM packaged_years p
+            WHERE p.year = y.year AND p.root = y.root) AS since
+         FROM packaged_years y WHERE list = ? ORDER BY year`,
+      )
+      .all(list) as Omit<PackagedYear, "mark">[];
+    const mark = hasTable(this.db, "dropped_years")
+      ? this.db.prepare(
+          "SELECT root, state, at FROM dropped_years WHERE year = ?",
+        )
+      : undefined;
+    return rows.map((row) => ({
+      ...row,
+      mark: mark?.get(row.year) as PackagedYear["mark"],
+    }));
   }
 
   /** The list under which Atlas has a CAR that went out as packages. */
