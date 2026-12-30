@@ -777,14 +777,14 @@ The node does not estimate the space of a build. It passes `criticalWatermarkGB`
 
 When many new ZIPs wait, one build takes only as many as fit into half of the free space above `criticalWatermarkGB`, but at least 5 GB. The node checks the CAR, deletes the ZIPs that are in it and builds the next CAR from it, until all are in. The ZIPs that came first go in first, and records adopted from an earlier publisher all go into the first CAR. So if two outputs give one record different facts, the later one wins, as it does between two scheduled builds. Inside one build the CLI refuses that. Only the last CAR gets tables, and the node uploads and proposes only that one. If a build stops in between, the next one goes on with the ZIPs that are left. With `previousCarDays` above 0, the CAR of every part is kept for that time. A top-level `buildInputGB: <number>` sets the limit, and `buildInputGB: false` takes all ZIPs at once. This applies only to groups that build from the previous CAR and whose CAR replaces its ZIPs.
 
-Mortgage CARs contain the scanned documents, so they can have more than 100 GB, and one new record would mean uploading all of it again. The node therefore publishes a Mortgage CAR of more than 90 GB as one package per recording year. Its Atlas page then has the CID of a small list of these packages, and one set of tables for all years. A top-level `packageByYearGB: <number>` sets the limit, and `packageByYearGB: false` always uploads one file. A group that has packages keeps them.
+Mortgage CARs contain the scanned documents, so they can have more than 100 GB, and one new record would mean uploading all of it again. The node therefore always publishes the Mortgage group of a `dataGroups` county as one package per recording year, whatever its size. Its Atlas page has the CID of a small list of these packages, and one set of tables for all years. A group that Atlas still has as one file changes to packages with its next new record. The former setting `packageByYearGB` is ignored.
 
 - The node uploads only the packages whose records changed. After a failure it goes on with the packages that are missing.
 - Each year must fit into one request to Filebase, which takes at most 100 GiB.
 - The CAR of all years stays on this machine, as the next build starts from it. The packages are read out of it during the upload and take no space of their own.
 - The scanned documents are nearly all of it, and a build does not need those of finished years. So the node deletes them, [one year at a time](#documents-of-finished-years).
 - The node cannot rebuild the CAR from its packages. If the file is lost, the group blocks until you restore it from a backup.
-- Atlas must know package lists before the first one is published. Releases of elephant-cli without `export-tables --by-year` publish one file, as before.
+- Atlas must know package lists before the first one is published. Releases of elephant-cli without `export-tables --by-year` cannot publish mortgages.
 
 #### Documents of finished years
 

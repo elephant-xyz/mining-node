@@ -12,7 +12,6 @@
 // stay in <work>/validated/ and go into every later CAR, because each publish
 // replaces the whole group on Atlas.
 import { cleanPublishedFiles, type PublicationStorage } from "./build-space.ts";
-import type { Config } from "./config.ts";
 import {
   mkdir,
   readFile,
@@ -255,39 +254,23 @@ export async function buildGroupCar(
   return { car, cid: report?.root, records: delta?.total, delta };
 }
 
-/** The date field whose year splits a large CAR into packages, by group key. */
+/** The date field whose year splits a CAR into packages, by group key. */
 export const PACKAGE_FIELDS: Record<string, string | undefined> = {
   mortgage: "recording_date",
 };
-// Below this, sending all of it again is cheap enough. One request to Filebase takes 100 GiB.
-const PACKAGE_BY_YEAR_GB = 90;
-
-/** How to split the CAR of a group into packages, if it may be split. */
-export function packagesOf(
-  groupKey: string,
-  isSplit: boolean,
-  configured: Config["packageByYearGB"],
-) {
-  const field = PACKAGE_FIELDS[groupKey];
-  if (!field) return undefined;
-  // Once split, a group stays so: going back would upload everything again.
-  if (isSplit) return { field };
-  if (configured === false) return undefined;
-  return { field, overBytes: (configured ?? PACKAGE_BY_YEAR_GB) * 1e9 };
-}
 
 /**
  * Writes the tables of the checked CAR `cid` and its entry on the Atlas page.
- * With `byYear` the entry of a larger CAR names a list of one package per year.
+ * With `byYear`, a date field, the entry names a list of one package per year.
  */
 export async function exportGroupCar(
   o: CarTarget & {
     car: string;
     cid?: string;
-    byYear?: ReturnType<typeof packagesOf>;
+    byYear?: string;
   },
 ) {
-  const { car } = o;
+  const { car, byYear } = o;
   const tablesDir = join(o.outDir, "tables");
   const atlasPage = join(
     o.outDir,
@@ -317,26 +300,8 @@ export async function exportGroupCar(
     "--fips",
     o.fips,
   ];
-  const { byYear } = o;
-  const split = byYear
-    ? [
-        "--by-year",
-        byYear.field,
-        ...(byYear.overBytes === undefined
-          ? []
-          : ["--by-year-over", String(Math.ceil(byYear.overBytes))]),
-      ]
-    : [];
-  const res = await o.cli([...args, ...split]).catch((e) => {
-    // A CLI from before packages writes one CAR, as it always did. A group
-    // that already has packages must wait for a newer one.
-    if (
-      byYear?.overBytes === undefined ||
-      !String(e).includes("unexpected argument '--by-year'")
-    )
-      throw e;
-    return o.cli(args);
-  });
+  if (byYear) args.push("--by-year", byYear);
+  const res = await o.cli(args);
   if (!res.ok) throw Error("export-tables failed: " + short(res.report));
   const updated = JSON.parse(await readFile(atlasPage, "utf8")) as CountyPage;
   if (o.page?.groups) {
@@ -353,7 +318,7 @@ export async function exportGroupCar(
     car_root?: string;
     packages?: Record<string, { root: string; records: number }>;
   } | null;
-  const packages = byYear && report?.packages;
+  const packages = report?.packages;
   const cid = packages ? report.car_root : entry.cid;
   if (!cid || (o.cid && cid !== o.cid))
     throw Error("export-tables changed the validated CAR root");
@@ -404,7 +369,7 @@ export function formatGroupPr(o: {
     ...(o.packages
       ? [
           "",
-          "The county CAR is large, so it is published as one package per year. The `cid` is the list of them, and the tables hold the records of all.",
+          "The county CAR is published as one package per year. The `cid` is the list of them, and the tables hold the records of all.",
         ]
       : []),
     ...(o.dryRun

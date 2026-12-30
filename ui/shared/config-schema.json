@@ -220,13 +220,7 @@
           { "type": "number", "exclusiveMinimum": 0 }
         ]
       },
-      "packageByYearGB": {
-        "description": "A mortgage file of more GB than this is uploaded as one package per recording year. The default is 90, false means always one file",
-        "anyOf": [
-          { "type": "boolean", "const": false },
-          { "type": "number", "exclusiveMinimum": 0 }
-        ]
-      },
+      "packageByYearGB": {},
       "proxies": {
         "description": "Proxies that a source can name",
         "type": "object",
