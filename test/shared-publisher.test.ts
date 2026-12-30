@@ -3252,7 +3252,8 @@ test("the next group builds while the ZIPs of a finished build are deleted, whic
 
 test("uploads go one large and one small CAR at a time, and never keep builds waiting", async (t) => {
   const { root, listPath } = await tmpRoot(t, "pub-upload-lanes");
-  const large = ["Mortgage", "Permit"];
+  // Not Mortgage: the fake CLI would read the sparse file to split it by year.
+  const large = ["HOA", "Permit"];
   const small = ["County", "Tax", "Sales History"];
   const groups = [...large, ...small];
   const baseFake = fakePublishCli(groupsPlanReport(groups));
@@ -3335,7 +3336,7 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   }
   await until(() => uploading.size === 2, "no large and small upload");
   await wait(30);
-  assert.deepEqual([...uploading.keys()], ["mortgage", "county"]);
+  assert.deepEqual([...uploading.keys()], ["hoa", "county"]);
 
   // The small files follow each other while the first large one is uploading.
   uploading.get("county")!();
@@ -3344,13 +3345,13 @@ test("uploads go one large and one small CAR at a time, and never keep builds wa
   await until(() => uploading.has("sales_history"), "sales history waited");
   uploading.get("sales_history")!();
   await wait(30);
-  assert.deepEqual([...uploading.keys()], ["mortgage"]);
+  assert.deepEqual([...uploading.keys()], ["hoa"]);
 
   // The opt-out frees the uploads as well.
   cfg = { ...cfg, publishConcurrency: false };
   await pass();
   await until(() => uploading.size === 2, "the second large file waited");
-  uploading.get("mortgage")!();
+  uploading.get("hoa")!();
   uploading.get("permit")!();
   await Promise.all(runs.values());
   for (const key of runs.keys()) {
