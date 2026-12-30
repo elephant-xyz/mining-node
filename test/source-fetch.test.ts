@@ -22,6 +22,7 @@ import {
 import { sourceArchiveKey, sourceRecordKey } from "../src/input-state.ts";
 import { paced } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
+import { day, MAX_UNLISTED_DAYS } from "../src/schedule.ts";
 import { services } from "../src/services.ts";
 import type { SourceWorkerStatus } from "../src/source-worker.ts";
 import {
@@ -923,6 +924,79 @@ test("a backfill lists each date once, retries cut-off listings and failed rows,
   assert.equal(done.prepared, 5);
   assert.equal(done.error, undefined);
   assert.equal(n.db.select().from(records).all().length, 5);
+});
+
+test("a site that cannot be listed is not walked to its first day, and goes on once a day can be", async (t) => {
+  let broken = true;
+  const listed: string[] = [];
+  const n = await pinal(t, {
+    source: {
+      list: undefined,
+      pacing,
+      backfill: { startFrom: "2026-12-03", through: "2000-01-01" },
+    },
+    list: async (args) => {
+      const date = cliFlag(args, "--from");
+      listed.push(date);
+      if (broken) return { ok: false, report: { error: "no browser" } };
+      await writeFile(cliFlag(args, "--output-jsonl"), parcel(date) + "\n");
+      return { ok: true, report: { count: 1 } };
+    },
+  });
+  const advance = () => advanceSource(n.h, n.c, datedPlan, "assessor");
+  for (let i = 0; i < 100; i++) await advance();
+  const oldest = day("2026-12-03", -MAX_UNLISTED_DAYS);
+  const held = await n.status();
+  assert.equal(held.cursor, oldest);
+  assert.equal(held.retries?.length, MAX_UNLISTED_DAYS);
+  assert.match(held.error ?? "", /in a row could not be listed/);
+  assert.equal(listed.length, MAX_UNLISTED_DAYS);
+
+  // What an earlier release left: a year of failed days, some set aside.
+  const { progress } = n.db.select().from(sources).get()!;
+  const more = Array.from({ length: 365 }, (_, i) => day(oldest, -i));
+  n.db
+    .update(sources)
+    .set({
+      progress: {
+        ...progress,
+        cursor: day(oldest, -365),
+        holding: undefined,
+        retries: [
+          ...progress.retries!,
+          ...more.map((date) => ({
+            ...progress.retries![0],
+            date,
+            run: `${date}-backfill-${progress.pass}`,
+          })),
+        ],
+      },
+    })
+    .run();
+  await advance();
+  const back = await n.status();
+  assert.equal(back.cursor, oldest);
+  assert.equal(back.retries?.length, MAX_UNLISTED_DAYS);
+
+  // All had their turn now, so they wait for a day or most of it.
+  for (let i = 0; i < 40; i++) {
+    n.h.advanceClock(7_200_000);
+    for (let turn = 0; turn < 3; turn++) await advance();
+  }
+  broken = false;
+  while (n.db.select().from(sources).get()!.progress.holding) {
+    n.h.advanceClock(600_000);
+    await advance();
+  }
+  // No time passes from here on.
+  for (let i = 0; i < 80; i++) await advance();
+  const done = await n.status();
+  assert.deepEqual(done.retries, []);
+  assert.equal(done.error, undefined);
+  assert.ok(done.cursor! < oldest);
+  // No day was left out.
+  const ids = n.db.select().from(records).all().length;
+  assert.equal(day("2026-12-03", -ids), done.cursor);
 });
 
 /** Lists 2026-12-03, -02 and -01 in vain, so all three wait for a retry. */

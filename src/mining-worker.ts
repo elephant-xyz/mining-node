@@ -20,7 +20,14 @@ import { due, type DueState } from "./publish-schedule.ts";
 import { dateRecords } from "./cli-publish.ts";
 import { listRows, readList } from "./cli-prepare.ts";
 import { prepareBatch, sharedCli } from "./prepare-cli.ts";
-import { day, schedule, type Window } from "./schedule.ts";
+import {
+  day,
+  HELD_BACKFILL,
+  holdBackfill,
+  retryUnlisted,
+  schedule,
+  type Window,
+} from "./schedule.ts";
 
 export type WorkerStatus = {
   cursor?: string;
@@ -72,7 +79,15 @@ type Progress = WorkerStatus &
   DueState & {
     group?: string;
     pass?: string;
-    retries?: { date: string; run: string; due: number; attempt: number }[];
+    retries?: {
+      date: string;
+      run: string;
+      due: number;
+      attempt: number;
+      listed?: boolean;
+    }[];
+    /** Set at the end of a turn, so a release that replays one never differs. */
+    holding?: boolean;
     retried?: boolean;
     list?: string; // content ID of the current list
     listDone?: boolean;
@@ -186,6 +201,7 @@ export function miningWorker(deps: {
     if (c.backfill && s.pass !== c.backfill.pass) {
       s.cursor = c.backfill.startFrom;
       s.pass = c.backfill.pass;
+      delete s.holding;
     }
     if (c.recent && !s.recent) {
       const window = schedule(c.recent, now, s.lastRecent);
@@ -199,7 +215,7 @@ export function miningWorker(deps: {
     }
     const recent = c.recent && s.recent;
     const history = () =>
-      c.backfill && s.cursor && s.cursor >= c.backfill.through
+      c.backfill && !s.holding && s.cursor && s.cursor >= c.backfill.through
         ? s.cursor
         : undefined;
     const retries = list
@@ -230,7 +246,7 @@ export function miningWorker(deps: {
           if (input.id !== list) throw Error("List changed");
         }
         const { cli } = await resolve();
-        const { fetched, more, retryOnly, stopped } = await prepareBatch(
+        const batch = await prepareBatch(
           c,
           dir,
           { from: date, to: date },
@@ -241,7 +257,8 @@ export function miningWorker(deps: {
           },
           console.warn,
         );
-        return { fetched, more, retryOnly, stopped };
+        const { fetched, more, retryOnly, stopped, complete } = batch;
+        return { fetched, more, retryOnly, stopped, complete };
       } finally {
         await release();
       }
@@ -269,6 +286,7 @@ export function miningWorker(deps: {
           due:
             end +
             (run.retryOnly ? Math.min(86400000, c.retryMs * 2 ** attempt) : 0),
+          ...(run.complete && { listed: true }),
         });
       if (list) {
         s.retries = dateRetries().concat(retries);
@@ -284,9 +302,18 @@ export function miningWorker(deps: {
           delete s.recent;
         }
       }
+      if (!list) {
+        const held = s.holding;
+        s.holding = holdBackfill(s) || undefined;
+        // Not for each day that works: others may fail for good.
+        if (held && run.complete && (!retry || !s.holding))
+          retryUnlisted(s.retries!, end);
+      }
       const open = !!(c.recent && s.recent) || !!history();
-      result.again ||= open || retries.some((r) => r.due <= end);
-      if (!open && retries.length)
+      const waiting = list ? retries : s.retries!;
+      result.again ||= open || waiting.some((r) => r.due <= end);
+      if (s.holding) s.error = HELD_BACKFILL;
+      else if (!open && waiting.length)
         s.error = "Waiting to retry failed preparation";
     }
     ctx.set("status", s);
