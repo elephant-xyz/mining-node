@@ -8,6 +8,7 @@ import {
   lstatOrNull,
 } from "./car-cache.ts";
 import { READ_YEAR_HOURS, short, type Cli } from "./mortgage-publish.ts";
+import type { OpenYear } from "./open-years.ts";
 import { freeDiskBytes } from "./pack-car.ts";
 import type {
   PackagedYear,
@@ -15,6 +16,9 @@ import type {
 } from "./shared-publisher-catalog.ts";
 
 const DAY_MS = 86_400_000;
+// Counties record and publish the last mortgages of a year weeks after its end,
+// and the year ends in UTC before it does in the US.
+const YEAR_END_MS = 60 * DAY_MS;
 // How long a year waits after a failure. Reading a package can take 25 GB and
 // hours, so it is not read again soon when the deletion after it failed.
 const WAIT_MS: Partial<Record<string, number>> = {
@@ -51,15 +55,20 @@ async function indexedCid(fips: string, groupKey: string) {
 }
 
 /** The next year whose documents can go, if its package can be read. */
-export function yearToDrop(years: PackagedYear[], now: number) {
+export function yearToDrop(
+  years: PackagedYear[],
+  now: number,
+  isOpen: (year: string) => boolean = () => false,
+) {
   const dated = years.filter(({ year }) => /^\d{4}$/.test(year));
   // The backfill goes back in time, so the oldest year can still be growing.
   return dated.slice(1).find(({ year, root, since, mark }) => {
-    if (Number(year) >= new Date(now).getUTCFullYear()) return false;
+    if (now < Date.UTC(Number(year) + 1, 0) + YEAR_END_MS) return false;
     // Each change to a year without documents downloads them again.
     if (now - since < DAY_MS) return false;
+    if (mark?.root === root && mark.state === "dropped") return false;
+    if (isOpen(year)) return false;
     if (mark?.root !== root) return true;
-    if (mark.state === "dropped") return false;
     const wait = WAIT_MS[mark.state];
     return !wait || now - mark.at >= wait;
   });
@@ -101,6 +110,10 @@ export async function dropPublishedYear(o: {
   /** Knows the years that already lack documents. */
   cli: Cli;
   output: string;
+  /** Which years the county still works on. */
+  openYears: () => Promise<OpenYear>;
+  /** Told which year stays for now, and why. */
+  kept: (why: string) => void;
   /** What the Atlas repository has for the group now. */
   listed: () => Promise<string | undefined>;
   /** Throws if the settings or the owner of the group have changed. */
@@ -108,14 +121,20 @@ export async function dropPublishedYear(o: {
   signal?: AbortSignal;
   /** The node goes down, which says nothing about the package. */
   stopping?: AbortSignal;
-}): Promise<string | undefined> {
+}): Promise<string | void> {
   const { catalog, now, field } = o;
   const { last, pending } = catalog.readMeta();
   const cid = catalog.newestCar()?.cid;
   if (!cid || pending || last?.cid !== cid) return;
   const list = catalog.packagedAs(cid);
-  const next = list && yearToDrop(catalog.yearsOf(list), now);
-  if (!next || (await catalog.changedInputs()) > 0) return;
+  if (!list) return;
+  const years = catalog.yearsOf(list);
+  // Without this, a county with nothing to delete would be searched each time.
+  const first = yearToDrop(years, now);
+  if (!first || (await catalog.changedInputs()) > 0) return;
+  const open = await o.openYears();
+  const next = yearToDrop(years, now, (year) => Boolean(open(year)));
+  if (!next) return o.kept(`${first.year} stay: ${open(first.year)}`);
   const { year, root, mark } = next;
   const cars = join(o.work, "cars");
   const car = join(cars, cid + ".car");
@@ -151,7 +170,7 @@ export async function dropPublishedYear(o: {
     }
     await catalog.markYear(year, root, "read", now);
     // That can have taken hours.
-    if (!(await isListed())) return;
+    if (!(await isListed()) || (await o.openYears())(year)) return;
   }
 
   const before = await freeDiskBytes(cars);

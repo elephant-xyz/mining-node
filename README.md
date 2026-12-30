@@ -790,7 +790,8 @@ Mortgage CARs contain the scanned documents, so they can have more than 100 GB, 
 
 `garbageCollection.dropPublishedYears` deletes the scanned documents of a year from the CAR on this machine. The records stay, and with them every CID and the tables. The documents are then only on IPFS. The node does this between builds, for one year at a time, and only if all of this holds:
 
-- The year is over, and it is not the oldest one of the group. The backfill goes back in time, so that one can still grow.
+- The year ended at least 60 days ago (in UTC), as its last mortgages come in after its end. It is not the oldest one of the group: the backfill goes back in time, so that one can still grow.
+- The county has nothing left to do for it: no day to list or to list again, also none before `through`, no record to download, transform or make again, and no output that the CAR lacks. Rejected records count as done. Work whose year is not known keeps all years. The log says once why a year stays.
 - Its package has been the same for a day, no proposal is open, and no change waits.
 - Both the Atlas repository and the public Atlas index name the current list of packages.
 - elephant-cli has read the whole package back from the gateway: every record and every document, each checked against its CID. A year of 25 GB takes hours. Before that, the node makes the smaller CAR once as a trial, so a full disk shows without a download. If the trial or the reading fails, nothing is deleted and the node tries that year again a day later. If only the deletion after it fails, it waits seven days before it reads the package again.

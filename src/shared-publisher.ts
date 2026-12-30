@@ -89,6 +89,7 @@ import {
   type CountyPage,
   type Progress as MortgageProgress,
 } from "./mortgage-publish.ts";
+import { openYears } from "./open-years.ts";
 import { dropPublishedYear } from "./published-years.ts";
 import { publicationHandoffKey } from "./publication-handoff.ts";
 import { atlasClient, type ResolveCli } from "./publish-run.ts";
@@ -680,6 +681,8 @@ export function sharedPublisher(deps: {
   let packing = false;
   // One year at a time for all groups: the gateway limits what a node may ask.
   let dropping = false;
+  // Why the documents of a group stay, to say it once and not at each pass.
+  const keptYears = new Map<string, string>();
   const resolveCli: ResolveCli = async () => {
     const resolved = await deps.resolve();
     const cli: Cli = async (...args) => {
@@ -938,6 +941,19 @@ export function sharedPublisher(deps: {
           groupCli(cli, plan, gKey, catalog),
           publicationStorage(gc),
         ),
+        openYears: () =>
+          openYears(
+            deps.countyDbs.get(fips),
+            plan,
+            publicationGroup,
+            catalog.readMeta(),
+          ),
+        kept: (why) => {
+          const group = `${fips}~${gKey}`;
+          if (keptYears.get(group) === why) return;
+          keptYears.set(group, why);
+          console.log(`[publish] ${group}: the documents of ${why}`);
+        },
         listed: async () => {
           const atlas = getAtlas(publish, false);
           const page = await atlas.page(publish.atlasRepo, atlasPath, true);

@@ -23,6 +23,8 @@ import {
 import { isSharedInputCounty, readConfig } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
+import { requests, sources } from "../src/county-schema.ts";
+import type { SourceProgress } from "../src/source-worker.ts";
 import {
   buildGroupCar,
   exportGroupCar,
@@ -3086,7 +3088,19 @@ async function publishedYears(t: TestContext) {
   const lacks = async (cid = last!.cid) =>
     (await readFakeCar(join(p.dir, "cars", cid + ".car"))).lacks;
   const day = () => p.h.advanceClock(86_400_000);
-  return { ...p, cid: last!.cid, index, lacks, day };
+  const county = openCountyDb(p.root, "04021");
+  t.after(() => county.$client.close());
+  const mining = (sourceId: string, progress: SourceProgress) =>
+    county
+      .insert(sources)
+      .values({ sourceId, configCommit: COMMIT_A, progress })
+      .onConflictDoUpdate({
+        target: [sources.sourceId, sources.configCommit],
+        set: { progress },
+      })
+      .run();
+  mining("assessor", { mode: "list", cursor: "2020-12-31" });
+  return { ...p, cid: last!.cid, index, lacks, day, county, mining };
 }
 
 test("the documents of finished years go once their packages were read back", async (t) => {
@@ -3122,6 +3136,62 @@ test("the documents of finished years go once their packages were read back", as
   await merge(late.pending!.pr);
   await compact();
   assert.deepEqual(sentYears(uploads).slice(2), []);
+});
+
+test("the documents of a year stay while the county still works on it", async (t) => {
+  const { compact, uploads, lacks, day, county, mining, faults } =
+    await publishedYears(t);
+  const progress = { mode: "list", cursor: "2020-12-31" } as const;
+  const failed = {
+    date: "2022-05-10",
+    run: "2022-05-10-backfill-1",
+    due: 1,
+    attempt: 1,
+  };
+  const said = t.mock.method(console, "log", () => {});
+  const kept = () =>
+    said.mock.calls
+      .map(({ arguments: [line] }) => String(line))
+      .filter((line) => line.includes(" stay: "));
+  mining("assessor", { ...progress, retries: [failed] });
+  day();
+  await compact();
+  // The next year does not wait for it.
+  assert.deepEqual([uploads, await lacks()], [["read 2023"], ["2023"]]);
+  await compact();
+  await compact();
+  day();
+  await compact();
+  assert.deepEqual([uploads, await lacks()], [["read 2023"], ["2023"]]);
+  assert.deepEqual(kept(), [
+    "[publish] 04021~mortgage: the documents of 2022 stay: days of assessor have to be listed again",
+  ]);
+
+  // Work that comes up during the hours of reading counts too.
+  mining("assessor", progress);
+  faults.before = async (command, args) => {
+    if (command !== "upload" || !args.includes("--read-back")) return;
+    county
+      .insert(requests)
+      .values({
+        sourceId: "assessor",
+        configCommit: COMMIT_A,
+        runId: failed.run,
+        recordIndex: 1,
+        recordKey: "late",
+        row: "{}",
+      })
+      .run();
+  };
+  await compact();
+  assert.deepEqual(await lacks(), ["2023"]);
+  delete faults.before;
+  await compact();
+  assert.deepEqual(await lacks(), ["2023"]);
+  county.delete(requests).run();
+  await compact();
+  assert.deepEqual(uploads, ["read 2023", "read 2022"]);
+  assert.deepEqual(await lacks(), ["2022", "2023"]);
 });
 
 test("documents stay until everything proves that Atlas has them", async (t) => {
