@@ -62,7 +62,13 @@ import {
   type DatasetMeta,
 } from "./input-state.ts";
 import { localCliFailure, short } from "./mortgage-publish.ts";
-import { day, schedule, type Window } from "./schedule.ts";
+import {
+  day,
+  HELD_BACKFILL,
+  holdBackfill,
+  schedule,
+  type Window,
+} from "./schedule.ts";
 
 export type { SharedCounty } from "./fetch-record.ts";
 type Retry = {
@@ -74,6 +80,8 @@ type Retry = {
   triedAt?: number;
   /** Its last turn closed the gate of the site. */
   held?: boolean;
+  /** Its list was complete, only rows of it failed. */
+  listed?: boolean;
 };
 
 export type SourceWorkerStatus = {
@@ -106,6 +114,11 @@ export type SourceCompletion = {
 
 export type SourceProgress = SourceWorkerStatus & {
   retried?: boolean;
+  /**
+   * The backfill waits until a day can be listed. Set at the end of a turn, so
+   * a release that replays one never differs.
+   */
+  holding?: boolean;
   /** The site it was listed on. */
   host?: string;
   /** The run of the CSV list whose rows are all in `requests` or fetched. */
@@ -144,6 +157,7 @@ type Outcome = {
   more: boolean; // rows are left
   retryOnly: boolean; // every one of them has failed before
   due?: number; // when the first of those may be tried again
+  listed?: boolean; // the day has its rows
   stopped?: SiteStop;
 };
 
@@ -848,6 +862,7 @@ export function sourceWorker(
             due: run.retryOnly
               ? (run.due ?? end + Math.min(86400000, retryMs * 2 ** attempt))
               : end,
+            ...(run.listed && { listed: true }),
           });
         }
         return { end, stopped: false };
@@ -1003,6 +1018,7 @@ export function sourceWorker(
       if (resolved.backfill && s.pass !== resolved.backfill.pass) {
         s.cursor = resolved.backfill.startFrom;
         s.pass = resolved.backfill.pass;
+        delete s.holding;
       }
       if (resolved.recent && !s.recent) {
         const window = schedule(resolved.recent, now, s.lastRecent);
@@ -1015,7 +1031,10 @@ export function sourceWorker(
       }
       const recent = resolved.recent && s.recent;
       const history = () =>
-        resolved.backfill && s.cursor && s.cursor >= resolved.backfill.through
+        resolved.backfill &&
+        !s.holding &&
+        s.cursor &&
+        s.cursor >= resolved.backfill.through
           ? s.cursor
           : undefined;
       const retries = (s.retries ??= []).filter(
@@ -1033,7 +1052,7 @@ export function sourceWorker(
         date + (recent ? "-recent-" + recent.through : "-backfill-" + s.pass);
       const listing = await listDate(runId, date);
       const run = listing.listed
-        ? await fetchRows(runId)
+        ? { ...(await fetchRows(runId)), listed: true }
         : { more: true, retryOnly: true, stopped: listing.stopped };
       const { end, stopped } = await applyOutcome(
         retries,
@@ -1069,8 +1088,24 @@ export function sourceWorker(
             delete s.recent;
           }
         }
-        result.again ||= open || retries.some((r) => r.due <= end);
-        if (!open && retries.length)
+        // Also the days before `through`, which wait like the others once it is
+        // lowered.
+        const days = {
+          cursor: s.cursor,
+          pass: s.pass,
+          retries: [...retries, ...(s.parked ?? [])],
+        };
+        s.holding = holdBackfill(days) || undefined;
+        if (days.cursor !== s.cursor) {
+          s.cursor = days.cursor;
+          const kept = new Set(days.retries);
+          s.retries = retries.filter((r) => kept.has(r));
+          s.parked = s.parked?.filter((r) => kept.has(r));
+        }
+        const goesOn = !!(resolved.recent && s.recent) || !!history();
+        result.again ||= goesOn || s.retries.some((r) => r.due <= end);
+        if (s.holding) s.error = HELD_BACKFILL;
+        else if (!goesOn && s.retries.length)
           s.error = "Waiting to retry failed preparation";
       }
       await endTurn();

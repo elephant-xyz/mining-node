@@ -15,6 +15,7 @@ import {
 } from "../src/mining-worker.ts";
 import type { Cli } from "../src/mortgage-publish.ts";
 import { publishSnapshot } from "../src/publish-run.ts";
+import { day, holdBackfill, MAX_UNLISTED_DAYS } from "../src/schedule.ts";
 import { listedZips, NO_ROOM, noRoom } from "./shared-input-harness.ts";
 
 async function setup(t: TestContext, continuous = false) {
@@ -56,6 +57,7 @@ async function setup(t: TestContext, continuous = false) {
     merged: false,
     limited: null as Record<string, string | number | boolean> | null,
     badList: "",
+    noLists: false,
     held: false,
     bad: "",
     missingZip: "",
@@ -74,7 +76,8 @@ async function setup(t: TestContext, continuous = false) {
     if (args[1] === "list") {
       listed.push(args);
       const date = flag("--from");
-      if (date === portal.badList) throw Error("list timed out");
+      if (portal.noLists || date === portal.badList)
+        throw Error("list timed out");
       await writeFile(
         flag("--output-jsonl"),
         [1, 2].map((i) => JSON.stringify(date + "-" + i)).join("\n"),
@@ -234,6 +237,7 @@ async function setup(t: TestContext, continuous = false) {
     live,
     now: () => now,
     tick: (ms: number) => (now += ms),
+    state,
   };
 }
 
@@ -555,6 +559,80 @@ test("a date that cannot be listed backs off while other days continue", async (
   s.tick(s.c.retryMs);
   await s.advance("prepare");
   assert.equal(s.fetched.at(-1), "2026-02-02-1");
+});
+
+test("a site that cannot be listed holds the backfill, and one day that can lets it go on", async (t) => {
+  const s = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  s.c.backfill!.through = "2024-01-01";
+  s.portal.noLists = true;
+  for (let i = 0; i < 200; i++) {
+    await s.advance("prepare");
+    s.tick(1000);
+  }
+  const held = await s.advance("prepare");
+  const oldest = day("2026-02-02", -MAX_UNLISTED_DAYS);
+  assert.equal(held.cursor, oldest);
+  assert.match(held.error ?? "", /in a row could not be listed/);
+  assert.equal(s.completed.at(-1)?.again, false);
+  // The newest days are still read while the older ones wait.
+  s.portal.noLists = false;
+  s.c.recent = { timeZone: "UTC", runAt: "04:00", lookbackDays: 1 };
+  while (s.fetched.length < 2) await s.advance("prepare");
+  assert.deepEqual(s.fetched, ["2026-12-15-1", "2026-12-15-2"]);
+  s.tick(86_400_000);
+  delete s.c.recent;
+  const listed = s.listed.length;
+  for (let i = 0; i < 90; i++) await s.advance("prepare");
+  const again = s.listed.slice(listed).map((a) => a[a.indexOf("--from") + 1]);
+  assert.ok(
+    again.some((date) => date < oldest),
+    "older days go on",
+  );
+  assert.equal(new Set(s.fetched).size, s.fetched.length);
+});
+
+test("days that were listed never hold the backfill, however many records fail", async (t) => {
+  const s = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  s.c.backfill!.through = "2024-01-01";
+  s.portal.limited = { error_kind: "failed", error: "no such document" };
+  let status = await s.advance("prepare");
+  for (let i = 0; i < 400; i++) status = await s.advance("prepare");
+  assert.ok(status.cursor! < day("2026-02-02", -2 * MAX_UNLISTED_DAYS));
+});
+
+test("an earlier release's long list goes back to the backfill without losing a day", () => {
+  const pass = "p";
+  const retry = (date: string, run = `${date}-backfill-${pass}`) => ({
+    date,
+    run,
+    due: 0,
+    attempt: 1,
+  });
+  const cursor = "1910-02-04";
+  const days = Array.from({ length: 42_682 }, (_, i) => day(cursor, i + 1));
+  const newest = days.at(-1)!;
+  const others = [
+    retry(day(newest, 2)),
+    retry("2020-05-05", "2020-05-05-recent-2020-05-06"),
+    retry("2019-01-01", "2019-01-01-backfill-older"),
+  ];
+  const p = {
+    cursor,
+    pass,
+    retries: [...days.map((d) => retry(d)), ...others],
+  };
+  assert.equal(holdBackfill(p), true);
+  assert.equal(p.cursor, day(newest, -MAX_UNLISTED_DAYS));
+  assert.deepEqual(p.retries, [
+    ...days.slice(-MAX_UNLISTED_DAYS).map((d) => retry(d)),
+    ...others,
+  ]);
+  // Nothing is left to do the second time.
+  const before = structuredClone(p);
+  assert.equal(holdBackfill(p), true);
+  assert.deepEqual(p, before);
 });
 
 test("a drained backfill still reports outstanding retries between overdue dates", async (t) => {
