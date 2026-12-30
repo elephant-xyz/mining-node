@@ -247,7 +247,14 @@ async function runBounded<T>(
   }
 }
 
-type YearState = "reading" | "failed" | "read" | "dropping" | "dropped";
+/** `kept`: its package was read back, but the deletion after that failed. */
+type YearState =
+  | "reading"
+  | "failed"
+  | "read"
+  | "dropping"
+  | "kept"
+  | "dropped";
 
 export type PackagedYear = {
   year: string;

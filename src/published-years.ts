@@ -15,6 +15,12 @@ import type {
 } from "./shared-publisher-catalog.ts";
 
 const DAY_MS = 86_400_000;
+// How long a year waits after a failure. Reading a package can take 25 GB and
+// hours, so it is not read again soon when the deletion after it failed.
+const WAIT_MS: Partial<Record<string, number>> = {
+  failed: DAY_MS,
+  kept: 7 * DAY_MS,
+};
 // The index that readers of the Atlas use. The Atlas repository updates it once
 // it has its own copy of every package that a merged page names.
 const ATLAS_INDEX =
@@ -54,8 +60,8 @@ export function yearToDrop(years: PackagedYear[], now: number) {
     if (now - since < DAY_MS) return false;
     if (mark?.root !== root) return true;
     if (mark.state === "dropped") return false;
-    // A package can have 25 GB, too much to read it every few minutes in vain.
-    return mark.state !== "failed" || now - mark.at >= DAY_MS;
+    const wait = WAIT_MS[mark.state];
+    return !wait || now - mark.at >= wait;
   });
 }
 
@@ -123,10 +129,20 @@ export async function dropPublishedYear(o: {
     mark?.root === root &&
     ["read", "dropping"].includes(mark.state) &&
     now - mark.at < DAY_MS;
+  const drop = (replacing?: () => Promise<void>) =>
+    dropSources(o.work, cid, o.output, o.cli, {
+      identity: o.identity,
+      field,
+      year,
+      replacing,
+    });
   if (!isRead) {
     await o.check();
     await catalog.markYear(year, root, "reading", now);
     try {
+      // A full disk or a CAR that cannot lose its documents shows here, before
+      // the download.
+      if (!(await drop())) return;
       await readBack(o.cli, car, field, next);
     } catch (e) {
       if (!o.signal?.aborted && !o.stopping?.aborted)
@@ -139,18 +155,23 @@ export async function dropPublishedYear(o: {
   }
 
   const before = await freeDiskBytes(cars);
-  const dropped = await dropSources(o.work, cid, o.output, o.cli, {
-    identity: o.identity,
-    field,
-    year,
-    replacing: async () => {
+  let refused = false;
+  try {
+    const dropped = await drop(async () => {
+      refused = true;
       // After this attempt a build may be using the file.
       o.signal?.throwIfAborted();
       await o.check();
+      refused = false;
       await catalog.markYear(year, root, "dropping", now);
-    },
-  });
-  if (!dropped) return;
+    });
+    if (!dropped) return;
+  } catch (e) {
+    // Another owner or new settings say nothing about the file.
+    if (!refused && !o.signal?.aborted && !o.stopping?.aborted)
+      await catalog.markYear(year, root, "kept", now);
+    throw e;
+  }
   await catalog.markYear(year, root, "dropped", now);
   const freed = Math.max(0, (await freeDiskBytes(cars)) - before) / 1e9;
   console.log(

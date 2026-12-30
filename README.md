@@ -793,7 +793,7 @@ Mortgage CARs contain the scanned documents, so they can have more than 100 GB, 
 - The year is over, and it is not the oldest one of the group. The backfill goes back in time, so that one can still grow.
 - Its package has been the same for a day, no proposal is open, and no change waits.
 - Both the Atlas repository and the public Atlas index name the current list of packages.
-- elephant-cli has read the whole package back from the gateway: every record and every document, each checked against its CID. A year of 25 GB takes hours. If it fails, nothing is deleted and the node tries that year again a day later.
+- elephant-cli has read the whole package back from the gateway: every record and every document, each checked against its CID. A year of 25 GB takes hours. Before that, the node makes the smaller CAR once as a trial, so a full disk shows without a download. If the trial or the reading fails, nothing is deleted and the node tries that year again a day later. If only the deletion after it fails, it waits seven days before it reads the package again.
 - The new CAR has the same root and passes `validate`. Only then does it replace the old one.
 
 If a mortgage of such a year changes later, the node first downloads the other documents of that year again, because a package goes up as a whole. That needs the space of one year until the upload has ended. The new documents then stay until the year qualifies again.

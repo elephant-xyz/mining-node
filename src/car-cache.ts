@@ -363,7 +363,9 @@ export async function packCar(
 /**
  * Replaces a cached CAR by one with the same records and root, but without the
  * source archives of `year`. The space comes back when the old file is gone,
- * which can also have a name under out/. Returns whether it did that.
+ * which can also have a name under out/. Without `replacing` it only tries: the
+ * new file is made and checked, and then deleted. Returns false if the CAR is
+ * not there.
  */
 export async function dropSources(
   work: string,
@@ -375,7 +377,7 @@ export async function dropSources(
     field: string;
     year: string;
     /** The last look before the old file goes. From then on the year can lack them. */
-    replacing: () => Promise<void>;
+    replacing?: () => Promise<void>;
   },
 ): Promise<boolean> {
   assertSafeCid(cid);
@@ -419,6 +421,7 @@ export async function dropSources(
       throw new InvalidCar(
         `CAR validation failed for ${cid} without ${o.year}: ${short(checked.report)}`,
       );
+    if (!o.replacing) return true;
     await o.replacing();
     await commitValidatedCar(carsDir, stagePath, car, cid, "validated-build");
   } finally {

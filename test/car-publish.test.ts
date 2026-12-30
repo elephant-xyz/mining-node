@@ -187,10 +187,10 @@ async function makePublisher(
     crashAt?: string;
     /** The step for which elephant-cli finds too little space. */
     fullAt?: string;
-    before?: (command: string) => Promise<void>;
+    before?: (command: string, args: string[]) => Promise<void>;
   } = {};
   const client: Cli = async (args, _timeout, env) => {
-    await faults.before?.(args[0]);
+    await faults.before?.(args[0], args);
     const at = args[0] + (args.includes("--base-car") ? "+" : "");
     if (at.startsWith("hash") || at === "export-tables") {
       const keep = Number(cliFlag(args, "--keep-free"));
@@ -3228,6 +3228,43 @@ test("a package that could not be read back is tried again a day later", async (
   day();
   await compact();
   assert.deepEqual([uploads, await lacks()], [["read 2022"], ["2022"]]);
+});
+
+test("a year whose documents cannot be deleted is not read back again and again", async (t) => {
+  const { compact, uploads, lacks, day, faults } = await publishedYears(t);
+  const drops: string[] = [];
+  let works = 0;
+  faults.before = async (command, args) => {
+    if (command !== "hash" || !args.includes("--drop-sources")) return;
+    drops.push(cliFlag(args, "--drop-sources"));
+    if (works-- <= 0) throw Error("Insufficient disk space");
+  };
+  // The trial fails, so nothing is read. Each year is tried once a day.
+  day();
+  for (let i = 0; i < 4; i++) await compact();
+  assert.deepEqual([drops, uploads], [["2022", "2023"], []]);
+
+  // Only the deletion after the reading fails.
+  day();
+  drops.length = 0;
+  works = 1;
+  await compact();
+  assert.deepEqual([drops, uploads], [["2022", "2022"], ["read 2022"]]);
+  for (let i = 0; i < 6; i++) {
+    day();
+    drops.length = 0;
+    for (let n = 0; n < 3; n++) await compact();
+    assert.deepEqual([drops, uploads], [["2023"], ["read 2022"]]);
+  }
+  assert.deepEqual(await lacks(), []);
+
+  delete faults.before;
+  day();
+  await compact();
+  assert.deepEqual(
+    [uploads, await lacks()],
+    [["read 2022", "read 2022"], ["2022"]],
+  );
 });
 
 test("another publisher's packages are replaced only by name", async (t) => {
