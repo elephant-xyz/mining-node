@@ -66,6 +66,7 @@ import {
   day,
   HELD_BACKFILL,
   holdBackfill,
+  retryUnlisted,
   schedule,
   type Window,
 } from "./schedule.ts";
@@ -1095,6 +1096,7 @@ export function sourceWorker(
           pass: s.pass,
           retries: [...retries, ...(s.parked ?? [])],
         };
+        const held = s.holding;
         s.holding = holdBackfill(days) || undefined;
         if (days.cursor !== s.cursor) {
           s.cursor = days.cursor;
@@ -1102,6 +1104,9 @@ export function sourceWorker(
           s.retries = retries.filter((r) => kept.has(r));
           s.parked = s.parked?.filter((r) => kept.has(r));
         }
+        // Not for each day that works: others may fail for good.
+        if (held && listing.listed && (!retry || !s.holding))
+          retryUnlisted(s.retries, end);
         const goesOn = !!(resolved.recent && s.recent) || !!history();
         result.again ||= goesOn || s.retries.some((r) => r.due <= end);
         if (s.holding) s.error = HELD_BACKFILL;

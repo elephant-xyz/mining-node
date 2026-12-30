@@ -978,8 +978,17 @@ test("a site that cannot be listed is not walked to its first day, and goes on o
   assert.equal(back.cursor, oldest);
   assert.equal(back.retries?.length, MAX_UNLISTED_DAYS);
 
+  // All had their turn now, so they wait for a day or most of it.
+  for (let i = 0; i < 40; i++) {
+    n.h.advanceClock(7_200_000);
+    for (let turn = 0; turn < 3; turn++) await advance();
+  }
   broken = false;
-  n.h.advanceClock(86_400_000);
+  while (n.db.select().from(sources).get()!.progress.holding) {
+    n.h.advanceClock(600_000);
+    await advance();
+  }
+  // No time passes from here on.
   for (let i = 0; i < 80; i++) await advance();
   const done = await n.status();
   assert.deepEqual(done.retries, []);

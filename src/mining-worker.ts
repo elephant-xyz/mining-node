@@ -24,6 +24,7 @@ import {
   day,
   HELD_BACKFILL,
   holdBackfill,
+  retryUnlisted,
   schedule,
   type Window,
 } from "./schedule.ts";
@@ -301,7 +302,13 @@ export function miningWorker(deps: {
           delete s.recent;
         }
       }
-      if (!list) s.holding = holdBackfill(s) || undefined;
+      if (!list) {
+        const held = s.holding;
+        s.holding = holdBackfill(s) || undefined;
+        // Not for each day that works: others may fail for good.
+        if (held && run.complete && (!retry || !s.holding))
+          retryUnlisted(s.retries!, end);
+      }
       const open = !!(c.recent && s.recent) || !!history();
       const waiting = list ? retries : s.retries!;
       result.again ||= open || waiting.some((r) => r.due <= end);

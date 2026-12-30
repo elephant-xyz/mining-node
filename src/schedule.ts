@@ -56,5 +56,15 @@ export function holdBackfill<R extends FailedDay>(p: {
   }
   return count >= MAX_UNLISTED_DAYS;
 }
+/**
+ * Once a site that held the backfill answers again, what could not be listed
+ * takes its next turn now instead of up to a day later.
+ */
+export function retryUnlisted(
+  retries: { due: number; listed?: boolean }[],
+  now: number,
+) {
+  for (const r of retries) if (!r.listed) r.due = Math.min(r.due, now);
+}
 /** What the status says about a backfill that waits. */
 export const HELD_BACKFILL = `${MAX_UNLISTED_DAYS} days in a row could not be listed, older days wait until one can`;

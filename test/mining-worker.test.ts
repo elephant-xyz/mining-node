@@ -579,8 +579,10 @@ test("a site that cannot be listed holds the backfill, and one day that can lets
   s.portal.noLists = false;
   s.c.recent = { timeZone: "UTC", runAt: "04:00", lookbackDays: 1 };
   while (s.fetched.length < 2) await s.advance("prepare");
-  assert.deepEqual(s.fetched, ["2026-12-15-1", "2026-12-15-2"]);
-  s.tick(86_400_000);
+  // Once one of them can be listed, a failed day takes the next turn.
+  assert.equal(s.fetched[0], "2026-12-15-1");
+  assert.ok(s.fetched[1] > oldest && s.fetched[1] < "2026-02-03");
+  while (!s.fetched.includes("2026-12-15-2")) await s.advance("prepare");
   delete s.c.recent;
   const listed = s.listed.length;
   for (let i = 0; i < 90; i++) await s.advance("prepare");
@@ -590,6 +592,41 @@ test("a site that cannot be listed holds the backfill, and one day that can lets
     "older days go on",
   );
   assert.equal(new Set(s.fetched).size, s.fetched.length);
+});
+
+test("when a held site answers again, the other failed days do not wait for their back-off", async (t) => {
+  const s = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  s.c.backfill!.through = "2024-01-01";
+  s.portal.noLists = true;
+  // Two weeks, so that every day waits a whole day for its next turn.
+  for (let i = 0; i < 14 * 24; i++) {
+    for (let turn = 0; turn < 3; turn++) await s.advance("prepare");
+    s.tick(3_600_000);
+  }
+  s.portal.noLists = false;
+  s.c.prepare!.batchSize = 2;
+  const oldest = day("2026-02-02", -MAX_UNLISTED_DAYS);
+  while (!s.fetched.length) {
+    s.tick(600_000);
+    await s.advance("prepare");
+  }
+  // No time passes from here on.
+  for (let i = 0; i < 2 * MAX_UNLISTED_DAYS; i++) await s.advance("prepare");
+  const days = new Set(s.fetched.map((id) => id.slice(0, 10)));
+  for (let i = 1; i <= MAX_UNLISTED_DAYS; i++)
+    assert.ok(days.has(day(oldest, i)), day(oldest, i));
+});
+
+test("a day that always fails keeps its back-off while others work", async (t) => {
+  const s = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  s.c.backfill!.through = "2025-01-01";
+  s.portal.badList = "2026-02-02";
+  s.c.prepare!.batchSize = 2;
+  for (let i = 0; i < 100; i++) await s.advance("prepare");
+  const asked = s.listed.filter((a) => a.includes("2026-02-02")).length;
+  assert.equal(asked, 1);
 });
 
 test("days that were listed never hold the backfill, however many records fail", async (t) => {
