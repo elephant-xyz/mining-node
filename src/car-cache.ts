@@ -14,9 +14,11 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { zstdCompress } from "node:zlib";
+import { completeCar } from "./car-pieces.ts";
 import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import {
@@ -43,6 +45,9 @@ const SAFE_CID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MS_PER_DAY = 86_400_000;
 const RETIRED_META_FILE = ".retired.json";
 const DEFAULT_TIMEOUT_MS = 60 * 60_000;
+// One record has its document of a few MB.
+const RECORD_TIMEOUT_MS = 2 * 60_000;
+const BUSY_RETRIES = 5;
 const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
 const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * 1024 * 1024;
@@ -60,6 +65,8 @@ export type RequireBaselineOptions = {
   maxBytes?: number;
   minFreeBytes?: number;
   fetch?: typeof fetch;
+  /** Milliseconds before a gateway is asked again. It doubles each time. */
+  retryMs?: number;
 };
 
 function assertSafeCid(cid: string): void {
@@ -528,25 +535,21 @@ async function unpackCar(
   return null;
 }
 
-async function downloadCarFromGateway(
-  carsDir: string,
+async function openCar(
   cid: string,
   gateway: string,
-  tempPath: string,
+  signal: AbortSignal,
   options?: RequireBaselineOptions,
-): Promise<void> {
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
-  const minFreeBytes = options?.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES;
-  const send = options?.fetch ?? fetch;
+) {
   const url = gatewayUrl(gateway, cid);
-
-  const free = await freeDiskBytes(carsDir);
-  if (free < minFreeBytes)
-    throw new Error(`Insufficient disk space for CAR download (${cid})`);
-
-  const signal = AbortSignal.timeout(timeoutMs);
-  const res = await send(url, { signal });
+  const send = () => (options?.fetch ?? fetch)(url, { signal });
+  let res = await send();
+  // Filebase refuses some requests although the ones around them work.
+  for (let retry = 0; res.status === 429 && retry < BUSY_RETRIES; retry++) {
+    await res.body?.cancel().catch(() => {});
+    await sleep((options?.retryMs ?? 1000) * 2 ** retry, undefined, { signal });
+    res = await send();
+  }
   if (res.status !== 200) {
     await res.body?.cancel().catch(() => {});
     throw new Error(
@@ -554,41 +557,95 @@ async function downloadCarFromGateway(
     );
   }
   if (!res.body) throw new Error(`IPFS gateway returned empty body for ${cid}`);
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
   if (Number(res.headers.get("content-length")) > maxBytes) {
     await res.body.cancel().catch(() => {});
     throw new Error(`CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`);
   }
+  return res.body;
+}
 
+/** Returns a check that throws if the file may not grow to this size. */
+function roomFor(
+  carsDir: string,
+  cid: string,
+  options?: RequireBaselineOptions,
+) {
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
+  const minFreeBytes = options?.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES;
+  let checkAt = 0;
+  return async (bytes: number) => {
+    if (bytes > maxBytes)
+      throw new Error(`CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`);
+    if (bytes < checkAt) return;
+    if ((await freeDiskBytes(carsDir)) < minFreeBytes)
+      throw new Error(`Insufficient disk space for CAR download (${cid})`);
+    checkAt = bytes + DISK_RECHECK_BYTES;
+  };
+}
+
+async function downloadCarFromGateway(
+  carsDir: string,
+  cid: string,
+  gateway: string,
+  tempPath: string,
+  options?: RequireBaselineOptions,
+): Promise<void> {
+  const room = roomFor(carsDir, cid, options);
+  await room(0);
+  const signal = AbortSignal.timeout(options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const body = await openCar(cid, gateway, signal, options);
   let written = 0;
-  let nextDiskCheck = DISK_RECHECK_BYTES;
-  const body = res.body;
+  let broken: { error: unknown } | undefined;
   await pipeline(
     async function* () {
-      for await (const chunk of body) {
-        written += chunk.byteLength;
-        if (written > maxBytes)
-          throw new Error(
-            `CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`,
-          );
-        if (free - written < minFreeBytes)
-          throw new Error(
-            `Insufficient disk space while downloading CAR ${cid}`,
-          );
-        if (written >= nextDiskCheck) {
-          if ((await freeDiskBytes(carsDir)) < minFreeBytes)
-            throw new Error(
-              `Insufficient disk space while downloading CAR ${cid}`,
-            );
-          nextDiskCheck = written + DISK_RECHECK_BYTES;
+      try {
+        for await (const chunk of body) {
+          written += chunk.byteLength;
+          await room(written);
+          yield chunk;
         }
-        yield chunk;
+      } catch (error) {
+        // First what arrived goes to the disk: the download can go on from it.
+        broken = { error };
       }
     },
     createWriteStream(tempPath, { flags: "wx" }),
-    { signal },
   );
+  if (broken) throw broken.error;
   if (written === 0)
     throw new Error(`IPFS gateway returned empty CAR for ${cid}`);
+}
+
+/** Fetches what a broken off download lacks. False if it lacks nothing. */
+function completeDownload(
+  carsDir: string,
+  cid: string,
+  gateway: string,
+  tempPath: string,
+  broken: unknown,
+  options?: RequireBaselineOptions,
+): Promise<boolean> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  return completeCar(tempPath, cid, {
+    fetch: (part, kind) =>
+      openCar(
+        part,
+        gateway,
+        AbortSignal.timeout(
+          kind === "record"
+            ? Math.min(RECORD_TIMEOUT_MS, timeoutMs)
+            : timeoutMs,
+        ),
+        options,
+      ),
+    room: roomFor(carsDir, cid, options),
+    retryMs: options?.retryMs,
+    onStart: (bytes) =>
+      console.warn(
+        `The download of ${cid} broke off after ${(bytes / 1e9).toFixed(1)} GB, the rest is fetched in parts: ${errorMessage(broken).slice(0, 200)}`,
+      ),
+  });
 }
 
 /** The verified local copy of a CAR, or null. */
@@ -653,29 +710,51 @@ export async function downloadBaseline(
   const carsDir = await ensureCarsDir(work);
   const destPath = join(carsDir, `${cid}.car`);
   // A configured gateway is used alone. Otherwise each default is tried in
-  // turn. A failed download or a copy that fails validation moves on to the
-  // next one; problems on this machine stop at once.
+  // turn. A download that breaks off goes on in parts. If that fails too, or the
+  // copy fails validation, the next one is tried; problems on this machine stop
+  // at once.
   const gateways = gateway ? [gateway] : DEFAULT_IPFS_GATEWAYS;
   const failures: string[] = [];
   for (const base of gateways) {
     const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
-    try {
+    // Returns why the copy that was fetched cannot be used, if it cannot.
+    const attempt = async (get: () => Promise<void>): Promise<unknown> => {
       try {
-        await downloadCarFromGateway(carsDir, cid, base, tempPath, options);
+        await get();
       } catch (error) {
-        if (gateways.length === 1 || isLocalFailure(error)) throw error;
-        failures.push(new URL(base).host + ": " + errorMessage(error));
-        continue;
+        if (isLocalFailure(error)) throw error;
+        return error;
       }
       try {
         await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
       } catch (error) {
-        if (gateways.length === 1 || !(error instanceof InvalidCar))
-          throw error;
-        failures.push(new URL(base).host + ": " + errorMessage(error));
-        continue;
+        if (!(error instanceof InvalidCar)) throw error;
+        return error;
       }
-      return destPath;
+    };
+    try {
+      const broken = await attempt(() =>
+        downloadCarFromGateway(carsDir, cid, base, tempPath, options),
+      );
+      if (!broken) return destPath;
+      // A gateway can end a broken off answer as if it were whole, so this also
+      // follows a failed validation.
+      const failure = await attempt(async () => {
+        if (
+          !(await completeDownload(
+            carsDir,
+            cid,
+            base,
+            tempPath,
+            broken,
+            options,
+          ))
+        )
+          throw broken;
+      });
+      if (!failure) return destPath;
+      if (gateways.length === 1) throw failure;
+      failures.push(new URL(base).host + ": " + errorMessage(failure));
     } finally {
       await unlink(tempPath).catch(() => {});
     }
