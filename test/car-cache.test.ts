@@ -445,6 +445,7 @@ test("requireBaseline falls back from Filebase to ipfs.io, and reports both when
     };
     const result = await requireBaseline(work, cid, cli, gateway, {
       fetch: send,
+      retryMs: 0,
     }).then(
       (path) => ({ path }),
       (error: Error) => ({ error }),
@@ -475,6 +476,16 @@ test("requireBaseline falls back from Filebase to ipfs.io, and reports both when
   assert.deepEqual(wrong.urls, [filebase, ipfsIo]);
   assert.ok("path" in wrong);
 
+  // A gateway that is busy for a moment is asked again.
+  let busy = 2;
+  const later = await run("fallback-busy", () =>
+    busy-- > 0
+      ? new Response("busy", { status: 429 })
+      : new Response(validBytes, { status: 200 }),
+  );
+  assert.deepEqual(later.urls, [filebase, filebase, filebase]);
+  assert.ok("path" in later);
+
   // Both fail: one error names each gateway, and the issue stays an upload one.
   const both = await run(
     "fallback-none",
@@ -483,7 +494,7 @@ test("requireBaseline falls back from Filebase to ipfs.io, and reports both when
         status: url.startsWith("https://ipfs.filebase.io") ? 504 : 429,
       }),
   );
-  assert.deepEqual(both.urls, [filebase, ipfsIo]);
+  assert.deepEqual(both.urls, [filebase, ...Array(6).fill(ipfsIo)]);
   assert.ok("error" in both);
   assert.match(
     both.error.message,
