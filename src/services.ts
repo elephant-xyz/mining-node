@@ -1034,6 +1034,7 @@ export function services(
   });
   const redo = recordRedo({
     root,
+    artifacts,
     nodeId: initial.nodeId,
     storage: initial.storage,
     archive,

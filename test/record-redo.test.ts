@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -411,6 +411,86 @@ test("a source redo downloads finished records again and then runs all their rea
   ]);
   assert.equal(n.record(finished).fetchedCommit, COMMIT_B);
   assert.equal((await n.status()).remaining, 0);
+});
+
+const REJECTED = { status: "rejected", madeCommit: null } as const;
+
+test("a named rejected record whose ZIP is lost is downloaded again, and only its rejected steps run", async (t) => {
+  const n = await countyOnB(t);
+  // Under B, the active version: a lost ZIP needs no newer scripts.
+  const lost = n.parcel("lost", {
+    commit: COMMIT_B,
+    steps: { tax: { ...REJECTED, reason: "RETRY_EXHAUSTED", attempts: 13 } },
+  });
+  const kept = n.parcel("kept", { commit: COMMIT_B, steps: { tax: REJECTED } });
+  const damaged = n.parcel("damaged", {
+    commit: COMMIT_B,
+    steps: { tax: REJECTED },
+  });
+  const other = n.parcel("other", {
+    commit: COMMIT_B,
+    steps: { tax: REJECTED },
+  });
+  const blocked = n.parcel("blocked", {
+    commit: COMMIT_B,
+    steps: { tax: REJECTED, county: { status: "blocked" } },
+  });
+  const zip = (id: string) => join(n.root, n.record(id).location);
+  for (const id of [lost, other, blocked]) rmSync(zip(id));
+  writeFileSync(zip(damaged), "x");
+  const names = ["lost", "kept", "damaged", "blocked"];
+  const some = { source: "assessor", recordKeys: names.map(recordKey) };
+  const before = n.contents();
+
+  const expected = {
+    records: 1,
+    downloads: 1,
+    withoutInput: 0,
+    unfinished: 0,
+  };
+  assert.deepEqual(await n.preview(some), expected);
+  assert.equal((await n.preview({ source: "assessor" })).records, 0);
+  assert.deepEqual(n.contents(), before);
+
+  const untouched = () =>
+    [kept, damaged, other, blocked].map((id) => [
+      n.record(id),
+      n.step(id, "tax"),
+    ]);
+  const others = untouched();
+  await n.start(some);
+  assert.equal(n.step(lost, "tax").status, "pending");
+  assert.deepEqual(untouched(), others);
+  // As after a crash that lost the answer of the first start.
+  const { records, downloads } = await n.start({ ...some, requestId: "op-2" });
+  assert.deepEqual([records, downloads], [1, 1]);
+
+  assert.deepEqual(await n.download(), ["lost"]);
+  assert.equal(n.record(lost).sha256, sha256("lost from download 1"));
+  assert.deepEqual(await n.run(), ["lost from download 1: tax"]);
+  const step = n.step(lost, "tax");
+  assert.deepEqual([step.status, step.attempts], ["completed", 1]);
+  assert.equal(n.step(lost, "county").updatedAt, 1);
+  assert.deepEqual(
+    n.outputs().map((o) => o.lineage.inputArchiveId),
+    [lost],
+  );
+  assert.equal(n.hasZip(lost), false, "its readers are done");
+  assert.deepEqual(untouched(), others);
+  assert.deepEqual(await n.download(), []);
+});
+
+test("a lost record that is rejected again keeps its new ZIP", async (t) => {
+  const n = await countyOnB(t);
+  const id = n.parcel("one", { steps: { tax: REJECTED } });
+  rmSync(join(n.root, n.record(id).location));
+  await n.start({ source: "assessor", recordKeys: [recordKey("one")] });
+  n.answers.set("one from download 1: tax", ["rejected", "BAD_PAGE"]);
+  assert.deepEqual(await n.download(), ["one"]);
+  assert.deepEqual(await n.run(), ["one from download 1: tax"]);
+  assert.equal(n.step(id, "tax").reason, "BAD_PAGE");
+  assert.equal(n.hasZip(id), true);
+  assert.equal(n.record(id).cleanupPhase, null);
 });
 
 test("a result made from the old download does not end a source redo", async (t) => {
