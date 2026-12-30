@@ -39,6 +39,8 @@ import {
   exportGroupCar,
   type CarBase,
   formatGroupPr,
+  PACKAGE_FIELDS,
+  packagesOf,
   listDir,
   type PublishState,
 } from "./cli-publish.ts";
@@ -1006,16 +1008,27 @@ export function sharedPublisher(deps: {
     return begins;
   }
 
+  /** Such a block has no links, so it is no CAR but a list of packages. */
+  const isRawCid = (cid: string) => cid.startsWith("bafkrei");
+
+  /** The CAR that an Atlas page lists for the group, also one in packages. */
+  const listedCar = (
+    catalog: SharedPublisherCatalog,
+    page: CountyPage | null | undefined,
+    gKey: string,
+  ) => catalog.carOf(page?.groups?.[gKey]?.cid);
+
   /** The Atlas page. The public copy will do only if it lists `cid`. */
   async function atlasPage(
     atlas: AtlasClient,
     { publish, groupKey: gKey }: FencedAssignment,
     path: string,
+    catalog: SharedPublisherCatalog,
     cid: string | undefined,
   ) {
     if (cid) {
       const page = await atlas.page(publish.atlasRepo, path);
-      if (page?.groups?.[gKey]?.cid === cid) return page;
+      if (listedCar(catalog, page, gKey) === cid) return page;
     }
     return atlas.page(publish.atlasRepo, path, true);
   }
@@ -1054,9 +1067,9 @@ export function sharedPublisher(deps: {
     const meta = catalog.readMeta();
     const page =
       prStatus === "merged"
-        ? await atlasPage(atlas, assignment, atlasPath, pendingRef.cid)
+        ? await atlasPage(atlas, assignment, atlasPath, catalog, pendingRef.cid)
         : null;
-    const liveCid = page?.groups?.[gKey]?.cid;
+    const liveCid = listedCar(catalog, page, gKey);
     if (
       prStatus === "merged" &&
       meta.last?.pr === pendingRef.pr &&
@@ -1167,8 +1180,17 @@ export function sharedPublisher(deps: {
         !(
           meta.last &&
           catalog.hasCid(s.last.cid) &&
-          (await atlasPage(liveAtlas(), assignment, atlasPath, meta.last.cid))
-            ?.groups?.[gKey]?.cid === meta.last.cid
+          listedCar(
+            catalog,
+            await atlasPage(
+              liveAtlas(),
+              assignment,
+              atlasPath,
+              catalog,
+              meta.last.cid,
+            ),
+            gKey,
+          ) === meta.last.cid
         )
       )
         throw new Blocked(
@@ -1239,7 +1261,7 @@ export function sharedPublisher(deps: {
         })
       ) {
         const head = await liveAtlas().page(publish.atlasRepo, atlasPath, true);
-        const cid = head?.groups?.[gKey]?.cid;
+        const cid = listedCar(catalog, head, gKey);
         if (cid) keep.add(cid);
       }
 
@@ -1252,7 +1274,7 @@ export function sharedPublisher(deps: {
             !download && (await packedBaseline(work, last.cid, pinned));
           const path = intact
             ? null
-            : download
+            : download && !catalog.packagedAs(last.cid)
               ? await requireBaseline(
                   work,
                   last.cid,
@@ -1268,9 +1290,10 @@ export function sharedPublisher(deps: {
             liveAtlas(),
             assignment,
             atlasPath,
+            catalog,
             last.cid,
           );
-          const listed = head?.groups?.[gKey]?.cid;
+          const listed = listedCar(catalog, head, gKey);
           // An own proposal can have merged since. Its CAR stays as well.
           if (
             !listed ||
@@ -1400,18 +1423,25 @@ export function sharedPublisher(deps: {
         // in conflict, also a group that has nothing new to publish.
         if (atlas.refresh && !assignment.publish.verificationId)
           try {
+            // Atlas knows a CAR that went out as packages by its list.
+            const listedAs =
+              PACKAGE_FIELDS[assignment.groupKey] &&
+              (await openCatalog(
+                expectedProgress(s, { allowClearedPending: true }),
+                async (catalog) => catalog.packagedAs(s.pending!.cid),
+              ));
             await atlas.refresh({
               repo: assignment.publish.atlasRepo,
               url: s.pending!.pr,
               path: atlasPath,
               group: groupKey(assignment.publicationGroup),
-              cid: s.pending!.cid,
+              cid: listedAs ?? s.pending!.cid,
               verify: async (listed) => {
                 const own =
                   !listed ||
                   (await openCatalog(
                     expectedProgress(s, { allowClearedPending: true }),
-                    async (catalog) => catalog.hasCid(listed),
+                    async (catalog) => catalog.hasCid(catalog.carOf(listed)),
                   ));
                 // `allowReplace` also needs its records in the CAR: the next
                 // publish checks that.
@@ -2395,11 +2425,13 @@ export function sharedPublisher(deps: {
             atlas,
             assignment,
             atlasPath,
+            catalog,
             meta.last?.cid,
           );
-          const publishedCid = page?.groups?.[gKey]?.cid;
+          const publishedCid = listedCar(catalog, page, gKey);
           // Other builds can take hours, and the settings can change meanwhile.
           await verifyBeforeSideEffect(assignment, !effectiveDryRun);
+          const { packageByYearGB } = await deps.load();
 
           // If a prior proposal already merged on Atlas, promote its exact
           // snapshot into published before building the next CAR. An open one
@@ -2734,6 +2766,14 @@ export function sharedPublisher(deps: {
               !path && !newest && meta.last
                 ? await rebuildPublished(meta.last)
                 : undefined;
+            // Atlas has the packages, not the CAR they were read from.
+            const own = catalog.packagedAs(startCid);
+            if (!path && !rebuilt && (own || isRawCid(startCid)))
+              throw new Blocked(
+                own
+                  ? `cars/${startCid}.car is missing or damaged. Atlas has it as packages by year, and this node cannot join those. Restore the file from a backup.`
+                  : `Atlas has the ${gKey} group of another publisher as packages by year, and this node cannot join those to build on them. publish.replaceGroups can replace the group (${startCid}) without its records.`,
+              );
             base = rebuilt ?? {
               cid: startCid,
               path:
@@ -2833,14 +2873,21 @@ export function sharedPublisher(deps: {
           const built = await runBuild().catch(clearIfFull);
           const { car, records, delta } = built;
           const exportTables = () =>
-            exportGroupCar({ ...target, car, cid: built.cid }).catch(
-              clearIfFull,
-            );
+            exportGroupCar({
+              ...target,
+              car,
+              cid: built.cid,
+              byYear: packagesOf(
+                gKey,
+                publishedCid !== page?.groups?.[gKey]?.cid,
+                packageByYearGB,
+              ),
+            }).catch(clearIfFull);
           // Tables take time and space, so if the CAR replaces its ZIPs, those
           // are deleted before. After a stop in between, the next run makes the
           // tables from the newest CAR.
           let exported = adopt ? undefined : await exportTables();
-          const cid = exported?.entry.cid ?? built.cid!;
+          const cid = exported?.cid ?? built.cid!;
           // New versions of an output are normal. But if two outputs share a
           // record with different facts, the later one replaces it here too.
           if (delta?.updated && base && base.cid !== publishedCid)
@@ -2928,7 +2975,7 @@ export function sharedPublisher(deps: {
               cliVersion: version,
             };
           exported ??= await exportTables();
-          const { tablesDir, updated, entry } = exported;
+          const { tablesDir, updated, entry, packages } = exported;
           const producers = [...(plan.publications[publicationGroup] ?? [])]
             .sort()
             .map((tid) => `${plan.transforms[tid]?.dataset}/${tid}`)
@@ -2943,13 +2990,15 @@ export function sharedPublisher(deps: {
               ? "verification subset (partial county coverage)"
               : "shared-input outputs",
             entry,
+            packages,
             totalRecords: records ?? summary.totalRecords,
             // Not for a CAR that started from an unpublished one.
             deltaNote:
               delta && (!base || base.rebuilt || base.cid === publishedCid)
                 ? `${delta.added} added, ${delta.updated} updated, ${delta.unchanged + delta.preserved} unchanged`
                 : `${summary.changedCount} added or updated`,
-            previousCid: meta.last?.cid,
+            previousCid:
+              meta.last && (catalog.packagedAs(meta.last.cid) ?? meta.last.cid),
             foreignCid: foreign,
             metaRows: [
               ["config commit", scriptsOf(plan)],
@@ -2967,29 +3016,32 @@ export function sharedPublisher(deps: {
               carRecords: records,
               records: summary.totalRecords,
               snapshotHash: summary.snapshotHash,
-              cid: entry.cid,
+              cid,
               pinCursor,
               cliVersion: version,
             };
 
           if (
             meta.pending
-              ? meta.pending.cid === entry.cid
-              : !foreign && publishedCid === entry.cid
+              ? meta.pending.cid === cid
+              : !foreign && publishedCid === cid
           )
             return {
-              ...(await settle(catalog, entry.cid, summary, records)),
+              ...(await settle(catalog, cid, summary, records)),
               cliVersion: version,
             };
 
+          // Before anything can merge, or the group would look foreign.
+          if (packages) await catalog.insertPackaged(entry.cid, cid);
           return {
             ok: true as const,
             action: "ready-to-upload" as const,
+            packages,
             carRecords: records,
             records: summary.totalRecords,
             changedCount: summary.changedCount,
             snapshotHash: summary.snapshotHash,
-            cid: entry.cid,
+            cid,
             foreign,
             car,
             newest: adopt,
@@ -3003,6 +3055,7 @@ export function sharedPublisher(deps: {
             cliVersion: version,
             reconciled: reconciledMerged,
             expectedAtlasCid: publishedCid,
+            expectedListed: page?.groups?.[gKey]?.cid,
           };
         };
         return openCatalog(expectedProgress(s), (catalog) =>
@@ -3185,6 +3238,17 @@ export function sharedPublisher(deps: {
               car: ready.car,
               tablesDir: ready.tablesDir,
               outDir: join(work, "out"),
+              packages: ready.packages && {
+                field: PACKAGE_FIELDS[gKey]!,
+                roots: Object.fromEntries(
+                  Object.entries(ready.packages).map(([name, { root }]) => [
+                    name,
+                    root,
+                  ]),
+                ),
+                has: (root) => catalog.hasCid(root),
+                sent: (root) => catalog.insertCid(root),
+              },
               beforeUpload: async () => {
                 await verifyBeforeSideEffect(assignment, true, ready.foreign);
                 if (!ready.newest) return;
@@ -3302,7 +3366,10 @@ export function sharedPublisher(deps: {
 
       // The proposal replaces what is there now, so no cached copy will do.
       const current = await atlas.page(publish.atlasRepo, atlasPath, true);
-      if (current?.groups?.[gKey]?.cid !== ready.expectedAtlasCid)
+      if (
+        current?.groups?.[gKey]?.cid !==
+        (ready.expectedListed ?? ready.expectedAtlasCid)
+      )
         throw new Blocked(
           "Atlas baseline changed during upload; rebuild before proposing",
         );

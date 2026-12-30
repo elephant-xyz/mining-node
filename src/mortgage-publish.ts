@@ -1337,7 +1337,16 @@ export function localCliFailure(label: string, report: unknown, limit = 4096) {
   return detail.slice(0, 300);
 }
 
-// A single durable step can upload both files in sequence, plus queue and build time.
+/** The packages of a CAR to upload, by year, and which of them are up already. */
+export type PackageUpload = {
+  field: string;
+  roots: Record<string, string>;
+  has(root: string): boolean;
+  sent(root: string): Promise<void>;
+};
+
+// A single durable step can upload both files in sequence, plus queue and build
+// time. If many packages take longer, the next attempt goes on after the last.
 export const publishTimeouts = {
   inactivityTimeout: { hours: 14 },
   abortTimeout: { hours: 2 },
@@ -1354,6 +1363,8 @@ export async function uploadGroupArtifacts({
   tablesDir: string;
   outDir: string;
   beforeUpload?: () => Promise<void>;
+  /** Uploads these packages of the CAR instead of all of it. */
+  packages?: PackageUpload;
   limitUpload?: LimitUpload;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -1362,10 +1373,24 @@ export async function uploadGroupArtifacts({
   // The target comes from the node's environment: the node's own Kubo at
   // IPFS_API (default http://127.0.0.1:5001), or a hosted service with
   // IPFS_API and IPFS_API_TOKEN or FILEBASE_*.
-  for (const [kind, file] of [
-    ["car", o.car],
-    ["tables", o.tablesDir],
-  ]) {
+  const { packages } = o;
+  const uploads: {
+    kind: string;
+    file: string;
+    options?: string[];
+    root?: string;
+  }[] = packages
+    ? Object.entries(packages.roots).map(([name, root]) => ({
+        kind: "package-" + name,
+        file: o.car,
+        options: ["--by-year", packages.field, "--package", name],
+        root,
+      }))
+    : [{ kind: "car", file: o.car }];
+  uploads.push({ kind: "tables", file: o.tablesDir });
+  for (const { kind, file, options = [], root } of uploads) {
+    // A year without changes, or one that went up before a failure.
+    if (root && packages?.has(root)) continue;
     await o.beforeUpload?.();
     const label = `${o.context}: upload ${kind}`;
     const res = await o
@@ -1373,6 +1398,7 @@ export async function uploadGroupArtifacts({
         [
           "upload",
           file,
+          ...options,
           "--output-json",
           join(o.outDir, `upload-${kind}.json`),
         ],
@@ -1387,5 +1413,11 @@ export async function uploadGroupArtifacts({
         `upload of the ${kind} failed: ` +
           localCliFailure(label, res.report, 16384),
       );
+    if (root) {
+      const sent = (res.report as { root?: string } | null)?.root;
+      if (sent !== root)
+        throw Error(`upload of the ${kind} sent ${sent}, not ${root}`);
+      await packages!.sent(root);
+    }
   }
 }

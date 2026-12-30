@@ -698,6 +698,12 @@ export const schema = z.strictObject({
     .describe(
       "New records in GB that one build adds to a file. More of them go in with several builds, one after the other. The default is half of the free space above the reserve, false means all at once",
     ),
+  packageByYearGB: z
+    .union([z.literal(false), z.number().positive()])
+    .optional()
+    .describe(
+      "A mortgage file of more GB than this is uploaded as one package per recording year. The default is 90, false means always one file",
+    ),
   proxies: z
     .record(slug, proxy)
     .optional()
