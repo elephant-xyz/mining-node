@@ -40,7 +40,6 @@ import {
   type CarBase,
   formatGroupPr,
   PACKAGE_FIELDS,
-  packagesOf,
   listDir,
   type PublishState,
 } from "./cli-publish.ts";
@@ -2537,7 +2536,6 @@ export function sharedPublisher(deps: {
           const publishedCid = listedCar(catalog, page, gKey);
           // Other builds can take hours, and the settings can change meanwhile.
           await verifyBeforeSideEffect(assignment, !effectiveDryRun);
-          const { packageByYearGB } = await deps.load();
 
           // If a prior proposal already merged on Atlas, promote its exact
           // snapshot into published before building the next CAR. An open one
@@ -2983,11 +2981,7 @@ export function sharedPublisher(deps: {
               ...target,
               car,
               cid: built.cid,
-              byYear: packagesOf(
-                gKey,
-                publishedCid !== page?.groups?.[gKey]?.cid,
-                packageByYearGB,
-              ),
+              byYear: PACKAGE_FIELDS[gKey],
             }).catch(clearIfFull);
           // Tables take time and space, so if the CAR replaces its ZIPs, those
           // are deleted before. After a stop in between, the next run makes the

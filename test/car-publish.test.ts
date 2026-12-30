@@ -2964,10 +2964,9 @@ test("another publisher's group on Atlas is not overwritten by a newest CAR with
 
 const PAGE = "counties/AZ/pinal.json";
 
-/** A Mortgage group whose CAR is split from 20 bytes on. */
+/** A Mortgage group, which goes out by year. */
 async function mortgages(t: TestContext) {
   const p = await makePublisher(t, false, "Mortgage");
-  Object.assign(p.cfg, { packageByYearGB: 20e-9 });
   const { run, atlas } = p;
   const listed = () => atlas.pages.get(PAGE)!.groups.mortgage;
   const publish = async () => {
@@ -2988,17 +2987,13 @@ async function mortgages(t: TestContext) {
 const sentYears = (uploads: string[]) =>
   uploads.map((file) => (file.endsWith("/tables") ? "tables" : file));
 
-test("a large mortgage CAR goes out by year, and later only the years that changed", async (t) => {
-  const { seed, publish, merge, listed, uploads, atlas, run, dir } =
+test("a mortgage CAR goes out by year, and later only the years that changed", async (t) => {
+  const { cfg, seed, publish, merge, listed, uploads, atlas, run, dir } =
     await mortgages(t);
+  // The setting that once turned this off no longer does.
+  Object.assign(cfg, { packageByYearGB: false });
   await seed("1", "2025-1=a");
   await seed("2", "2026-2=b");
-  const whole = await publish();
-  // Up to the limit nothing changes.
-  assert.match(uploads[0], /pinal-mortgage\.car$/);
-  await merge(whole.pending!.pr);
-  assert.equal(listed().cid, whole.pending!.cid);
-
   await seed("3", "2026-3=three");
   const split = await publish();
   assert.deepEqual(sentYears(uploads), ["2025", "2026", "tables"]);
@@ -3040,13 +3035,12 @@ test("an upload that fails between two years goes on with the rest", async (t) =
   assert.deepEqual(sentYears(uploads), ["2026", "tables"]);
 });
 
-test("a group stays split below the limit, and without its CAR it waits for a backup", async (t) => {
+test("a mortgage group without its CAR waits for a backup", async (t) => {
   const p = await mortgages(t);
-  const { seed, run, publish, merge, listed, dir, cfg } = p;
+  const { seed, run, publish, merge, listed, dir } = p;
   await seed("1", "2025-1=one");
   await seed("2", "2026-2=two");
   await merge((await publish()).pending!.pr);
-  Object.assign(cfg, { packageByYearGB: false });
   await seed("3", "2026-3=three");
   const { last } = await merge((await publish()).pending!.pr);
   assert.match(listed().cid, /^bafkrei/);
@@ -3365,32 +3359,25 @@ test("another publisher's packages are replaced only by name", async (t) => {
   assert.equal(atlas.proposals.at(-1)!.replaces, "bafkreiother");
 });
 
-test("an elephant-cli from before packages publishes one CAR, but not over packages", async (t) => {
-  const root = await tmpRoot(t, "old-cli-");
-  const { cli } = fakePublishCli(pinalPlanReport());
-  const car = join(root, "pinal-mortgage.car");
-  await writeFile(car, "2025-1=one,2026-2=two");
-  const old: Cli = async (args) => {
-    if (args.includes("--by-year"))
-      throw Error("error: unexpected argument '--by-year' found");
-    return cli(args);
-  };
-  const run = (byYear: { field: string; overBytes?: number }) =>
-    exportGroupCar({
-      cli: old,
-      outDir: root,
-      state: "AZ",
-      county: "pinal",
-      fips: "04021",
-      groupKey: "mortgage",
-      page: null,
-      car,
-      byYear,
-    });
-  const field = "recording_date";
-  const { entry, cid } = await run({ field, overBytes: 1 });
-  assert.equal(entry.cid, cid);
-  await assert.rejects(run({ field }), /unexpected argument/);
+test("a mortgage CAR that Atlas has as one file goes out by year with its next change", async (t) => {
+  const { seed, publish, merge, listed, atlas, uploads, dir } =
+    await mortgages(t);
+  await seed("1", "2024-1=one");
+  await seed("2", "2025-2=two");
+  const { last } = await merge((await publish()).pending!.pr);
+  // What a node from before this published: the CAR itself, and no package.
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  db.prepare("DELETE FROM cids WHERE cid <> ?").run(last!.cid);
+  db.close();
+  atlas.pages.get(PAGE)!.groups.mortgage.cid = last!.cid;
+  await seed("3", "2026-3=three");
+  const { pending } = await publish();
+  assert.deepEqual(sentYears(uploads), ["2024", "2025", "2026", "tables"]);
+  await merge(pending!.pr);
+  assert.equal(
+    listed().cid,
+    fakeList(fakePackages("2024-1=one,2025-2=two,2026-3=three")),
+  );
 });
 
 test("two published records with one key fail with a message and delete nothing", async (t) => {
