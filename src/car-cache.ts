@@ -2,7 +2,6 @@
 // All exported operations must run under the caller's publisher lock.
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
 import {
   link,
   lstat,
@@ -18,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { zstdCompress } from "node:zlib";
 import { carFormatError } from "./cli-serve.ts";
+import { completeCar, NotACar } from "./complete-car.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import {
   cachedCid,
@@ -46,6 +46,9 @@ const DEFAULT_TIMEOUT_MS = 60 * 60_000;
 const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
 const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
 const DISK_RECHECK_BYTES = 16 * 1024 * 1024;
+// A download that was cut off, for the next attempt, unless none came in a week.
+const PARTIAL_RE = /^\.partial-.+\.car$/;
+const PARTIAL_MAX_AGE_MS = 7 * MS_PER_DAY;
 
 // Atlas CARs are pinned on Filebase, whose public gateway serves them as CARs.
 // ipfs.io often answers scripts with 429 or 5xx, so it is only the fallback.
@@ -59,6 +62,8 @@ export type RequireBaselineOptions = {
   timeoutMs?: number;
   maxBytes?: number;
   minFreeBytes?: number;
+  /** The pause when a gateway asks for fewer requests. */
+  waitMs?: number;
   fetch?: typeof fetch;
 };
 
@@ -559,6 +564,8 @@ async function downloadCarFromGateway(
     throw new Error(`CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`);
   }
 
+  // Opened first: a body that fails at once would otherwise leave an empty file.
+  const file = await open(tempPath, "wx");
   let written = 0;
   let nextDiskCheck = DISK_RECHECK_BYTES;
   const body = res.body;
@@ -584,11 +591,47 @@ async function downloadCarFromGateway(
         yield chunk;
       }
     },
-    createWriteStream(tempPath, { flags: "wx" }),
+    file.createWriteStream(),
     { signal },
   );
   if (written === 0)
     throw new Error(`IPFS gateway returned empty CAR for ${cid}`);
+}
+
+async function completeDownload(
+  carsDir: string,
+  cid: string,
+  gateway: string,
+  path: string,
+  options: RequireBaselineOptions = {},
+) {
+  const send = options.fetch ?? fetch;
+  const minFreeBytes = options.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  let size = (await lstat(path)).size;
+  let nextDiskCheck = size;
+  return completeCar(
+    path,
+    cid,
+    (part, signal) => send(gatewayUrl(gateway, part), { signal }),
+    {
+      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      waitMs: options.waitMs,
+      room: async (bytes) => {
+        size += bytes;
+        if (size > maxBytes)
+          throw new Error(
+            `CAR ${cid} exceeds max size limit (>${maxBytes} bytes)`,
+          );
+        if (size < nextDiskCheck) return;
+        nextDiskCheck = size + DISK_RECHECK_BYTES;
+        if ((await freeDiskBytes(carsDir)) < minFreeBytes)
+          throw new Error(
+            `Insufficient disk space while completing CAR ${cid}`,
+          );
+      },
+    },
+  );
 }
 
 /** The verified local copy of a CAR, or null. */
@@ -656,29 +699,59 @@ export async function downloadBaseline(
   // turn. A failed download or a copy that fails validation moves on to the
   // next one; problems on this machine stop at once.
   const gateways = gateway ? [gateway] : DEFAULT_IPFS_GATEWAYS;
+  const partialPath = join(carsDir, `.partial-${cid}.car`);
+  const commit = (path: string) =>
+    commitValidatedCar(carsDir, path, destPath, cid, cli).catch((error) => {
+      if (error instanceof InvalidCar) return error;
+      throw error;
+    });
   const failures: string[] = [];
   for (const base of gateways) {
     const tempPath = join(carsDir, `.download-${randomUUID()}.car`);
+    let failure: unknown;
     try {
-      try {
-        await downloadCarFromGateway(carsDir, cid, base, tempPath, options);
-      } catch (error) {
-        if (gateways.length === 1 || isLocalFailure(error)) throw error;
-        failures.push(new URL(base).host + ": " + errorMessage(error));
-        continue;
+      if (!(await lstatOrNull(partialPath))?.isFile()) {
+        try {
+          await downloadCarFromGateway(carsDir, cid, base, tempPath, options);
+        } catch (error) {
+          failure = error;
+        }
+        failure ??= await commit(tempPath);
+        if (!failure) return destPath;
+        if (!isHopeless(failure) && (await lstatOrNull(tempPath))?.size)
+          await rename(tempPath, partialPath);
       }
-      try {
-        await commitValidatedCar(carsDir, tempPath, destPath, cid, cli);
-      } catch (error) {
-        if (gateways.length === 1 || !(error instanceof InvalidCar))
-          throw error;
-        failures.push(new URL(base).host + ": " + errorMessage(error));
-        continue;
-      }
-      return destPath;
     } finally {
       await unlink(tempPath).catch(() => {});
     }
+    // A gateway can cut a large CAR off. What it sent is good, and it serves the
+    // rest in parts. An attempt that fails leaves its file to the next one.
+    if (await lstatOrNull(partialPath)) {
+      let asked = 0;
+      let keep = true;
+      try {
+        try {
+          asked = await completeDownload(
+            carsDir,
+            cid,
+            base,
+            partialPath,
+            options,
+          );
+          keep = false;
+        } catch (error) {
+          keep = !(error instanceof NotACar || isHopeless(error));
+          if (!(error instanceof NotACar)) failure = error;
+        }
+        // If nothing was missing, this is what just failed the check.
+        if (!keep && (asked || !failure)) failure = await commit(partialPath);
+      } finally {
+        if (!keep) await unlink(partialPath).catch(() => {});
+      }
+      if (!failure) return destPath;
+    }
+    if (gateways.length === 1 || isLocalFailure(failure)) throw failure;
+    failures.push(new URL(base).host + ": " + errorMessage(failure));
   }
   throw new Error(
     `IPFS gateway GET /ipfs/${cid} failed on every gateway: ` +
@@ -691,6 +764,9 @@ const errorMessage = (error: unknown) =>
 // Another gateway cannot help when this machine is out of disk space.
 const isLocalFailure = (error: unknown) =>
   /Insufficient disk space/.test(errorMessage(error));
+// More of the same CAR cannot help either.
+const isHopeless = (error: unknown) =>
+  isLocalFailure(error) || /exceeds max size/.test(errorMessage(error));
 
 export async function pruneCars(
   work: string,
@@ -729,6 +805,14 @@ export async function pruneCars(
 
   for (const name of await readdir(carsDir)) {
     const filePath = join(carsDir, name);
+    if (PARTIAL_RE.test(name)) {
+      const file = await lstatOrNull(filePath);
+      if (!file?.isFile() || now - file.mtimeMs < PARTIAL_MAX_AGE_MS) continue;
+      if (mayDelete && !(await mayDelete())) return;
+      mayDelete = undefined;
+      await unlink(filePath).catch(ignoreEnoent);
+      continue;
+    }
     const cid = cachedCid(name);
     if (!cid || !SAFE_CID.test(cid)) continue;
     if (!(await lstatOrNull(filePath))?.isFile()) continue;
