@@ -12,10 +12,16 @@ import {
   isNull,
   lte,
   notInArray,
+  or,
   sql,
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
+import {
+  ArtifactIntegrityError,
+  MissingArtifact,
+  type ArtifactStore,
+} from "./artifact-store.ts";
 import { CATCH_UP_RUN, oneOf, updateCatchUp, type Tx } from "./catch-up.ts";
 import {
   countyMigrated,
@@ -35,6 +41,7 @@ import {
   sourceConsumersFromPlan,
   transformConsumerId,
 } from "./input-state.ts";
+import { archiveRef } from "./input-cleanup.ts";
 import { groupKey } from "./mortgage-publish.ts";
 import {
   inactive,
@@ -50,6 +57,14 @@ type RedoRow = typeof redos.$inferSelect;
 
 /** Not redone yet, and no longer once the redo is stopped. */
 const OPEN: RedoRow["status"][] = ["pending", "ready", "failed", "blocked"];
+
+/** A step in one of these may still use the input ZIP, or waits for a fix. */
+const UNDECIDED: (typeof steps.$inferSelect)["status"][] = [
+  "ready",
+  "running",
+  "failed",
+  "blocked",
+];
 
 const isRedo = (redo: Pick<RedoRow, "archiveId" | "consumerId">) =>
   and(
@@ -159,7 +174,7 @@ const isSuperseded = (record: string, consumerId: SQL) =>
 type Picked = {
   archiveId: string;
   consumerId: string;
-  state: "ready" | "pending" | "withoutInput" | "unfinished";
+  state: "ready" | "pending" | "lost" | "withoutInput" | "unfinished";
 };
 
 function checkRecordKeys(
@@ -182,6 +197,96 @@ function checkRecordKeys(
 }
 
 /**
+ * Named records that a transform rejected and whose input ZIP is gone although
+ * nothing cleaned it up. No transform can ever read them, so a source redo
+ * downloads them again under any config version. One that already waits for its
+ * new ZIP still counts, so that repeating the start gives the same answer.
+ */
+async function lostInputs(
+  db: CountyDb,
+  artifacts: ArtifactStore,
+  { configCommit }: CountyPlan,
+  { source, recordKeys }: RedoRequest,
+) {
+  if (source === undefined || !recordKeys) return [];
+  const has = (status: SQL) =>
+    sql`EXISTS (SELECT 1 FROM ${steps}
+      WHERE ${steps.archiveId} = ${records.archiveId} AND ${status})`;
+  const candidates = db
+    .select()
+    .from(records)
+    .where(
+      and(
+        eq(records.sourceId, source),
+        eq(records.configCommit, configCommit),
+        oneOf(records.recordKey, recordKeys),
+        eq(records.kind, "source"),
+        isNotNull(records.row),
+        sql`NOT ${has(inArray(steps.status, UNDECIDED))}`,
+        or(
+          and(isNull(records.cleanupPhase), has(eq(steps.status, "rejected"))),
+          and(
+            eq(records.cleanupPhase, "deleted"),
+            eq(records.cleanupAlreadyMissing, true),
+            has(eq(steps.status, "pending")),
+          ),
+        ),
+      ),
+    )
+    .all();
+  const lost: string[] = [];
+  for (const record of candidates) {
+    const isLost =
+      record.cleanupPhase === "deleted" ||
+      (await artifacts.pathOf(archiveRef(record)).then(
+        () => false,
+        (e) => {
+          if (e instanceof MissingArtifact) return true;
+          // A damaged ZIP is still there to be looked at.
+          if (e instanceof ArtifactIntegrityError) return false;
+          throw e;
+        },
+      ));
+    if (isLost) lost.push(record.archiveId);
+  }
+  return lost;
+}
+
+/** Lets the rejected steps of lost inputs wait for a new download. */
+function awaitNewInput(tx: Tx, lost: Picked[], now: number) {
+  const ids = lost.map(({ archiveId }) => archiveId);
+  tx.update(steps)
+    .set({
+      status: "pending",
+      attempts: 0,
+      unknownAttempts: null,
+      reason: null,
+      lastError: null,
+      retryAttempt: null,
+      nextRetryAt: null,
+      completedAt: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        sql`(${steps.archiveId}, ${steps.consumerId}) IN (
+          SELECT value ->> 'archiveId', value ->> 'consumerId'
+          FROM json_each(${JSON.stringify(lost)}))`,
+        eq(steps.status, "rejected"),
+      ),
+    )
+    .run();
+  tx.update(records)
+    .set({
+      cleanupPhase: "deleted",
+      cleanupAlreadyMissing: true,
+      cleanupUpdatedAt: now,
+    })
+    .where(and(oneOf(records.archiveId, ids), isNull(records.cleanupPhase)))
+    .run();
+}
+
+/**
  * Finished work made under another config version, page by page. The preview
  * and the redo both read it, so their numbers cannot differ. `use` runs in the
  * transaction that reads the page: records are stored in another thread.
@@ -191,6 +296,7 @@ async function eachPicked(
   plan: CountyPlan,
   target: Target,
   recordKeys: string[] | undefined,
+  lost: string[],
   behavior: "deferred" | "immediate",
   use: (page: Picked[], tx: Tx) => void,
 ) {
@@ -205,13 +311,17 @@ async function eachPicked(
     ? sql`WHEN EXISTS (SELECT 1 FROM steps o WHERE o.archive_id = r.archive_id
         AND o.status NOT IN ('completed', 'skipped')) THEN 'unfinished'`
     : sql`WHEN r.cleanup_phase IS NULL THEN 'ready'`;
+  // Read again here: the record may have changed since its file was looked for.
+  const isLost = sql`(${oneOf(sql`r.archive_id`, lost)}
+    AND NOT EXISTS (SELECT 1 FROM steps o WHERE o.archive_id = r.archive_id
+      AND ${inArray(sql`o.status`, UNDECIDED)}))`;
   const last =
     db.get<{ id: number | null }>(sql`SELECT max(rowid) AS id FROM records`)
       ?.id ?? 0;
   for (let from = 0; from < last; from += PAGE) {
     const page = sql`
       SELECT r.archive_id AS archiveId, s.consumer_id AS consumerId,
-        CASE ${unfinished}
+        CASE WHEN ${isLost} THEN 'lost' ${unfinished}
           WHEN r.kind = 'source' AND r.row IS NOT NULL THEN 'pending'
           ELSE 'withoutInput' END AS state
       FROM records r JOIN steps s ON s.archive_id = r.archive_id
@@ -219,7 +329,8 @@ async function eachPicked(
         AND +r.config_commit = ${configCommit} AND +${target.records}
         AND ${inArray(sql`s.consumer_id`, target.consumerIds)}
         ${recordKeys ? sql`AND ${oneOf(sql`r.record_key`, recordKeys)}` : sql``}
-        AND ${old} AND NOT ${isSuperseded("r", sql`s.consumer_id`)}`;
+        AND CASE WHEN ${isLost} THEN s.status IN ('rejected', 'pending') ELSE ${old} END
+        AND NOT ${isSuperseded("r", sql`s.consumer_id`)}`;
     db.transaction((tx) => use(tx.all<Picked>(page), tx), { behavior });
     await breathe();
   }
@@ -234,7 +345,7 @@ function tally(counts: RedoPreview, page: Picked[]) {
     if (state === "withoutInput" || state === "unfinished") counts[state]++;
     else {
       counts.records++;
-      if (state === "pending") counts.downloads++;
+      if (state !== "ready") counts.downloads++;
     }
   }
 }
@@ -246,10 +357,16 @@ const nothing = (): RedoPreview => ({
   unfinished: 0,
 });
 
-async function preview(db: CountyDb, plan: CountyPlan, q: RedoRequest) {
+async function preview(
+  db: CountyDb,
+  artifacts: ArtifactStore,
+  plan: CountyPlan,
+  q: RedoRequest,
+) {
   const counts = nothing();
   const target = findTarget(plan, q);
-  await eachPicked(db, plan, target, q.recordKeys, "deferred", (page) =>
+  const lost = await lostInputs(db, artifacts, plan, q);
+  await eachPicked(db, plan, target, q.recordKeys, lost, "deferred", (page) =>
     tally(counts, page),
   );
   return counts;
@@ -285,6 +402,7 @@ function checkVersion(db: CountyDb | Tx, plan: CountyPlan) {
 /** Queues the picked records. Safe to repeat: what is redone is not picked. */
 async function startRedo(
   db: CountyDb,
+  artifacts: ArtifactStore,
   plan: CountyPlan,
   q: RedoRequest,
   now: number,
@@ -293,6 +411,16 @@ async function startRedo(
   const target = findTarget(plan, q);
   const queue = (page: Picked[], tx: Tx) => {
     tally(counts, page);
+    const lost = page.filter(({ state }) => state === "lost");
+    if (lost.length) {
+      checkVersion(tx, plan);
+      awaitNewInput(tx, lost, now);
+      updateCatchUp(
+        tx,
+        plan.configCommit,
+        lost.map(({ archiveId }) => archiveId),
+      );
+    }
     const queued = page.filter(
       ({ state }) => state === "ready" || state === "pending",
     );
@@ -310,7 +438,8 @@ async function startRedo(
     if (target.redownload) releaseInputs(tx, ids, now);
     updateCatchUp(tx, plan.configCommit, ids);
   };
-  await eachPicked(db, plan, target, q.recordKeys, "immediate", queue);
+  const lost = await lostInputs(db, artifacts, plan, q);
+  await eachPicked(db, plan, target, q.recordKeys, lost, "immediate", queue);
   return counts;
 }
 
@@ -546,6 +675,7 @@ export function storeRedo(
 
 type Deps = LiveConfigDeps & {
   root: string;
+  artifacts: ArtifactStore;
   countyDb: (fips: string) => CountyDb;
   readPinnedPlan: (
     ctx: r.ObjectSharedContext,
@@ -666,13 +796,17 @@ export function recordRedo(deps: Deps) {
         ): Promise<RedoPreview> => {
           const { request, plan, db } = await admit(ctx, input);
           return ctx.run("preview", () =>
-            inVersion(db, plan, () => preview(db, plan, request)),
+            inVersion(db, plan, () =>
+              preview(db, deps.artifacts, plan, request),
+            ),
           );
         },
       ),
       start: r.handlers.object.exclusive(
         (ctx: r.ObjectContext, input: RedoRequest): Promise<RedoResult> =>
-          once(ctx, "start", input, startRedo),
+          once(ctx, "start", input, (db, plan, q, now) =>
+            startRedo(db, deps.artifacts, plan, q, now),
+          ),
       ),
       stop: r.handlers.object.exclusive(
         (ctx: r.ObjectContext, input: RedoRequest): Promise<RedoStopResult> =>

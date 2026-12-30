@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -357,5 +358,62 @@ test(
         .every((step) => step.status === "completed"),
     );
     assert.equal(n.db.$count(publications).sync(), 11 + 1 + 18);
+  },
+);
+
+test(
+  "on real Restate, a rejected record whose ZIP is lost is downloaded again and published",
+  { skip: !restateBin, timeout: 400_000 },
+  async (t) => {
+    const n = await pinalNode(t, ["P1", "P2", "P3"]);
+    await n.write("rejected", ["tax P2 download 1", "tax P3 download 1"]);
+    n.start();
+    const rejected = () =>
+      n.db.select().from(steps).where(eq(steps.status, "rejected")).all();
+    await until("the first work", () => rejected().length === 2);
+    await until(
+      "the rest of it",
+      () => n.db.$count(steps, eq(steps.status, "completed")).sync() === 7,
+    );
+    assert.deepEqual(await n.publish(), taxOf({ P1: 1 }));
+
+    const record = (parcel: string) =>
+      n.db
+        .select()
+        .from(records)
+        .where(eq(records.recordKey, keyOf(parcel)))
+        .get()!;
+    await rm(join(n.root, record("P2").location));
+    const kept = record("P3");
+    const redo = <T>(handler: string) =>
+      n.post<T>("RecordRedo/04021/" + handler, {
+        requestId: "op-1",
+        county: "pinal",
+        owner: "studio",
+        generation: 1,
+        configCommit: COMMIT_A,
+        source: "assessor",
+        recordKeys: [keyOf("P2"), keyOf("P3")],
+      });
+    const { requestId, duplicate, ...started } =
+      await redo<RedoResult>("start");
+    assert.deepEqual([requestId, duplicate], ["op-1", false]);
+    assert.deepEqual(started, {
+      records: 1,
+      downloads: 1,
+      withoutInput: 0,
+      unfinished: 0,
+    });
+
+    await until("the lost record", () => rejected().length === 1);
+    await until("its tax output", () => n.outputs("Tax").length === 2);
+    assert.deepEqual(await n.publish(), taxOf({ P1: 1, P2: 2 }));
+    assert.deepEqual(record("P3"), kept);
+    assert.deepEqual((await n.calls("fetch")).sort(), [
+      "fetch P1",
+      "fetch P2",
+      "fetch P2",
+      "fetch P3",
+    ]);
   },
 );
