@@ -117,6 +117,7 @@ import {
   outputsOf,
   positions,
   readOutputs,
+  repeatedDocuments,
 } from "./publication-list.ts";
 import {
   keepDamaged,
@@ -2936,6 +2937,7 @@ export function sharedPublisher(deps: {
                   (await deps.load()).buildInputGB,
                 ),
                 mode,
+                await repeatedDocuments(listDb(), publicationGroup),
               );
             const list = join(out, "inputs.tsv");
             await listZips(list, mode);

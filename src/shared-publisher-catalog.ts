@@ -877,14 +877,17 @@ export class SharedPublisherCatalog {
    * The outputs that do not fit into `bytes`. Those that came first go in first,
    * so a later one replaces an earlier one, as between two builds. The order of
    * adopted records is not known, so all of them go in at once. One input
-   * always fits.
+   * always fits. Of the outputs of one document, by work id in `documents`, a
+   * build takes only the first: the CLI refuses two that differ, but the next
+   * build replaces the older one.
    */
   async worksBeyond(
     bytes: number,
     mode: "changes" | "effective",
+    documents: ReadonlyMap<string, string> = new Map(),
   ): Promise<ReadonlySet<string>> {
     const beyond = new Set<string>();
-    if (bytes === Infinity) return beyond;
+    if (bytes === Infinity && !documents.size) return beyond;
     const { slot, legacy } = this.inputsOf(mode);
     let taken = this.db
       .prepare(
@@ -903,7 +906,14 @@ export class SharedPublisherCatalog {
         works.push(...rows);
       },
     );
+    const seen = new Set<string>();
     for (const work of works.sort((a, b) => a.age - b.age)) {
+      const document = documents.get(work.id);
+      if (document !== undefined && seen.has(document)) {
+        beyond.add(work.id);
+        continue;
+      }
+      if (document !== undefined) seen.add(document);
       if (taken && taken + work.bytes > bytes) beyond.add(work.id);
       taken += work.bytes;
     }
