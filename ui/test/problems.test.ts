@@ -411,6 +411,7 @@ const group = (o: Partial<PublishGroup>): PublishGroup => ({
   detail: null,
   since: null,
   progress: null,
+  speed: null,
   position: null,
   newRecords: 0,
   published: 0,

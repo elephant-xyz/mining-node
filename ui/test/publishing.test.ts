@@ -19,11 +19,11 @@ import {
   filesOf,
   groupsOf,
   parseCommands,
-  parseSent,
   slotsOf,
   type Files,
   type Known,
 } from "../server/collect/publishing/phase.ts";
+import { parseLooks, Upload } from "../server/collect/publishing/sent.ts";
 import { linesOf } from "../server/collect/publishing/lines.ts";
 import { HOUR, MINUTE, openHistory, type Finished } from "../server/history.ts";
 
@@ -231,17 +231,14 @@ test("tells the parts of a build and an upload apart", () => {
       "28615 /x/.elephant-cli/2.19.0-ab --json upload data/publish-shared/06071/county/out/tables --output-json y",
     ].join("\n"),
   );
-  assert.equal(
-    parseSent(",bytes_out,\n2.18.0-ab.28614,395920479,\n"),
-    395920479,
-  );
   const list = { from: 0, to: 0 };
   const see = (
     steps: ReturnType<typeof journal>,
     changes: Partial<Files> = {},
     command = commands.get("none") ?? null,
-    sent: number | null = null,
+    bytes: number | null = null,
   ) => {
+    const sent = { bytes, speed: null };
     const d = doing(steps, T, { ...files, ...changes }, command, sent, list)!;
     return [
       d.phase,
@@ -323,6 +320,58 @@ test("tells the parts of a build and an upload apart", () => {
   );
 });
 
+test("counts an upload over many connections", () => {
+  // As nettop prints it: the total of a process has no closed connections.
+  const look = (first: Record<string, number>, second = 5) =>
+    [
+      ",bytes_out,",
+      "2.28.0-7f87ac7c.32119,1,",
+      ...Object.entries(first).map(
+        ([port, n]) => `tcp4 10.0.0.2:${port}<->192.0.2.1:443,${n},`,
+      ),
+      "2.28.0-7f87ac7c.32489,1,",
+      `tcp4 10.0.0.2:9<->192.0.2.1:443,${second},`,
+      "",
+    ].join("\n");
+  const rounds = [
+    look({ 1: 10, 2: 20 }) + look({ 1: 60, 2: 64 }),
+    // Port 2 is closed and 3 is new; then 1 begins again on the same port.
+    look({ 1: 64, 3: 8 }) + look({ 1: 2, 3: 30 }, 25),
+  ].map(parseLooks);
+  assert.deepEqual(
+    rounds.map((r) => r.length),
+    [2, 2],
+  );
+  const see = (pid: number, whole: boolean) => {
+    const upload = new Upload(whole);
+    return rounds.map((looks, i) => {
+      for (const l of looks) upload.add(l.get(pid)!);
+      upload.mark(T + i * 6000);
+      return upload.sent;
+    });
+  };
+  assert.deepEqual(see(32119, true), [
+    { bytes: 124, speed: null },
+    { bytes: 160, speed: 6 },
+  ]);
+  // Its start was not seen, so only its speed is known.
+  assert.deepEqual(see(32489, false), [
+    { bytes: null, speed: null },
+    { bytes: null, speed: 20 / 6 },
+  ]);
+  const old = new Upload(true);
+  for (const [minute, bytes] of [0, 600, 660, 780].entries()) {
+    old.add(new Map([["a", bytes]]));
+    old.mark(T + minute * MINUTE);
+  }
+  assert.deepEqual(old.sent, { bytes: 780, speed: 2 });
+  // A look that misses a connection does not make it count twice.
+  old.add(new Map());
+  old.add(new Map([["a", 790]]));
+  assert.equal(old.sent.bytes, 790);
+  assert.deepEqual(parseLooks(""), []);
+});
+
 test("reads both kinds of schedules", () => {
   const iso = ({ last, next }: ReturnType<typeof slotsOf>) =>
     [last, next].map((t) => t && new Date(t).toISOString());
@@ -386,6 +435,7 @@ test("orders the queue and trusts GitHub about merges", () => {
         detail: "Hashing 7 records",
         since: T,
         progress: null,
+        speed: null,
         lane: null,
       },
     }),
@@ -396,6 +446,7 @@ test("orders the queue and trusts GitHub about merges", () => {
         detail: "Built, removing old files",
         since: T,
         progress: null,
+        speed: null,
         lane: null,
       },
     }),
