@@ -50,6 +50,17 @@ function base32(bytes: Buffer): string {
     : text;
 }
 
+/** Whether these bytes are the block with this CID. */
+export function isBlock(cid: string, data: Buffer): boolean {
+  const digest = createHash("sha256").update(data).digest();
+  return [[RAW], [DAG_PB], [(DAG_JSON & 0x7f) | 0x80, DAG_JSON >> 7]].some(
+    (codec) =>
+      base32(
+        Buffer.concat([Buffer.from([1, ...codec, SHA2_256, 32]), digest]),
+      ) === cid,
+  );
+}
+
 function readCid(bytes: Buffer, at = 0) {
   const [version, codecAt] = varint(bytes, at);
   const [codec, hashAt] = varint(bytes, codecAt);

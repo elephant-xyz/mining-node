@@ -31,6 +31,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
+  areOnIpfs,
   cacheCandidate,
   cachedCarIntact,
   localBaseline,
@@ -512,6 +513,53 @@ test("requireBaseline falls back from Filebase to ipfs.io, and reports both when
   ]);
   assert.ok("error" in own);
   assert.match(own.error.message, /HTTP 503/);
+});
+
+test("areOnIpfs believes only the bytes of every root", async () => {
+  // A list of packages is a raw block, the root of a CAR is DAG-JSON.
+  const text = "a list of packages";
+  const list = "bafkreiczfgwwhozp4gkjyaqpujpmeserfidhnmbhmk4ufjpt5dl2sgyw34";
+  const root = "baguqeeraiqjw7i2vwntyuekgvulpp2det2kpwt6cd7tx5ayqybqpmhfk76fa";
+  let answers: Record<string, () => Response> = {};
+  const urls: string[] = [];
+  const check = (cids: string[], gateway?: string) => {
+    urls.length = 0;
+    return areOnIpfs(cids, gateway, {
+      retryMs: 1,
+      fetch: (async (url: URL) => {
+        urls.push(url.href);
+        const answer = answers[url.pathname.slice("/ipfs/".length)];
+        return answer?.() ?? new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+  };
+  answers = {
+    [list]: () => new Response(text),
+    [root]: () => new Response("{}"),
+  };
+  assert.equal(await check([list, root]), true);
+  assert.deepEqual(urls, [
+    `https://ipfs.filebase.io/ipfs/${list}?format=raw`,
+    `https://ipfs.filebase.io/ipfs/${root}?format=raw`,
+  ]);
+
+  // A gateway that is busy for a moment is asked again.
+  let busy = 2;
+  answers[list] = () =>
+    busy-- > 0 ? new Response("", { status: 429 }) : new Response(text);
+  assert.equal(await check([list], "https://gateway.example/"), true);
+  assert.equal(urls.length, 3);
+
+  answers[root] = () => new Response("{ }");
+  assert.equal(await check([list, root]), false);
+  assert.ok(urls.at(-1)!.startsWith("https://ipfs.io/"));
+  delete answers[root];
+  assert.equal(await check([root, list]), false);
+  answers[root] = () => {
+    throw Error("no network");
+  };
+  assert.equal(await check([root]), false);
+  assert.equal(await check([]), false);
 });
 
 test("requireBaseline enforces timeout, size bounds, truncation checks, and disk bounds with temp cleanup", async (t) => {

@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { zstdCompress } from "node:zlib";
-import { completeCar } from "./car-pieces.ts";
+import { completeCar, isBlock } from "./car-pieces.ts";
 import { carFormatError } from "./cli-serve.ts";
 import { fsyncDir } from "./artifact-store.ts";
 import {
@@ -47,6 +47,7 @@ const RETIRED_META_FILE = ".retired.json";
 const DEFAULT_TIMEOUT_MS = 60 * 60_000;
 // One record has its document of a few MB.
 const RECORD_TIMEOUT_MS = 2 * 60_000;
+const ROOT_TIMEOUT_MS = 60_000;
 const BUSY_RETRIES = 5;
 const DEFAULT_MAX_BYTES = 512 * 1024 ** 3;
 const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
@@ -264,8 +265,11 @@ export async function cacheCandidate(
   }
 }
 
-function gatewayUrl(gateway: string, cid: string): URL {
-  const url = new URL(`ipfs/${cid}?format=car`, gateway.replace(/\/*$/, "/"));
+function gatewayUrl(gateway: string, cid: string, format = "car"): URL {
+  const url = new URL(
+    `ipfs/${cid}?format=${format}`,
+    gateway.replace(/\/*$/, "/"),
+  );
   if (!/^https?:$/.test(url.protocol))
     throw new Error(`Unsupported IPFS gateway protocol: ${url.protocol}`);
   return url;
@@ -535,13 +539,12 @@ async function unpackCar(
   return null;
 }
 
-async function openCar(
-  cid: string,
-  gateway: string,
+/** The answer of a gateway, which is not always good. */
+async function ask(
+  url: URL,
   signal: AbortSignal,
   options?: RequireBaselineOptions,
 ) {
-  const url = gatewayUrl(gateway, cid);
   const send = () => (options?.fetch ?? fetch)(url, { signal });
   let res = await send();
   // Filebase refuses some requests although the ones around them work.
@@ -550,6 +553,47 @@ async function openCar(
     await sleep((options?.retryMs ?? 1000) * 2 ** retry, undefined, { signal });
     res = await send();
   }
+  return res;
+}
+
+/**
+ * Whether IPFS has these CARs: a gateway must serve the root of each, byte for
+ * byte. The upload already required that of each file it sent.
+ */
+export async function areOnIpfs(
+  cids: readonly string[],
+  gateway?: string,
+  options?: RequireBaselineOptions,
+): Promise<boolean> {
+  const serves = async (base: string, cid: string) => {
+    try {
+      const signal = AbortSignal.timeout(options?.timeoutMs ?? ROOT_TIMEOUT_MS);
+      const res = await ask(gatewayUrl(base, cid, "raw"), signal, options);
+      if (res.status === 200)
+        return isBlock(cid, Buffer.from(await res.arrayBuffer()));
+      await res.body?.cancel().catch(() => {});
+    } catch {
+      // No answer is no proof.
+    }
+    return false;
+  };
+  const gateways = gateway ? [gateway] : DEFAULT_IPFS_GATEWAYS;
+  // One after the other: a gateway refuses more than a few requests per second.
+  next: for (const cid of cids) {
+    for (const base of gateways) if (await serves(base, cid)) continue next;
+    return false;
+  }
+  return cids.length > 0;
+}
+
+async function openCar(
+  cid: string,
+  gateway: string,
+  signal: AbortSignal,
+  options?: RequireBaselineOptions,
+) {
+  const url = gatewayUrl(gateway, cid);
+  const res = await ask(url, signal, options);
   if (res.status !== 200) {
     await res.body?.cancel().catch(() => {});
     throw new Error(
