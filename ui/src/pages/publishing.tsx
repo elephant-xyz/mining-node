@@ -150,7 +150,13 @@ function Lane({
 function Working({ group: g }: { group: PublishGroup }) {
   const { progress, since } = g;
   const elapsed = since ? Date.now() - since : 0;
-  const speed = progress && elapsed > 0 ? progress.done / elapsed : 0;
+  // An upload tells its speed; other work gets the average since its start.
+  const speed =
+    g.speed !== null
+      ? g.speed / 1000
+      : progress && elapsed > 0
+        ? progress.done / elapsed
+        : 0;
   const left =
     progress && speed > 0 ? (progress.total - progress.done) / speed : null;
   return (
@@ -168,10 +174,12 @@ function Working({ group: g }: { group: PublishGroup }) {
           <span>
             {percent(progress.done, progress.total)} of{" "}
             {progress.unit === "bytes"
-              ? `${bytes(progress.total)}, ${byteRate(speed * 1000)}`
+              ? `${bytes(progress.total)}${g.speed === null ? "" : `, ${byteRate(g.speed)}`}`
               : count(progress.total)}
             {left ? `, ${duration(left)} left` : null}
           </span>
+        ) : g.speed !== null ? (
+          <span>{byteRate(g.speed)}</span>
         ) : null}
       </div>
       {progress ? (

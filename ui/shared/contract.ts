@@ -226,6 +226,8 @@ export type PublishGroup = {
   detail: string | null;
   since: Millis | null;
   progress: { done: number; total: number; unit: "records" | "bytes" } | null;
+  /** What an upload sent in a second, over the last minute. */
+  speed: number | null;
   /** Its place in the build queue or the upload queue, from 1. */
   position: number | null;
   /** Mined but in no built file yet. */

@@ -29,13 +29,13 @@ import {
   filesOf,
   groupsOf,
   parseCommands,
-  parseSent,
   startOf,
   type Command,
   type Doing,
   type Files,
   type Known,
 } from "./publishing/phase.ts";
+import { parseLooks, Upload, watch } from "./publishing/sent.ts";
 
 const DAY = 24 * HOUR;
 /** The page shows this much of the past. */
@@ -126,7 +126,9 @@ export const publishing = Layer.effectDiscard(
     let cursor: string | null = null;
     /** An update of the node waits, and it starts nothing new until then. */
     let draining = false;
-    let sent: { pid: number; at: number; bytes: number | null } | undefined;
+    /** By process. */
+    const uploads = new Map<number, Upload>();
+    let following = false;
     let searchedAt = 0; // All states, wherever Restate keeps them.
     let refreshedAt = 0; // The states of this node's groups.
     let countedAt = 0;
@@ -338,18 +340,45 @@ export const publishing = Layer.effectDiscard(
       ),
     );
 
-    /** Bytes one process has sent. Costs a quarter of a second of processor. */
-    const sentBy = Effect.fnUntraced(function* (pid: number) {
-      if (sent?.pid === pid && Date.now() - sent.at < 10_000) return sent.bytes;
-      const text = yield* print("nettop", [
-        ..."-P -L 1 -x -J bytes_out -p".split(" "),
-        String(pid),
-      ]).pipe(Effect.orElseSucceed(() => ""));
-      sent = { pid, at: Date.now(), bytes: parseSent(text) };
-      return sent.bytes;
+    /**
+     * Follows every upload, also when nobody looks: what a connection sent is
+     * lost once it is closed.
+     */
+    const follow = Effect.gen(function* () {
+      const commands = parseCommands(
+        yield* print("/bin/ps", ["-axww", "-o", "pid=,command="]),
+      );
+      const pids = commands
+        .values()
+        .filter(({ verb }) => verb === "upload")
+        .map(({ pid }) => pid)
+        .toArray();
+      for (const pid of uploads.keys())
+        if (!pids.includes(pid)) uploads.delete(pid);
+      // What runs at the first look can have sent something before.
+      for (const pid of pids)
+        if (!uploads.has(pid)) uploads.set(pid, new Upload(following));
+      following = true;
+      if (!pids.length) return;
+      const looks = parseLooks(
+        yield* print("/usr/bin/nettop", watch(pids)).pipe(
+          Effect.orElseSucceed(() => ""),
+        ),
+      );
+      for (const [pid, upload] of uploads) {
+        for (const look of looks) upload.add(look.get(pid) ?? new Map());
+        if (looks.length) upload.mark(Date.now());
+      }
     });
+    if (process.platform === "darwin")
+      yield* Effect.forkScoped(
+        live.poll("Uploads", follow, {
+          active: "2 seconds",
+          idle: "2 seconds",
+        }),
+      );
 
-    const activity = Effect.fnUntraced(function* (watched: boolean) {
+    const activity = Effect.fnUntraced(function* () {
       const found = new Map<string, Doing>();
       const steps = new Map(
         [...runs].map(([id, run]) => [id, stepsOf(run.entries)]),
@@ -375,9 +404,7 @@ export const publishing = Layer.effectDiscard(
           run.startedAt,
           files,
           command,
-          watched && command?.verb === "upload"
-            ? yield* sentBy(command.pid)
-            : null,
+          (command && uploads.get(command.pid)?.sent) ?? null,
           {
             from: startOf(status ?? null),
             to:
@@ -446,7 +473,7 @@ export const publishing = Layer.effectDiscard(
           yield* count(info, own);
       }
 
-      const active = yield* activity(watched);
+      const active = yield* activity();
       const finished = yield* history.finished(now - 7 * DAY);
       const known: Known[] = [];
       for (const g of groups) {

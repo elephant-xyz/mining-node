@@ -10,6 +10,7 @@ import type {
 import type { CountySettings } from "../../fleet.ts";
 import { MINUTE, type Finished } from "../../history.ts";
 import type { Pull, Status, Step } from "./facts.ts";
+import type { Sent } from "./sent.ts";
 
 /** The folder of a publisher at work. Times are null for what is not there. */
 export type Files = {
@@ -32,6 +33,8 @@ export type Doing = {
   detail: string | null;
   since: number;
   progress: PublishGroup["progress"];
+  /** Bytes in a second. */
+  speed: number | null;
   /** What it waits for inside its step, or the upload lane it holds. */
   lane: "build" | "large upload" | "small upload" | null;
 };
@@ -57,11 +60,6 @@ export function parseCommands(ps: string): Map<string, Command> {
   }
   return commands;
 }
-/** Bytes sent by one process, from `nettop -x -J bytes_out`. */
-export const parseSent = (nettop: string): number | null => {
-  const m = /,(\d+),\s*$/.exec(nettop.trim());
-  return m ? Number(m[1]) : null;
-};
 
 /** What a run is doing, or null when it only looks around. */
 export function doing(
@@ -69,7 +67,7 @@ export function doing(
   startedAt: number,
   files: Files | null,
   command: Command | null,
-  sent: number | null,
+  sent: Sent | null,
   /** The record to start from, and where the list ends. */
   list: { from: number; to: number },
 ): Doing | null {
@@ -82,7 +80,15 @@ export function doing(
     detail: string,
     since: number,
     rest: Partial<Doing> = {},
-  ): Doing => ({ phase, detail, since, progress: null, lane: null, ...rest });
+  ): Doing => ({
+    phase,
+    detail,
+    since,
+    progress: null,
+    speed: null,
+    lane: null,
+    ...rest,
+  });
 
   const page = /^ingest-page:(\d+)$/.exec(step.name);
   if (page) {
@@ -178,15 +184,16 @@ export function doing(
       lockAt,
       {
         progress:
-          carBytes === null || sent === null
+          carBytes === null || sent === null || sent.bytes === null
             ? null
             : {
                 done: tables
-                  ? carBytes + Math.min(sent, tableBytes ?? 0)
-                  : Math.min(sent, carBytes),
+                  ? carBytes + Math.min(sent.bytes, tableBytes ?? 0)
+                  : Math.min(sent.bytes, carBytes),
                 total: carBytes + (tableBytes ?? 0),
                 unit: "bytes",
               },
+        speed: sent?.speed ?? null,
         lane,
       },
     );
@@ -352,6 +359,7 @@ export function groupsOf({
       detail,
       since,
       progress: k.doing?.progress ?? null,
+      speed: k.doing?.speed ?? null,
       position: null,
       newRecords,
       published: current?.records ?? 0,
