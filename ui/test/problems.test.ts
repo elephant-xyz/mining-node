@@ -206,9 +206,7 @@ test("tells records that were given up apart from those that are tried again", (
     ],
   );
   const tries = reasons.map((r) =>
-    finish(readSamples(db, "new", { county: "lake", ...r })).map(
-      (found) => found.attempts,
-    ),
+    finish(readSamples(db, "new", r)).map((found) => found.attempts),
   );
   assert.deepEqual(tries, [[2], [13]]);
   const rows = problemRows(
