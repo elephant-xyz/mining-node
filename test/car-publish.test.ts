@@ -27,7 +27,13 @@ import {
 } from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
-import { records, requests, sources, steps } from "../src/county-schema.ts";
+import {
+  publications,
+  records,
+  requests,
+  sources,
+  steps,
+} from "../src/county-schema.ts";
 import { transformConsumerId } from "../src/input-state.ts";
 import type { SourceProgress } from "../src/source-worker.ts";
 import {
@@ -280,6 +286,13 @@ async function makePublisher(
       // The manifest does not name the source of the record in the base.
       const packed = changes.filter((s) => s !== faults.empty);
       const kept = packed.filter((s) => s !== faults.protect);
+      // Of one build's records, two with one key have to state the same facts.
+      const facts = new Map(kept.map((s) => [s.split("=")[0], s]));
+      if (kept.some((s) => facts.get(s.split("=")[0]) !== s))
+        return {
+          ok: false,
+          report: { error: "duplicate identity in input batch" },
+        };
       for (const s of kept) records.set(s.split("=")[0], s);
       const added = records.size - prior;
       const updated = kept.length - added;
@@ -2086,6 +2099,83 @@ test("many new ZIPs go into the CAR in parts, and only the last CAR is uploaded"
   assert.deepEqual(await carNames(dir), [done.pending!.cid]);
   assert.deepEqual(await mined(), { records: 5, published: 5, pinCursor: 5 });
   assert.equal((await run()).stage, "unchanged");
+});
+
+/** Adds the downloaded record of an output, as its listing described it. */
+const listedAs = (
+  root: string,
+  key: string,
+  row: object,
+  sourceId = "assessor",
+) => {
+  const db = openCountyDb(root, "04021");
+  try {
+    const made = db.select().from(publications).all();
+    const { archive, lineage } = made
+      .filter((p) => p.lineage.recordKey === key)
+      .map((p) => ({ archive: p, lineage: p.lineage }))[0];
+    db.insert(records)
+      .values({
+        archiveId: lineage.inputArchiveId,
+        kind: "source",
+        configCommit: archive.configCommit,
+        sourceId,
+        runId: lineage.runId,
+        recordIndex: lineage.recordIndex,
+        recordKey: key,
+        row: JSON.stringify(row),
+        location: "sources/" + key,
+        sha256: archive.sha256,
+        bytes: 1,
+        registeredAt: 1,
+      })
+      .run();
+  } finally {
+    db.$client.close();
+  }
+};
+
+for (const buildInputGB of [undefined, false] as const)
+  test(`the later output of a document replaces the earlier one, with buildInputGB ${buildInputGB}`, async (t) => {
+    const { cfg, root, seed, run, inputs, uploads, atlas, car } =
+      await makePublisher(t);
+    Object.assign(cfg, { buildInputGB });
+    // The same deed, listed twice, and once more in a third way.
+    for (const [key, payload, read] of [
+      ["a", "100=old", 1],
+      ["b", "200=one", 1],
+      ["c", "100=mid", 2],
+      ["d", "100=new", 3],
+    ] as const) {
+      await seed(key, payload);
+      listedAs(root, key, { request_identifier: payload.slice(0, 3), read });
+    }
+    // Its listing names no document.
+    await seed("e", "300=two");
+    listedAs(root, "e", { read: 1 });
+    const done = await allParts(run);
+    assert.equal(done.stage, "published", done.error);
+    assert.deepEqual(inputs, [
+      ["100=old", "200=one", "300=two"],
+      ["100=mid"],
+      ["100=new"],
+    ]);
+    assert.equal(await car(), "100=new,200=one,300=two");
+    // Only the last file goes out: the CAR and its tables.
+    assert.equal(uploads.length, 2);
+    assert.equal(atlas.proposals.length, 1);
+    assert.equal((await run()).stage, "unchanged");
+  });
+
+test("outputs of different sources that share a record are still refused", async (t) => {
+  const { root, seed, run, uploads } = await makePublisher(t);
+  await seed("a", "100=old");
+  await seed("b", "100=new");
+  listedAs(root, "a", { request_identifier: "1" });
+  listedAs(root, "b", { request_identifier: "1" }, "other");
+  const refused = await allParts(run);
+  assert.match(refused.error!, /duplicate identity/);
+  assert.deepEqual(uploads, []);
 });
 
 test("a last part without space for its tables keeps its CAR, and the next run only makes them and uploads", async (t) => {

@@ -1,5 +1,5 @@
 import { and, eq, gte, lt } from "drizzle-orm";
-import type { CountyDb } from "./county-db.ts";
+import { rowsAside, type CountyDb } from "./county-db.ts";
 import type { CountyPlan } from "./county-plan.ts";
 import { publications } from "./county-schema.ts";
 import type { CanonicalCounty } from "./input-state.ts";
@@ -76,4 +76,27 @@ export function readOutputs(
     cliVersion: row.cliVersion,
     recordedAt: row.recordedAt,
   }));
+}
+
+/**
+ * The documents with several outputs, by the work id of each output. A listing
+ * can describe a document in another way when it is read again, for example
+ * with the time of that. Then the node downloads it once more under another key.
+ */
+export async function repeatedDocuments(db: CountyDb, group: string) {
+  const rows = await rowsAside<{ work: string; document: string }>(
+    db.$client,
+    `WITH made AS MATERIALIZED (
+       SELECT p.work_id AS work, p.slot_id AS slot,
+              r.source_id AS source, r.row ->> '$.request_identifier' AS document
+       FROM publications p
+       JOIN records r ON r.archive_id = p.lineage ->> '$.inputArchiveId'
+       WHERE p.publication_group = ? AND json_valid(r.row))
+     SELECT work, source || ' ' || document AS document FROM made
+     WHERE (source, document) IN (
+       SELECT source, document FROM made WHERE document IS NOT NULL
+       GROUP BY source, document HAVING COUNT(DISTINCT slot) > 1)`,
+    [group],
+  );
+  return new Map(rows.map(({ work, document }) => [work, document]));
 }
