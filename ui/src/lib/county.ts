@@ -35,7 +35,7 @@ export function sourceShare(s: Source): number | null {
     const walked = Math.abs(at! - start!) - failed * DAY;
     return Math.min(1, Math.max(0, walked / all));
   }
-  return s.total ? Math.min(1, s.done / s.total) : null;
+  return s.total ? Math.min(1, (s.done + s.unavailable) / s.total) : null;
 }
 
 /** Through all of its dates: only failed ones are tried again. */

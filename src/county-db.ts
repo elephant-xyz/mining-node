@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import {
   closeSync,
+  constants,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -9,11 +11,13 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { and, eq, sql, type Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
@@ -512,9 +516,9 @@ export async function upgradeCountyDbs(
 
 async function upgrade(dir: string, fips: string, probe: DiskProbe) {
   assertFips(fips);
-  const client = new DatabaseSync(join(dir, fips + ".sqlite"), {
-    timeout: 5000,
-  });
+  const path = join(dir, fips + ".sqlite");
+  const open = () => new DatabaseSync(path, { timeout: 5000 });
+  let client = open();
   try {
     const applied = appliedMigrations(client);
     // Also when nothing changes: closing it moves a leftover log into the file.
@@ -525,29 +529,61 @@ async function upgrade(dir: string, fips: string, probe: DiskProbe) {
     // Named after the tables it holds, so a retried start replaces its own
     // backup instead of filling the disk.
     const saved = join(backups, `${fips}-${applied.at(-1)}.sqlite`);
-    await backUp(client, saved, probe);
+    const whole = await readyToBackUp(client, path, saved, probe);
+    // Closing a file that is being copied would drop SQLite's locks on it.
+    if (whole) client.close();
+    await backUp(whole ? path : client, saved);
+    if (whole) {
+      client = open();
+      client.exec(DURABLE);
+    }
     applyMigrations(client);
     removeOldBackups(backups, fips);
     console.log(`County database ${fips} updated, previous copy in ${saved}`);
   } finally {
-    client.close();
+    if (client.isOpen) client.close();
   }
 }
 
-async function backUp(client: DatabaseSync, path: string, probe: DiskProbe) {
-  // One copy, and as much again for what the migration writes.
-  const { needed } = client
+/**
+ * Checks for space. Returns whether the file alone has everything, so that it
+ * can be copied as it is: nobody writes to it now, but a reader may keep a part
+ * in the log.
+ */
+async function readyToBackUp(
+  client: DatabaseSync,
+  path: string,
+  saved: string,
+  probe: DiskProbe,
+) {
+  const { bytes } = client
     .prepare(
-      "SELECT 2 * page_count * page_size AS needed FROM pragma_page_count, pragma_page_size",
+      "SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size",
     )
-    .get() as { needed: number };
-  const free = await probe(dirname(path));
-  if (free < needed)
-    throw Error(`updating needs ${needed} bytes free, only ${free} are left`);
+    .get() as { bytes: number };
+  // One copy, and as much again for what the migration writes.
+  const free = await probe(dirname(saved));
+  if (free < 2 * bytes)
+    throw Error(
+      `updating needs ${2 * bytes} bytes free, only ${free} are left`,
+    );
+  const { busy } = client.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()!;
+  const log = statSync(path + "-wal", { throwIfNoEntry: false })?.size ?? 0;
+  // SQLite tells what is wrong with a file of another size.
+  return busy === 0 && log === 0 && statSync(path).size === bytes;
+}
+
+async function backUp(from: DatabaseSync | string, path: string) {
   const partial = path + ".partial";
   rmSync(partial, { force: true });
   try {
-    await backup(client, partial);
+    // On APFS a clone takes no time. The start has a minute for all counties,
+    // and SQLite's own backup needs longer than that for 20 GB.
+    if (typeof from !== "string") await backup(from, partial);
+    // Node copies every byte on a Mac, also with COPYFILE_FICLONE.
+    else if (process.platform === "darwin")
+      await promisify(execFile)("/bin/cp", ["-c", from, partial]);
+    else await fsPromises.copyFile(from, partial, constants.COPYFILE_FICLONE);
     moveIntoPlace(partial, path);
   } finally {
     rmSync(partial, { force: true });

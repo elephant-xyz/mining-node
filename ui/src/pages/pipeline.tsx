@@ -1136,6 +1136,7 @@ function SourceLine({
       ? `At ${s.dates.reached}, going back to ${s.dates.to}`
       : null,
     s.retrying ? why(`${short(s.retrying)} retrying`) : null,
+    s.unavailable ? why(`${short(s.unavailable)} unavailable`) : null,
   ].filter(Boolean);
   return (
     <Feed

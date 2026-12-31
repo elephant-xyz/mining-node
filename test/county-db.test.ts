@@ -614,6 +614,26 @@ test("a database is backed up before it changes, and only then", async (t) => {
   assert.equal(saved.select().from(county).get()?.county, "Sacramento");
 });
 
+test("a backup is whole while a reader holds a part of the database in its log", async (t) => {
+  const root = await tempRoot(t);
+  const before = openCountyDb(root, "06067");
+  t.after(() => before.$client.close());
+  const reader = new DatabaseSync(join(root, "counties", "06067.sqlite"));
+  t.after(() => reader.close());
+  reader.exec("BEGIN; SELECT count(*) FROM county");
+  reader.prepare("SELECT count(*) FROM county").get();
+  before.insert(county).values(sacramento).run();
+  release(t, "20990101000000_note", ADD_NOTE);
+  await upgradeCountyDbs(root);
+  const [name] = await backups(root);
+  const copy = new DatabaseSync(join(root, "counties", "backups", name));
+  t.after(() => copy.close());
+  assert.equal(
+    drizzle({ client: copy }).select().from(county).get()?.county,
+    "Sacramento",
+  );
+});
+
 test("a backup that cannot be made stops the migration", async (t) => {
   const root = await tempRoot(t);
   openCountyDb(root, "06067").$client.close();

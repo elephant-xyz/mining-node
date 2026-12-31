@@ -120,7 +120,7 @@ On deployment the new version updates every existing database before it accepts 
 3. applies all pending migrations together, or none of them,
 4. keeps that county's three newest backups and deletes older ones.
 
-If any step fails, the database stays as it was, the start fails with the county's FIPS code in the error, and the supervisor restores the previous release. This work shares the 60-second health check: on an NVMe disk, a 1.1 GB database (500,000 records, 1.5 million steps) took 1 to 3 seconds for a backup and a new column, and up to 9 seconds with an index on all steps and little free memory.
+If any step fails, the database stays as it was, the start fails with the county's FIPS code in the error, and the supervisor restores the previous release. This work shares the 60-second health check. On APFS the copy is a clone, which takes no time and little space at first: 19 databases of 22 GB in all got a new column and a small index in 8 seconds on a busy Mac mini. Elsewhere, or while a reader keeps a part of a database in its log, every byte is copied. That took more than four minutes for the same 22 GB, so check a Linux node with large databases before you release a migration. An index on all steps adds up to 9 seconds for 1.5 million of them.
 
 A damaged or unrelated file in `data/counties/` also stops the start. The node never replaces it. The start does not scan every page, because that can take most of the 60 seconds. Run `PRAGMA quick_check` on a copy if you suspect damage.
 

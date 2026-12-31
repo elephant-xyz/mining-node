@@ -5,13 +5,17 @@ import {
   and,
   count,
   eq,
+  gte,
   inArray,
+  isNotNull,
   isNull,
   like,
   lte,
   min,
+  notLike,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { CATCH_UP_RUN, oldZipDeleted } from "./catch-up.ts";
 import {
@@ -181,11 +185,13 @@ const inRun = ({ sourceId, configCommit, runId }: Run) =>
     eq(requests.runId, runId),
   );
 
-const hasRequests = (db: CountyDb, run: Run) =>
+const awaited = isNull(requests.gaveUpAt);
+
+const hasRequests = (db: CountyDb, run: Run, which?: SQL) =>
   !!db
     .select({ index: requests.recordIndex })
     .from(requests)
-    .where(inRun(run))
+    .where(and(inRun(run), which))
     .limit(1)
     .get();
 
@@ -208,6 +214,10 @@ function addWindow(
 ) {
   db.transaction(
     (tx) => {
+      // Listed again, they start afresh.
+      tx.delete(requests)
+        .where(and(inRun(run), isNotNull(requests.gaveUpAt)))
+        .run();
       const got = tx
         .select({ key: records.recordKey, index: records.recordIndex })
         .from(records)
@@ -552,7 +562,7 @@ export function sourceWorker(
         step("list", async (): Promise<Listing> => {
           const run = { sourceId, configCommit, runId };
           const db = deps.db(plan.fips);
-          if (hasRequests(db, run)) {
+          if (hasRequests(db, run, awaited)) {
             await syncCountyDb(db);
             return { listed: true };
           }
@@ -600,8 +610,14 @@ export function sourceWorker(
           ? 1
           : resolved.pacing.concurrency;
 
-      /** Fetches a turn's worth of a run's rows, several at a time. */
-      const fetchRows = async (runId: string): Promise<Outcome> => {
+      /**
+       * Fetches a turn's worth of a run's rows, several at a time. With `again`
+       * those that it had given up.
+       */
+      const fetchRows = async (
+        runId: string,
+        again = false,
+      ): Promise<Outcome> => {
         const run = { sourceId, configCommit, runId };
         const catchingUp = runId === CATCH_UP_RUN;
         const picked = await step("pick", () => {
@@ -615,6 +631,7 @@ export function sourceWorker(
             .where(
               and(
                 inRun(run),
+                again ? isNotNull(requests.gaveUpAt) : awaited,
                 catchingUp ? oldZipDeleted(deps.db(plan.fips)) : undefined,
               ),
             )
@@ -770,28 +787,41 @@ export function sourceWorker(
           throw new r.TerminalError(`${sourceId} fetch failed: ${halted}`);
         // An older release journaled the batch without `asked`.
         if (asked !== false) delete stopped?.unasked;
-        if (catchingUp) return { more: false, retryOnly: false, stopped };
+        if (catchingUp || again)
+          return { more: false, retryOnly: false, stopped };
         // A list can have more than a million rows left.
         const left = await step("left", async () => {
           const db = deps.db(plan.fips);
-          const [[rows, tried, due]] = await readAside<
+          const [[all, failed, due]] = await readAside<
             [number, number, number | null]
           >(
             db,
             db
               .select({
-                rows: count(),
-                tried: count(requests.nextRetryAt),
+                all: count(),
+                failed: count(requests.nextRetryAt),
                 due: min(requests.nextRetryAt),
               })
               .from(requests)
               .where(inRun(run)),
           );
+          // Apart, so that a long list is still counted in its index alone.
+          const givenUp = db
+            .$count(requests, and(inRun(run), isNotNull(requests.gaveUpAt)))
+            .sync();
+          const rows = all - givenUp;
           if (!rows) await syncCountyDb(db);
-          return { rows, tried, due };
+          const tried = failed - givenUp;
+          if (!givenUp || !tried) return { rows, tried, due, givenUp };
+          const next = db
+            .select({ due: min(requests.nextRetryAt) })
+            .from(requests)
+            .where(and(inRun(run), awaited))
+            .get();
+          return { rows, tried, due: next?.due ?? null, givenUp };
         });
         if (resolved.list || planned.mode === "bulk")
-          s.prepared = (s.expected ?? 0) - left.rows;
+          s.prepared = (s.expected ?? 0) - left.rows - (left.givenUp ?? 0);
         return {
           more: left.rows > 0,
           retryOnly: left.rows > 0 && left.tried === left.rows,
@@ -869,12 +899,16 @@ export function sourceWorker(
         return { end, stopped: false };
       };
 
-      /** What a new reader needs: ZIPs that were already deleted. */
+      /**
+       * What a new reader needs: ZIPs that were already deleted. After those, a
+       * run with rows that were given up long enough ago. One step for both, so
+       * that a turn of the previous release is replayed as it was.
+       */
       const catchUpDue = () =>
-        ctx.run("catch-up-due", async () => {
+        ctx.run("catch-up-due", async (): Promise<boolean | string> => {
           const db = deps.db(plan.fips);
           const run = { sourceId, configCommit, runId: CATCH_UP_RUN };
-          return !!db
+          const zip = db
             .select({ index: requests.recordIndex })
             .from(requests)
             .where(
@@ -889,6 +923,28 @@ export function sourceWorker(
             )
             .limit(1)
             .get();
+          if (zip) return true;
+          const again = db
+            .select({ runId: requests.runId })
+            .from(requests)
+            .where(
+              and(
+                eq(requests.sourceId, sourceId),
+                eq(requests.configCommit, configCommit),
+                isNotNull(requests.gaveUpAt),
+                lte(requests.nextRetryAt, now),
+                // Days that the walk no longer goes back to are left alone.
+                resolved.backfill &&
+                  or(
+                    gte(requests.runId, resolved.backfill.through),
+                    notLike(requests.runId, "%-backfill-%"),
+                  ),
+              ),
+            )
+            .orderBy(requests.nextRetryAt)
+            .limit(1)
+            .get();
+          return again?.runId ?? false;
         });
 
       /** A dataset that joins this source may be newer than its last run. */
@@ -915,20 +971,22 @@ export function sourceWorker(
       const endTurn = async (allFetched = false) => {
         await saveProgress();
         if (result.again || s.blockedUntil) return;
-        if (await catchUpDue()) {
+        const due = await catchUpDue();
+        if (due) {
           const { error } = s;
-          const run = await fetchRows(CATCH_UP_RUN);
+          const runId = due === true ? CATCH_UP_RUN : due;
+          const run = await fetchRows(runId, due !== true);
           const { stopped } = await applyOutcome(
             [],
             undefined,
-            CATCH_UP_RUN,
-            CATCH_UP_RUN,
+            runId,
+            runId,
             run,
           );
           s.error ??= error;
           await saveProgress();
           if (stopped) return;
-          result.again = await catchUpDue();
+          result.again = !!(await catchUpDue());
         }
         if (allFetched && !result.again && (await newJoin()))
           await runComplete();

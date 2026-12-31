@@ -1,7 +1,16 @@
 // Which recording years a county still works on. The documents of such a year
 // must stay on this machine: each mortgage that comes later would download the
 // whole year again.
-import { and, eq, gte, inArray, notInArray, sql, type SQL } from "drizzle-orm";
+import {
+  and,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  notInArray,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import { isCurrentVersion, readAside, type CountyDb } from "./county-db.ts";
 import type { CountyPlan } from "./county-plan.ts";
 import {
@@ -135,6 +144,8 @@ export async function openYears(
             and(
               eq(requests.configCommit, configCommit),
               inArray(requests.sourceId, sourceIds),
+              // Like a rejected record, one that was given up rarely comes.
+              taken.withRejected ? isNull(requests.gaveUpAt) : undefined,
             ),
           ),
       ),

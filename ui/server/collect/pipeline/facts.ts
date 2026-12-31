@@ -3,6 +3,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CountyInfo, Plan } from "../../fleet.ts";
 import { HOUR, MINUTE } from "../../history.ts";
+import { keepsGivenUp } from "../problems/facts.ts";
 import { recordName } from "../problems/samples.ts";
 import { cause, commonest } from "../problems/texts.ts";
 
@@ -29,7 +30,9 @@ export type SourceFacts = {
   /** Wanted dates that could not be listed or still miss records. */
   failedDates: number;
   retrying: number;
-  /** A few of them that failed again and again, and why. Not told for dates. */
+  /** Failed so long that the node gave them up. Not among `retrying`. */
+  unavailable: number;
+  /** A few of the others that failed again and again, and why. Not told for dates. */
   stubborn: { names: string[]; error: string | null };
   lastTen: number;
   lastHour: number;
@@ -85,6 +88,7 @@ export function readSources(
               coalesce(json_array_length(progress, '$.retries'), 0)) AS failedDates
      FROM sources WHERE source_id = :id AND config_commit = :commit`,
   );
+  const gaveUp = keepsGivenUp(db);
   return new Map(
     Object.keys(plan.sources).map((id): [string, SourceFacts] => {
       const through = throughOf(county, id);
@@ -96,9 +100,11 @@ export function readSources(
       const failed = `FROM requests WHERE source_id = ? AND config_commit = ?
              AND next_retry_at IS NOT NULL ${list ? "AND run_id = ?" : "AND run_id <> 'catch-up' AND (run_id >= ? OR run_id NOT LIKE '%-backfill-%')"}`;
       const which = [id, plan.configCommit, list ?? through];
-      const { retrying } = db
-        .prepare(`SELECT count(*) AS retrying ${failed}`)
-        .get(...which) as { retrying: number };
+      const count = (more = "") =>
+        db.prepare(`SELECT count(*) AS n ${failed} ${more}`).get(...which)!
+          .n as number;
+      const unavailable = gaveUp ? count("AND gave_up_at IS NOT NULL") : 0;
+      const retrying = count() - unavailable;
       const stubborn =
         kindOf(county, plan, id) === "dates"
           ? []
@@ -107,6 +113,7 @@ export function readSources(
                 .prepare(
                   // Those that failed most often wait longest.
                   `SELECT record_key AS key, row, attempts, last_error AS error ${failed}
+                   ${gaveUp ? "AND gave_up_at IS NULL" : ""}
                    ORDER BY next_retry_at DESC LIMIT 50`,
                 )
                 .all(...which) as {
@@ -159,6 +166,7 @@ export function readSources(
           progress,
           failedDates: row?.failedDates ?? 0,
           retrying,
+          unavailable,
           stubborn: {
             names: stubborn.slice(0, 3).map((r) => recordName(r.key, r.row)),
             error: commonest(stubborn.map((r) => cause(r.error))),

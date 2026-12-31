@@ -35,6 +35,7 @@ import {
   type PinnedCountyPlan,
 } from "./county-plan.ts";
 import { records, redos, requests, sources, steps } from "./county-schema.ts";
+import { retryGivenUp } from "./give-up.ts";
 import {
   fail,
   REPROCESS_REQUEST_ID_RE,
@@ -748,7 +749,7 @@ export function recordRedo(deps: Deps) {
   /** Runs an action once per requestId. */
   async function once<T>(
     ctx: r.ObjectContext,
-    action: "start" | "stop",
+    action: "start" | "stop" | "retry-given-up",
     raw: RedoRequest,
     work: (
       db: CountyDb,
@@ -811,6 +812,21 @@ export function recordRedo(deps: Deps) {
       stop: r.handlers.object.exclusive(
         (ctx: r.ObjectContext, input: RedoRequest): Promise<RedoStopResult> =>
           once(ctx, "stop", input, stopRedo),
+      ),
+      /** Downloads that a source had given up, see src/give-up.ts. */
+      retryGivenUp: r.handlers.object.exclusive(
+        (ctx: r.ObjectContext, input: RedoRequest) =>
+          once(ctx, "retry-given-up", input, async (db, plan, q) => {
+            if (q.source === undefined) fail("Name a source", 400);
+            return {
+              records: retryGivenUp(
+                db,
+                plan.configCommit,
+                [q.source!],
+                q.recordKeys,
+              ),
+            };
+          }),
       ),
     },
   });

@@ -58,6 +58,8 @@ export const requests = sqliteTable(
     attempts: integer().notNull().default(0),
     nextRetryAt: integer("next_retry_at"),
     lastError: text("last_error"),
+    /** Nothing waits for it any more, see src/give-up.ts. */
+    gaveUpAt: integer("gave_up_at"),
     /** Set to fetch this existing record again, see src/catch-up.ts. */
     archiveId: text("archive_id"),
   },
@@ -79,6 +81,9 @@ export const requests = sqliteTable(
       t.nextRetryAt,
       t.recordIndex,
     ),
+    index("requests_given_up")
+      .on(t.sourceId, t.configCommit, t.nextRetryAt)
+      .where(sql`${t.gaveUpAt} IS NOT NULL`),
   ],
 );
 

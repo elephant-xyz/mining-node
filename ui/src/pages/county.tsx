@@ -318,6 +318,7 @@ function SourceRow({ source: s }: { source: Source }) {
             </>
           )}
           {s.retrying ? ` · ${short(s.retrying)} retrying` : null}
+          {s.unavailable ? ` · ${short(s.unavailable)} unavailable` : null}
           {s.dates?.failed ? ` · ${count(s.dates.failed)} dates fail` : null}
           {s.error ? ` · ${s.error}` : null}
         </div>

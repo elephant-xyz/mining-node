@@ -64,6 +64,8 @@ function sentence(kind: FailureKind, place: string, n: number) {
       return `${place} cannot list ${some(n, "date")}`;
     case "download":
       return `${place} cannot download ${some(n, "record")}`;
+    case "unavailable":
+      return `${place} gave up on ${some(n, "record")}`;
     case "join":
       return `${place} cannot be joined`;
     case "publish":
@@ -163,7 +165,8 @@ export function problemRows(
         row: {
           ...row,
           key: place(own[0]!),
-          state: "slowed" as const,
+          // Nothing waits for these any more.
+          state: (kind === "unavailable" ? "rejected" : "slowed") as State,
           step: stepOf(kind),
           title: sentence(kind, `${name(county)} ${group}`, n),
           why: hint ?? main(sorted),

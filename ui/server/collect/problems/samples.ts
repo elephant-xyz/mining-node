@@ -74,6 +74,8 @@ const sample = (r: Row): Sample => ({
   attempts: r.attempts,
   retryAt: r.retryAt,
 });
+const failureOf = ({ gaveUp }: Failed) =>
+  gaveUp === null ? "download" : "unavailable";
 const download = (r: Failed): Sample =>
   sample({ ...r, source: null, at: null, retryAt: r.at });
 
@@ -146,7 +148,7 @@ function* unfinished(
 function* downloads(
   db: DatabaseSync,
   commit: string,
-  { group: source, code }: Question,
+  { group: source, kind, code }: Question,
   through: string,
 ): Generator<void, Sample[]> {
   const found: Sample[] = [];
@@ -156,7 +158,10 @@ function* downloads(
     if (run === null) continue;
     for (const rows of failedDownloads(db, commit, source, run)) {
       for (const r of rows)
-        if (alike(causeName(r.error) ?? NO_CAUSE) === wanted)
+        if (
+          failureOf(r) === kind &&
+          alike(causeName(r.error) ?? NO_CAUSE) === wanted
+        )
           found.push(download(r));
       if (found.length >= LIMIT) return found.slice(0, LIMIT);
       yield;
@@ -217,6 +222,7 @@ export function* readSamples(
     case "list":
       return yield* dates(db, commit, question, through);
     case "download":
+    case "unavailable":
       return yield* downloads(db, commit, question, through);
     case "join":
       return joins(db, commit, question);
@@ -245,7 +251,7 @@ export function* findFailing(
       for (const rows of failedDownloads(db, commit, group, run)) {
         for (const r of rows)
           if (`${r.key} ${r.row}`.toLowerCase().includes(wanted))
-            found.push({ ...download(r), group, kind: "download" });
+            found.push({ ...download(r), group, kind: failureOf(r) });
         if (found.length >= LIMIT) return found.slice(0, LIMIT);
         yield;
       }

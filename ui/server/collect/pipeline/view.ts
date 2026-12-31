@@ -100,6 +100,7 @@ const UNKNOWN: SourceFacts = {
   progress: {},
   failedDates: 0,
   retrying: 0,
+  unavailable: 0,
   stubborn: { names: [], error: null },
   lastTen: 0,
   lastHour: 0,
@@ -122,7 +123,10 @@ const isChallenged = ({ county, pacers }: Facts, id: string) => {
 
 /** Records that can be downloaded now, not only tried again later. */
 const left = (source: Source) =>
-  Math.max(0, (source.total ?? 0) - source.done - source.retrying);
+  Math.max(
+    0,
+    (source.total ?? 0) - source.done - source.retrying - source.unavailable,
+  );
 /** Whether the walk or the list itself still has to go on. */
 const isOpen = (source: Source) =>
   !source.complete &&
@@ -147,7 +151,7 @@ const mayBring = (source: Source) =>
 function sourceOf(facts: Facts, id: string, now: number): Source {
   const { county, plan, sources, stored, pacers, active } = facts;
   const settings = county.settings.sources?.[id];
-  const { progress, failedDates, retrying, lastTen, walk } =
+  const { progress, failedDates, retrying, unavailable, lastTen, walk } =
     sources.get(id) ?? UNKNOWN;
   const kind = kindOf(county, plan, id);
   // The node's own defaults, see `resolveSourceConfig`.
@@ -211,7 +215,7 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
   const usual = facts.paces.sources.get(id);
   const pace = pausedUntil ? usual : alive(usual, now);
   if (!complete && !facts.switching) {
-    const rest = Math.max(0, (total ?? 0) - done - retrying);
+    const rest = Math.max(0, (total ?? 0) - done - retrying - unavailable);
     const minutes = minutesLeft(rest, lastTen, pace);
     if (kind === "list" && rest && minutes !== null)
       etaAt = now + minutes * MINUTE;
@@ -229,6 +233,7 @@ function sourceOf(facts: Facts, id: string, now: number): Source {
     total,
     done,
     retrying,
+    unavailable,
     active: active.get(`${id}/fetch`) ?? 0,
     perMinute: facts.switching ? null : lastTen / 10,
     etaAt: etaAt && wholeMinute(Math.max(etaAt, pausedUntil ?? 0)),
@@ -347,7 +352,7 @@ function groupOf(
               ? sum
               : sum === null || s.total === null
                 ? null
-                : sum + Math.max(0, s.total - s.done),
+                : sum + Math.max(0, s.total - s.done - s.unavailable),
           0,
         );
     return { id: `${dataset}/${id}`, feeds, count, join, missing };
