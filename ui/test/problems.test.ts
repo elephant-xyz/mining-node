@@ -181,12 +181,54 @@ test("reads failing downloads per source and what most of them say", () => {
         { text: "HTTP 500 for 1", count: 2 },
         { text: "Timeout", count: 2 },
       ],
+      gaveUp: [],
     },
   ]);
   // The node leaves dates alone that a walk no longer goes back to.
   request({ run: "2024-12-31-backfill-1", attempts: 9, error: "Timeout" });
   const [clerk] = finish(readFacts(db, "new", () => "2025-01-01")).downloads;
   assert.equal(clerk!.runs, 2);
+});
+
+test("tells records that were given up apart from those that are tried again", () => {
+  const { db, request } = county();
+  db.exec("INSERT INTO sources VALUES ('clerk', 'new', '{}')");
+  request({ run: "2025-01-02", attempts: 13, error: "Restricted parcel" });
+  db.exec("UPDATE requests SET gave_up_at = 5");
+  request({ run: "2025-01-02", attempts: 2, error: "Restricted parcel" });
+  const facts = finish(readFacts(db, "new"));
+  const reasons = failuresOf(facts);
+  assert.deepEqual(
+    reasons.map((r) => [r.kind, r.code, r.count]),
+    [
+      ["download", "Restricted parcel", 1],
+      ["unavailable", "Restricted parcel", 1],
+    ],
+  );
+  const tries = reasons.map((r) =>
+    finish(readSamples(db, "new", { county: "lake", ...r })).map(
+      (found) => found.attempts,
+    ),
+  );
+  assert.deepEqual(tries, [[2], [13]]);
+  const rows = problemRows(
+    { items: [], reasons: reasons.map((r) => ({ county: "lake", ...r })) },
+    [],
+  );
+  assert.deepEqual(
+    rows.map((r) => [r.state, r.title]),
+    [
+      ["slowed", "lake clerk cannot download 1 record"],
+      ["rejected", "lake clerk gave up on 1 record"],
+    ],
+  );
+  // The dashboard may be newer than the node.
+  db.exec("DROP INDEX requests_given_up");
+  db.exec("ALTER TABLE requests DROP COLUMN gave_up_at");
+  assert.deepEqual(
+    failuresOf(finish(readFacts(db, "new"))).map((r) => [r.kind, r.count]),
+    [["download", 2]],
+  );
 });
 
 test("tells every kind of failure with the records behind it", () => {
@@ -350,6 +392,7 @@ const source = (o: Partial<Source>): Source => ({
   total: null,
   done: 0,
   retrying: 0,
+  unavailable: 0,
   active: 0,
   perMinute: null,
   etaAt: null,
@@ -463,7 +506,7 @@ test("joins equal causes and leaves ordinary retries out", () => {
             reasons: [],
             steps: [],
             joins: [],
-            downloads: [{ source: "clerk", runs: 7, errors: [] }],
+            downloads: [{ source: "clerk", runs: 7, errors: [], gaveUp: [] }],
           },
         ],
       ]),

@@ -378,6 +378,7 @@ test("tells when the work ends, what is paused and what needs a person", () => {
   const idle = {
     failedDates: 0,
     retrying: 0,
+    unavailable: 0,
     stubborn: { names: [], error: null },
     lastTen: 0,
     lastHour: 0,
@@ -815,4 +816,26 @@ test("follows other data groups within seconds", async (t) => {
     ),
     Effect.runPromise,
   );
+});
+
+test("counts records that were given up apart, also before the node knows any", () => {
+  const { db } = database();
+  db.exec("DELETE FROM requests; DELETE FROM sources");
+  db.prepare("INSERT INTO sources VALUES ('assessor', 'new', ?)").run(
+    JSON.stringify({ list: "list-1", expected: 10, listDone: true }),
+  );
+  const fail = db.prepare(
+    `INSERT INTO requests (source_id, config_commit, run_id, record_index, record_key, row, attempts, next_retry_at, last_error)
+     VALUES ('assessor', 'new', 'list-1', ?, 'r-hash', '{"parcel_id":"1"}', 13, 9, 'Restricted parcel')`,
+  );
+  for (const i of [1, 2, 3]) fail.run(i);
+  db.exec("UPDATE requests SET gave_up_at = 5 WHERE record_index < 3");
+  const read = () => {
+    const facts = readSources(db, county, plan, Date.now()).get("assessor")!;
+    return [facts.retrying, facts.unavailable];
+  };
+  assert.deepEqual(read(), [1, 2]);
+  db.exec("DROP INDEX requests_given_up");
+  db.exec("ALTER TABLE requests DROP COLUMN gave_up_at");
+  assert.deepEqual(read(), [3, 0]);
 });

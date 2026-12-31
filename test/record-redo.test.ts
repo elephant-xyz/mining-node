@@ -264,6 +264,8 @@ async function countyOnB(
     start: (extra: Record<string, unknown>) => ask<RedoResult>("start", extra),
     stop: (extra: Record<string, unknown>) =>
       ask<RedoStopResult>("stop", extra),
+    retryGivenUp: (extra: Record<string, unknown>) =>
+      ask<{ records: number }>("retryGivenUp", extra),
     status: () => h.invoke<RedoStatus>("RecordRedo", fips, "status"),
     step: (archiveId: string, transformId: string) =>
       db
@@ -1029,5 +1031,44 @@ test("nothing is redone unless an operator asks", async (t) => {
   assert.equal(
     n.db.$count(steps, inArray(steps.status, ["completed"])).sync(),
     6,
+  );
+});
+
+test("downloads that were given up are tried again when asked, once per request", async (t) => {
+  const n = await countyOnB(t);
+  const row = (recordIndex: number, gaveUpAt: number | null) => ({
+    sourceId: "assessor",
+    configCommit: n.active.plan.configCommit,
+    runId: "list-1",
+    recordIndex,
+    recordKey: `r-${recordIndex}`,
+    row: "{}",
+    attempts: 13,
+    nextRetryAt: 9e12,
+    gaveUpAt,
+  });
+  n.db
+    .insert(requests)
+    .values([row(1, 5), row(2, 5), row(3, null)])
+    .run();
+  const due = () =>
+    n.db
+      .select()
+      .from(requests)
+      .orderBy(requests.recordIndex)
+      .all()
+      .map((r) => r.nextRetryAt);
+  const some = { source: "assessor", recordKeys: ["r-1", "r-3"] };
+  assert.equal((await n.retryGivenUp(some)).records, 1);
+  assert.deepEqual(due(), [0, 9e12, 9e12]);
+  n.db.update(requests).set({ nextRetryAt: 9e12 }).run();
+  await n.retryGivenUp(some);
+  assert.deepEqual(due(), [9e12, 9e12, 9e12], "the same request again");
+  const all = { source: "assessor", requestId: "op-2" };
+  assert.equal((await n.retryGivenUp(all)).records, 2);
+  assert.deepEqual(due(), [0, 0, 9e12]);
+  await assert.rejects(
+    n.retryGivenUp({ transform: "tax", requestId: "op-3" }),
+    /Name a source/,
   );
 });

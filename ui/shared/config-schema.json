@@ -413,6 +413,10 @@
               "minimum": 1000,
               "maximum": 86400000
             },
+            "giveUp": {
+              "description": "Stop waiting for a download that keeps failing",
+              "type": "boolean"
+            },
             "pacing": {
               "description": "How fast this source is asked",
               "type": "object",
@@ -695,6 +699,11 @@
         "type": "integer",
         "minimum": 1000,
         "maximum": 86400000
+      },
+      "giveUp": {
+        "default": true,
+        "description": "Stop waiting for a download that keeps failing",
+        "type": "boolean"
       },
       "pacing": {
         "description": "How fast the county's sites are asked",

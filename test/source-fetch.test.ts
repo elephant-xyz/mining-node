@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { eq, gt, sql } from "drizzle-orm";
+import { eq, gt, isNotNull, sql } from "drizzle-orm";
 import { readList } from "../src/cli-prepare.ts";
 import { CliTransportError } from "../src/cli-serve.ts";
 import { adoptConfig, switchPlan } from "../src/config-change.ts";
@@ -1854,4 +1854,175 @@ test("SourceWorker/advanceBatched reuses an already stored source archive withou
   assert.deepEqual(n.fetched, ["1", "2"]);
   assert.equal(n.db.select().from(records).all().length, 2);
   assert.equal(n.db.select().from(requests).all().length, 0);
+});
+
+const DAY_MS = 86_400_000;
+const restricted = {
+  ok: false as const,
+  report: { error_kind: "workflow_failed", error: "Error: Restricted parcel" },
+};
+/** Lets the source try until nothing is waited for, a day at a time. */
+async function wearOut(n: {
+  h: { advanceClock: (ms: number) => void };
+  advance: () => Promise<unknown>;
+}) {
+  for (let i = 0; i < 25; i++) {
+    n.h.advanceClock(DAY_MS / 4);
+    await n.advance();
+  }
+}
+
+test("a list is done without a record that was given up, which is tried again a season later", async (t) => {
+  let ok = false;
+  const n = await pinal(t, {
+    ids: ["1", "2"],
+    fetch: async (row) =>
+      idOf(row) === "1" && !ok ? restricted : { ok: true, report: {} },
+  });
+  await n.advance();
+  assert.equal((await n.status()).listDone, false);
+  await wearOut(n);
+  const done = await n.status();
+  assert.equal(done.listDone, true);
+  assert.equal(done.prepared, 1);
+  assert.equal(done.error, undefined);
+  assert.deepEqual(done.retries, []);
+  const left = n.db.select().from(requests).all();
+  assert.equal(left.length, 1);
+  assert.ok(left[0].gaveUpAt);
+  assert.match(left[0].lastError ?? "", /Restricted parcel/);
+
+  const tried = n.fetched.length;
+  await n.advance();
+  assert.equal(n.fetched.length, tried);
+  // Still refused: it is left alone for another season.
+  n.h.advanceClock(91 * DAY_MS);
+  await n.advance();
+  await n.advance();
+  assert.equal(n.fetched.length, tried + 1);
+  assert.equal((await n.status()).listDone, true);
+
+  ok = true;
+  n.h.advanceClock(91 * DAY_MS);
+  await n.advance();
+  assert.deepEqual(n.db.select().from(requests).all(), []);
+  assert.equal(n.db.select().from(records).all().length, 2);
+  assert.equal((await n.status()).prepared, 2);
+});
+
+test("with giveUp: false a record is waited for as long as it takes", async (t) => {
+  const n = await pinal(t, {
+    ids: ["1"],
+    source: { giveUp: false },
+    fetch: async () => restricted,
+  });
+  await n.advance();
+  await wearOut(n);
+  assert.equal(n.db.select().from(requests).get()?.gaveUpAt, null);
+  assert.equal((await n.status()).listDone, false);
+});
+
+test("a site that is down is not given up like a record it refuses", async (t) => {
+  const n = await pinal(t, { ids: ["1"], fetch: async () => broken });
+  await n.advance();
+  await wearOut(n);
+  assert.equal(n.db.select().from(requests).get()?.gaveUpAt, null);
+  assert.equal((await n.status()).listDone, false);
+});
+
+test("a day no longer fails once its last record was given up, and listed again it starts afresh", async (t) => {
+  let ok = false;
+  const n = await dated(
+    t,
+    { "2026-12-01": ["a", "b"] },
+    { backfill: { startFrom: "2026-12-01", through: "2026-12-01" } },
+    async (row) =>
+      idOf(row) === "a" && !ok ? restricted : { ok: true, report: {} },
+  );
+  await n.advance();
+  assert.equal((await n.status()).retries?.length, 1);
+  await wearOut(n);
+  const done = await n.status();
+  assert.deepEqual(done.retries, []);
+  assert.equal(done.error, undefined);
+  assert.equal(n.db.$count(requests).sync(), 1);
+
+  // The same run once more: the row must neither clash nor keep the day unlisted.
+  ok = true;
+  const saved = n.db.select().from(sources).get()!.progress;
+  n.db
+    .update(sources)
+    .set({ progress: { ...saved, cursor: "2026-12-01" } })
+    .run();
+  await n.advance();
+  assert.deepEqual(n.listed, ["2026-12-01", "2026-12-01"]);
+  assert.deepEqual(n.db.select().from(requests).all(), []);
+  assert.equal(n.db.select().from(records).all().length, 2);
+});
+
+test("a record that was given up stays so when the site is down on its next try, and is not forgotten", async (t) => {
+  let answer: "refused" | "down" | "ok" = "refused";
+  const n = await dated(
+    t,
+    { "2026-12-01": ["a"] },
+    { backfill: { startFrom: "2026-12-01", through: "2026-12-01" } },
+    async () =>
+      answer === "refused"
+        ? restricted
+        : answer === "down"
+          ? broken
+          : { ok: true, report: {} },
+  );
+  await n.advance();
+  await wearOut(n);
+  answer = "down";
+  n.h.advanceClock(91 * DAY_MS);
+  await n.advance();
+  const left = n.db.select().from(requests).get()!;
+  assert.ok(left.gaveUpAt);
+  assert.match(left.lastError ?? "", /HTTP 500/);
+  answer = "ok";
+  n.h.advanceClock(31 * DAY_MS);
+  await n.advance();
+  assert.deepEqual(n.db.select().from(requests).all(), []);
+  assert.equal(n.db.select().from(records).all().length, 1);
+});
+
+test("a record that a join waits for is never given up", async (t) => {
+  const joined: CountyPlan = {
+    ...plan,
+    datasets: Object.fromEntries(
+      Object.entries(plan.datasets).map(([id, dataset]) => [
+        id,
+        { ...dataset, assemble: "join.js" },
+      ]),
+    ),
+  };
+  const n = await pinal(t, { ids: ["1"], fetch: async () => restricted });
+  const advance = () => advanceSource(n.h, n.c, joined, "assessor");
+  await advance();
+  await wearOut({ h: n.h, advance });
+  assert.ok(n.db.select().from(requests).get()!.attempts > 13);
+  assert.equal(n.db.select().from(requests).get()!.gaveUpAt, null);
+});
+
+test("raising backfill.through also leaves the older records alone that were given up", async (t) => {
+  const source = {
+    backfill: { startFrom: "2026-12-02", through: "2026-12-01" },
+  };
+  const days = { "2026-12-02": ["b"], "2026-12-01": ["a"] };
+  const n = await dated(t, days, source, async () => restricted);
+  await n.advance();
+  // One failed day a turn.
+  await wearOut(n);
+  await wearOut(n);
+  assert.equal(n.db.$count(requests, isNotNull(requests.gaveUpAt)).sync(), 2);
+  const own = structuredClone(n.c);
+  own.sources!.assessor.backfill!.through = "2026-12-02";
+  const before = n.fetched.length;
+  n.h.advanceClock(91 * DAY_MS);
+  n.cfg.counties.pinal = own;
+  for (let i = 0; i < 2; i++)
+    await advanceSource(n.h, own, datedPlan, "assessor");
+  assert.deepEqual(n.fetched.slice(before), ["b"]);
 });

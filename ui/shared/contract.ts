@@ -122,6 +122,8 @@ export type Source = {
   done: number;
   /** Records whose download failed and is tried again later. */
   retrying: number;
+  /** Records the node stopped waiting for. It asks again much later. */
+  unavailable: number;
   /** Downloads in progress. */
   active: number;
   perMinute: number | null;
@@ -377,6 +379,7 @@ export type Problem = {
 export const FAILURES = {
   list: "download", // dates of which the site shows no list
   download: "download",
+  unavailable: "download", // given up for now
   join: "join",
   retrying: "transform", // the transform is tried again
   blocked: "transform", // one record holds up the others

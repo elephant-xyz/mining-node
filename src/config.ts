@@ -277,6 +277,10 @@ const sourceOverride = z.strictObject({
     .max(86400000)
     .optional()
     .describe("Milliseconds before a failed download is tried again"),
+  giveUp: z
+    .boolean()
+    .optional()
+    .describe("Stop waiting for a download that keeps failing"),
   pacing: sourcePolicy.optional().describe("How fast this source is asked"),
   requiresDisclaimer: z.boolean().optional(),
   login: login.optional(),
@@ -402,6 +406,10 @@ const source = z
       .max(86400000)
       .default(60000)
       .describe("Milliseconds before a failed download is tried again"),
+    giveUp: z
+      .boolean()
+      .default(true)
+      .describe("Stop waiting for a download that keeps failing"),
     pacing: countyPolicy
       .prefault({})
       .describe("How fast the county's sites are asked"),
@@ -790,6 +798,7 @@ type ResolvedSourceKeys =
   | "params"
   | "timeoutMs"
   | "retryMs"
+  | "giveUp"
   | "requiresDisclaimer";
 export type ResolvedSourceConfig = SourceOverrideConfig &
   Required<Pick<SourceOverrideConfig, ResolvedSourceKeys>> & {
@@ -925,6 +934,7 @@ export function resolveSourceConfig(
     batchSize: override?.batchSize,
     timeoutMs: override?.timeoutMs ?? 300000,
     retryMs: override?.retryMs ?? c.retryMs,
+    giveUp: override?.giveUp ?? c.giveUp,
     pacing: policy.parse({ ...c.pacing, ...override?.pacing }),
     requiresDisclaimer: override?.requiresDisclaimer ?? c.requiresDisclaimer,
     login: override?.login ?? c.login,

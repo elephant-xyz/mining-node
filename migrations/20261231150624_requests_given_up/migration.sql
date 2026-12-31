@@ -1,0 +1,2 @@
+ALTER TABLE `requests` ADD `gave_up_at` integer;--> statement-breakpoint
+CREATE INDEX `requests_given_up` ON `requests` (`source_id`,`config_commit`,`next_retry_at`) WHERE "requests"."gave_up_at" IS NOT NULL;

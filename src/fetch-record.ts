@@ -33,10 +33,12 @@ import {
 import { records, requests, steps } from "./county-schema.ts";
 import {
   buildConsumer,
+  datasetsForSource,
   sourceArchiveKey,
   sourceConsumersFromPlan,
   type StorageArchiveRef,
 } from "./input-state.ts";
+import { failureClass, giveUpFor, retryDelay } from "./give-up.ts";
 import { paced } from "./mining-worker.ts";
 import { writeJson } from "./mortgage-publish.ts";
 import { permitMs, type PacingTarget } from "./pacer.ts";
@@ -221,12 +223,28 @@ export function saveDownload(
   const { plan, sourceId, runId, recordIndex } = input;
   const { configCommit } = plan;
   if (got.outcome === "failed") {
-    const { retryMs } = resolveSourceConfig(input.c, sourceId);
+    const { retryMs, giveUp } = resolveSourceConfig(input.c, sourceId);
+    // A bulk file is all its source has, and a redo's record waits for its own.
+    const mayEnd =
+      runId !== CATCH_UP_RUN &&
+      !runId.startsWith("bulk-") &&
+      // A join starts once it has every record, and would go without this one.
+      !datasetsForSource(input.plan, sourceId).some((d) => d.assemble);
+    // Its run is over, so one that was given up before stays so: nothing else
+    // would come back for it.
+    const pause = readRequest(db, input)?.gaveUpAt
+      ? giveUp
+        ? failureClass(got.error).pause
+        : retryDelay(got.attempts, retryMs)
+      : giveUp && mayEnd
+        ? giveUpFor(got.error, got.attempts, retryMs)
+        : undefined;
     db.update(requests)
       .set({
         attempts: got.attempts + 1,
         lastError: got.error,
-        nextRetryAt: at + Math.min(86400000, retryMs * 2 ** got.attempts),
+        nextRetryAt: at + (pause ?? retryDelay(got.attempts, retryMs)),
+        gaveUpAt: pause === undefined ? null : at,
       })
       .where(thisRequest(input))
       .run();

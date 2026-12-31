@@ -19,6 +19,8 @@ export type Facts = {
     runs: number;
     /** The most frequent first, those that differ only in numbers as one. */
     errors: { text: string | null; count: number }[];
+    /** The same of those that the node gave up. */
+    gaveUp: { text: string | null; count: number }[];
   }[];
   /** Transforms that are tried again, or held up by one record. */
   steps: {
@@ -150,7 +152,16 @@ export type Failed = {
   at: number;
   index: number;
   error: string | null;
+  gaveUp: number | null;
 };
+/** False for the database of a node that is older than this dashboard. */
+export const keepsGivenUp = (db: DatabaseSync) =>
+  !!db
+    .prepare(
+      "SELECT 1 FROM pragma_table_info('requests') WHERE name = 'gave_up_at'",
+    )
+    .get();
+
 /** Failed downloads of one run in pages, the next to be tried first. */
 export function* failedDownloads(
   db: DatabaseSync,
@@ -160,7 +171,8 @@ export function* failedDownloads(
 ): Generator<Failed[]> {
   const page = db.prepare(
     `SELECT record_key AS key, row, attempts, next_retry_at AS at,
-            record_index AS "index", last_error AS error
+            record_index AS "index", last_error AS error,
+            ${keepsGivenUp(db) ? "gave_up_at" : "NULL"} AS gaveUp
      FROM requests WHERE source_id = ? AND config_commit = ? AND run_id = ?
        AND (next_retry_at, record_index) > (?, ?)
      ORDER BY next_retry_at, record_index LIMIT ${PAGE}`,
@@ -200,7 +212,9 @@ function* readDownloads(
   const found: Facts["downloads"] = [];
   for (const { id: source } of sources) {
     const one = { source, runs: 0 };
-    const errors = new Map<string, { text: string | null; count: number }>();
+    type Errors = Map<string, { text: string | null; count: number }>;
+    const waiting: Errors = new Map();
+    const over: Errors = new Map();
     const retries = new Set(
       retriesOf(db, commit, source).map(({ run }) => run),
     );
@@ -210,7 +224,8 @@ function* readDownloads(
       // The date that is walked now is not among them yet.
       if (retries.has(run)) one.runs++;
       for (const rows of failedDownloads(db, commit, source, run)) {
-        for (const { error } of rows) {
+        for (const { error, gaveUp } of rows) {
+          const errors = gaveUp === null ? waiting : over;
           const text = causeName(error);
           const key = text === null ? "" : alike(text);
           const known = errors.get(key);
@@ -226,9 +241,10 @@ function* readDownloads(
         yield;
       }
     }
-    if (!errors.size) continue;
-    const all = [...errors.values()].toSorted((a, b) => b.count - a.count);
-    found.push({ ...one, errors: all });
+    if (!waiting.size && !over.size) continue;
+    const sorted = (errors: Errors) =>
+      [...errors.values()].toSorted((a, b) => b.count - a.count);
+    found.push({ ...one, errors: sorted(waiting), gaveUp: sorted(over) });
   }
   return found;
 }
@@ -295,14 +311,16 @@ export function failuresOf({
   joins,
 }: Pick<Facts, "downloads" | "steps" | "joins">): Omit<Reason, "county">[] {
   return [
-    ...downloads.flatMap(({ source, errors }) =>
-      errors.map(({ text, count }) => ({
-        group: source,
-        transform: "",
-        kind: "download" as const,
-        code: text ?? NO_CAUSE,
-        count,
-      })),
+    ...downloads.flatMap(({ source, errors, gaveUp }) =>
+      (["download", "unavailable"] as const).flatMap((kind) =>
+        (kind === "download" ? errors : gaveUp).map(({ text, count }) => ({
+          group: source,
+          transform: "",
+          kind,
+          code: text ?? NO_CAUSE,
+          count,
+        })),
+      ),
     ),
     ...joins.map(({ id, error }) => ({
       group: id,

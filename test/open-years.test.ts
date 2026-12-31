@@ -188,6 +188,13 @@ test("a year is open until its days are listed and its records are through", asy
     ...ends,
     "2022": "records have to be downloaded",
   });
+  // One that was given up holds a year open only like a rejected one does.
+  c.db.update(requests).set({ gaveUpAt: 1 }).run();
+  assert.deepEqual(await c.open(), ends);
+  assert.equal(
+    (await c.open({ withRejected: false }))["2022"],
+    "records have to be downloaded",
+  );
   c.db.delete(requests).run();
 
   for (const status of [

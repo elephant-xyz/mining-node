@@ -599,7 +599,14 @@ const collect = Effect.gen(function* () {
       totals: {
         prepare: total(perMinute(downloads), {
           waiting: complete
-            ? sum(sources.map((s) => (s.total ?? s.done) - s.done))
+            ? sum(
+                sources.map(
+                  (s) =>
+                    (s.total ?? s.done + s.unavailable) -
+                    s.done -
+                    s.unavailable,
+                ),
+              )
             : null,
           active: sum(sources.map((s) => s.active)),
         }),

@@ -52,6 +52,7 @@ import {
   type CountyDbs,
 } from "./county-db.ts";
 import { scriptsOf, type CountyPlan } from "./county-plan.ts";
+import { retryGivenUp } from "./give-up.ts";
 import {
   county,
   datasets,
@@ -314,6 +315,8 @@ async function tryStoppedAgain(db: CountyDb, plan: CountyPlan) {
     .orderBy(sql`rowid`)
     .all()
     .map(({ rowid }) => rowid);
+  // The source takes them once nothing else is left to download.
+  retryGivenUp(db, plan.configCommit, Object.keys(plan.sources));
   let at = 0;
   await inChunks({ db }, (tx) => {
     const page = stopped.slice(at, (at += CHUNK));

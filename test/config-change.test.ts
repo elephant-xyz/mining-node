@@ -1182,6 +1182,33 @@ test("new scripts try the rejected steps of joined records again", async (t) => 
   assert.equal(db.select().from(steps).where(joined).get()!.status, "ready");
 });
 
+for (const [how, rowsMove] of [
+  ["alone", false],
+  ["that move the rows", true],
+] as const)
+  test(`new scripts ${how} let downloads that were given up be tried again, and no others`, async (t) => {
+    const db = await openTestCounty(t);
+    halfway(db);
+    await adoptConfig(db, sacramento);
+    db.delete(requests).run();
+    const later = { attempts: 13, nextRetryAt: 9e12 };
+    addRequest(db, sacramento, "assessor", "8", { ...later, gaveUpAt: 5 });
+    addRequest(db, sacramento, "assessor", "9", later);
+    await switchPlan(db, under(B), sacramento, rowsMove);
+    assert.deepEqual(
+      db
+        .select()
+        .from(requests)
+        .orderBy(asc(requests.recordIndex))
+        .all()
+        .map((r) => [r.recordIndex, r.nextRetryAt, r.gaveUpAt]),
+      [
+        [8, 0, 5],
+        [9, 9e12, null],
+      ],
+    );
+  });
+
 test("new scripts cut short between any two writes end the same when they run again, or when the rows move after all", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 5000 });
   const first = everything(A);
@@ -1208,7 +1235,7 @@ test("new scripts cut short between any two writes end the same when they run ag
     const db = await partlyFailed();
     const args = [writes, db, everything(B), first] as const;
     if (!(await crashesAfter(...args, switchPlan))) {
-      assert.equal(writes, 3);
+      assert.equal(writes, 4);
       break;
     }
     assert.equal(isCurrentVersion(db, first), writes === 0);
