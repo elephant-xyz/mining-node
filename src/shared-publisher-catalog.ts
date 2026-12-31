@@ -247,14 +247,8 @@ async function runBounded<T>(
   }
 }
 
-/** `kept`: its package was read back, but the deletion after that failed. */
-type YearState =
-  | "reading"
-  | "failed"
-  | "read"
-  | "dropping"
-  | "kept"
-  | "dropped";
+/** A catalog of 0.1.655 to 0.1.663 can also have `reading`, `read` or `kept`. */
+type YearState = "failed" | "dropping" | "dropped";
 
 export type PackagedYear = {
   year: string;
@@ -849,6 +843,34 @@ export class SharedPublisherCatalog {
         },
       );
     return changed;
+  }
+
+  /**
+   * The input archives of what the next CAR takes, or "" for an output that
+   * does not name one, like an adopted record.
+   */
+  async changedSources(): Promise<string[]> {
+    const { slot, legacy } = this.changed();
+    const sources = new Set<string>();
+    await this.forEachKeysetChunk<{ id: string; source: string | null }>(
+      `SELECT s.slot_id AS id,
+              w.record_json ->> '$.lineage.inputArchiveId' AS source
+       FROM slots s LEFT JOIN works w ON w.work_id = ${CURRENT}
+       WHERE s.slot_id > ? AND ${slot} ORDER BY s.slot_id LIMIT ?`,
+      "",
+      READ_CHUNK_SIZE,
+      (row) => row.id,
+      (rows) => {
+        for (const { source } of rows) sources.add(source ?? "");
+      },
+    );
+    if (
+      this.db
+        .prepare(`SELECT 1 FROM legacy_records WHERE ${legacy} LIMIT 1`)
+        .get()
+    )
+      sources.add("");
+    return [...sources];
   }
 
   /**

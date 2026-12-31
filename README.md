@@ -791,15 +791,15 @@ Mortgage CARs contain the scanned documents, so they can have more than 100 GB, 
 `garbageCollection.dropPublishedYears` deletes the scanned documents of a year from the CAR on this machine. The records stay, and with them every CID and the tables. The documents are then only on IPFS. The node does this between builds, for one year at a time, and only if all of this holds:
 
 - The year ended at least 60 days ago (in UTC), as its last mortgages come in after its end. It is not the oldest one of the group: the backfill goes back in time, so that one can still grow.
-- The county has nothing left to do for it: no day to list or to list again, also none before `through`, no record to download, transform or make again, and no output that the CAR lacks. Rejected records count as done. Work whose year is not known keeps all years. The log says once why a year stays.
-- Its package has been the same for a day, no proposal is open, and no change waits.
-- Both the Atlas repository and the public Atlas index name the current list of packages.
-- elephant-cli has read the whole package back from the gateway: every record and every document, each checked against its CID. A year of 25 GB takes hours. Before that, the node makes the smaller CAR once as a trial, so a full disk shows without a download. If the trial or the reading fails, nothing is deleted and the node tries that year again a day later. If only the deletion after it fails, it waits seven days before it reads the package again.
-- The new CAR has the same root and passes `validate`. Only then does it replace the old one.
+- The county has nothing left to do for it: no day to list or to list again, also none before `through`, no record to download, transform or make again, and no output that the CAR lacks. Work whose year is not known keeps all years. The log says once why a year stays.
+- None of its records were rejected, unless `garbageCollection.dropYearsWithRejected: true` is set. Then rejected records count as done. If a later script accepts them, the node downloads the documents of that year from IPFS once and uploads the year again with the new ones.
+- No proposal is open, and no change to a mortgage of that year waits. Changes to other years can wait: the next build takes them in.
+- Its upload is confirmed: both the Atlas repository and the public Atlas index name the current list of packages. The index does so only once Filebase reports every package of the list as pinned. The node does not read the documents back.
+- The new CAR has the same root and passes `validate`. Only then does it replace the old one. If this fails, nothing is deleted and the node tries that year again a day later.
 
 If a mortgage of such a year changes later, the node first downloads the other documents of that year again, because a package goes up as a whole. That needs the space of one year until the upload has ended. The new documents then stay until the year qualifies again.
 
-On APFS, Btrfs and XFS the new CAR shares its data with the old one and needs almost no space while both exist. It keeps the length of the old file, with holes in it: `du` shows its real size, and a tool that does not know holes copies it at full length. Files under `prepare/` are not touched. With `dropPublishedYears: false` no more documents are deleted. Those that are gone stay gone. Releases of elephant-cli without `upload --read-back` delete nothing.
+On APFS, Btrfs and XFS the new CAR shares its data with the old one and needs almost no space while both exist. It keeps the length of the old file, with holes in it: `du` shows its real size, and a tool that does not know holes copies it at full length. Files under `prepare/` are not touched. With `dropPublishedYears: false` no more documents are deleted. Those that are gone stay gone. Releases of elephant-cli without `hash --drop-sources` delete nothing.
 
 The node builds up to six publication groups at once. Uploads have their own limit: one CAR below 5 GB and one larger CAR at a time, so a large upload never delays builds or small uploads. A top-level `publishConcurrency: <number>` changes only the number of builds, and `publishConcurrency: false` lifts both limits. A change applies without a restart.
 

@@ -132,10 +132,22 @@ async function county(t: TestContext) {
       })
       .run();
   const open = async (
-    { pinCursor = 0, activePin = commit, of = plan, group = "Mortgage" } = {},
+    {
+      pinCursor = 0,
+      activePin = commit,
+      of = plan,
+      group = "Mortgage",
+      waiting = [] as string[],
+      withRejected = true,
+    } = {},
     years = ["2021", "2022", "2023", "2024", "2025", "2026"],
   ) => {
-    const why = await openYears(db, of, group, { activePin, pinCursor });
+    const why = await openYears(db, of, group, {
+      activePin,
+      pinCursor,
+      waiting,
+      withRejected,
+    });
     return Object.fromEntries(
       years.flatMap((y) => (why(y) ? [[y, why(y)]] : [])),
     );
@@ -155,7 +167,12 @@ test("a year is open until its days are listed and its records are through", asy
   c.record("2023-01-02-backfill-1", "skipped");
   // Only new scripts can change what was rejected.
   c.record("2024-01-02-backfill-1", "rejected");
+  c.record("2025-01-02-backfill-1", "rejected", "tax");
   assert.deepEqual(await c.open(), ends);
+  assert.deepEqual(await c.open({ withRejected: false }), {
+    ...ends,
+    "2024": "records were rejected",
+  });
 
   const day = { run: "", due: 1, attempt: 3 };
   c.progress({ ...listed, retries: [{ ...day, date: "2022-05-10" }] });
@@ -213,6 +230,30 @@ test("a year is open until its days are listed and its records are through", asy
     "2024": "outputs are not in the CAR yet",
   });
   assert.deepEqual(await c.open({ pinCursor: 1 }), ends);
+});
+
+test("what the publisher took but not yet published keeps only its own year open", async (t) => {
+  const c = await county(t);
+  c.progress(listed);
+  const [a, b] = ["2023-09-08-backfill-1", "2025-03-04-recent-2025-03-05"].map(
+    (run) => c.record(run, "completed").archiveId,
+  );
+  const why = "outputs are not in the CAR yet";
+  assert.deepEqual(await c.open({ waiting: [a] }), { ...ends, "2023": why });
+  assert.deepEqual(await c.open({ waiting: [a, b, b] }), {
+    ...ends,
+    "2023": why,
+    "2025": why,
+  });
+  // An adopted record, or one whose input is gone, can be of any year.
+  for (const unknown of ["", "s-gone"])
+    assert.deepEqual(
+      await c.open({ waiting: [a, unknown] }, ["2022", "2024"]),
+      {
+        "2022": why,
+        "2024": why,
+      },
+    );
 });
 
 test("another group's work does not keep a year open", async (t) => {

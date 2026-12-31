@@ -817,12 +817,6 @@ export function fakePublishCli(planReport: unknown) {
     }
     if (args[0] === "upload") {
       const name = args.includes("--package") && cliFlag(args, "--package");
-      if (args.includes("--read-back")) {
-        uploads.push("read " + name);
-        const packages = fakePackages(await carText(args[1]));
-        const root = packages[name as string];
-        return { ok: true, report: { root, read_back: true, records: 1 } };
-      }
       // Not of a whole CAR, which can be a sparse file of any size.
       const lacks = name ? (await readFakeCar(args[1])).lacks : [];
       const fetches = args.includes("--fetch-sources");
