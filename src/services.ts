@@ -110,7 +110,7 @@ import {
   recordFeeder,
   recordWorkflow,
 } from "./record-workflow.ts";
-import { cachedCarIntact } from "./car-cache.ts";
+import { cachedCarIntact, type areOnIpfs } from "./car-cache.ts";
 import { countyDbs, countyMigrated } from "./county-db.ts";
 import { countyJobs } from "./county-jobs.ts";
 import { PACKAGE_FIELDS } from "./cli-publish.ts";
@@ -153,6 +153,8 @@ export type ServiceOptions = {
   resolve?: ResolveCli;
   gate?: (target: PacingTarget, verify: () => Promise<void>) => Gate;
   atlas?: AtlasClient;
+  /** Replaced in tests. */
+  areOnIpfs?: typeof areOnIpfs;
   diskProbe?: DiskProbe;
   collectGarbage?: CollectGarbageFn;
   cliConfigsWatcher?: CliConfigsWatcher;
@@ -1101,6 +1103,7 @@ export function services(
     resolve: resolveSharedCli,
     readPinnedPlan,
     atlas: options?.atlas,
+    areOnIpfs: options?.areOnIpfs,
     limitPublish: publishLimiter.run,
     outsidePublish,
     limitUpload: uploadLanes.run,

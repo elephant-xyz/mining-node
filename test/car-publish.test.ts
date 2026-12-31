@@ -1594,8 +1594,9 @@ test("a replaced record that names another ZIP stops the cleanup", async (t) => 
 });
 
 test("a crash at any step leaves every record in its ZIP or in a checked CAR", async (t) => {
-  const { cfg, seed, run, atlas, zips, dir, faults, inputs } =
+  const { cfg, seed, run, atlas, zips, dir, faults, inputs, hooks } =
     await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
+  hooks.onIpfs = () => true;
   const all = [...Object.values(zips), await seed("d", "200=new")];
   const content = "100=one,101=two,200=new";
   const left = () => all.filter((zip) => existsSync(zip)).length;
@@ -2573,6 +2574,89 @@ test("at most the published, the proposed and the newest CAR stay", async (t) =>
   assert.deepEqual(await carNames(dir), [proposed.cid, waiting.cid].toSorted());
 });
 
+test("the published CAR goes before the upload once IPFS has it", async (t) => {
+  const { seed, run, compact, dir, atlas, network, hooks, inputs } =
+    await makePublisher(t);
+  await seed("100", "100=one");
+  const live = (await run()).pending!;
+  atlas.setPrStatus(live.pr, "merged");
+  await seed("200", "200=two");
+  network.offline = true;
+  const waiting = (await run()).lastBuild!;
+  // Without a proof it stays, and the next clean-up asks again.
+  assert.deepEqual(await carNames(dir), [live.cid, waiting.cid].toSorted());
+  const asked: string[][] = [];
+  let served = false;
+  hooks.onIpfs = (cids) => {
+    asked.push([...cids]);
+    return served;
+  };
+  await compact();
+  assert.deepEqual(await carNames(dir), [live.cid, waiting.cid].toSorted());
+  served = true;
+  await compact();
+  assert.deepEqual(asked, [[live.cid], [live.cid]]);
+  assert.deepEqual(await carNames(dir), [waiting.cid]);
+  // Without the file there is nothing to ask for.
+  await compact();
+  assert.equal(asked.length, 2);
+
+  // A failed upload and new records need only the newest CAR.
+  assert.match((await run()).error!, /offline/);
+  await seed("300", "300=three");
+  network.offline = false;
+  const sent = await run();
+  assert.equal(sent.stage, "published", sent.error);
+  atlas.setPrStatus(sent.pending!.pr, "closed");
+  await seed("400", "400=four");
+  const next = await run();
+  assert.equal(next.stage, "published", next.error);
+  assert.equal(
+    await readCar(dir, next.pending!.cid),
+    "100=one,200=two,300=three,400=four",
+  );
+  assert.equal(inputs.flat().length, 4);
+  atlas.setPrStatus(next.pending!.pr, "merged");
+  const merged = await run();
+  assert.equal(merged.stage, "unchanged", merged.error);
+  assert.equal(merged.last!.cid, next.pending!.cid);
+});
+
+test("the build itself deletes the published CAR, but never an open proposal", async (t) => {
+  const { seed, run, dir, atlas, network, hooks } = await makePublisher(t);
+  hooks.onIpfs = () => true;
+  await seed("100", "100=one");
+  const live = (await run()).pending!;
+  assert.deepEqual(await carNames(dir), [live.cid]);
+  atlas.setPrStatus(live.pr, "merged");
+  await seed("200", "200=two");
+  const proposed = (await run()).pending!;
+  assert.deepEqual(await carNames(dir), [proposed.cid]);
+  await seed("300", "300=three");
+  network.offline = true;
+  const waiting = (await run()).lastBuild!;
+  assert.deepEqual(await carNames(dir), [proposed.cid, waiting.cid].toSorted());
+});
+
+test("the published CAR stays for as long as previousCarDays says", async (t) => {
+  const { cfg, seed, run, dir, atlas, hooks } = await makePublisher(t);
+  Object.assign(cfg, {
+    garbageCollection: {
+      enabled: true,
+      dryRun: false,
+      retention: { previousCarDays: 7 },
+      diskPressure: { enabled: false },
+    },
+  });
+  hooks.onIpfs = () => true;
+  await seed("100", "100=one");
+  const live = (await run()).pending!;
+  atlas.setPrStatus(live.pr, "merged");
+  await seed("200", "200=two");
+  const { cid } = (await run()).pending!;
+  assert.deepEqual(await carNames(dir), [live.cid, cid].toSorted());
+});
+
 const readCar = (dir: string, cid: string) =>
   readFile(join(dir, "cars", cid + ".car"), "utf8");
 
@@ -3113,6 +3197,26 @@ test("a mortgage CAR goes out by year, and later only the years that changed", a
   assert.deepEqual(sentYears(uploads), ["2026", "tables"]);
   await merge(next.pending!.pr);
   assert.equal(listed().cid, fakeList(fakePackages(car + ",2026-4=four")));
+});
+
+test("a published CAR in packages goes only if IPFS has its list and every package", async (t) => {
+  const { seed, publish, merge, listed, dir, hooks } = await mortgages(t);
+  await seed("1", "2025-1=a");
+  await seed("2", "2026-2=b");
+  const { last } = await merge((await publish()).pending!.pr);
+  const packages = fakePackages("2025-1=a,2026-2=b");
+  const list = listed().cid;
+  const asked: string[][] = [];
+  hooks.onIpfs = (cids) => {
+    asked.push([...cids]);
+    return true;
+  };
+  await seed("3", "2026-3=three");
+  const next = await publish();
+  assert.deepEqual(asked, [[list, packages[2025], packages[2026]]]);
+  assert.deepEqual(await carNames(dir), [next.pending!.cid]);
+  assert.notEqual(next.pending!.cid, last!.cid);
+  await merge(next.pending!.pr);
 });
 
 test("an upload that fails between two years goes on with the rest", async (t) => {

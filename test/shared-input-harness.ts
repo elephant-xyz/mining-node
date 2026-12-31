@@ -87,6 +87,8 @@ export type HarnessHooks = {
   journal?: Map<string, unknown>;
   beforeInvoke?: (service: string, key: string, method: string) => void;
   onGet?: (service: string, key: string, stateKey: string) => void;
+  /** Whether IPFS has these CARs. Without it, nothing is there. */
+  onIpfs?: (cids: readonly string[]) => boolean;
 };
 
 export const COMMIT_A = "a".repeat(40);
@@ -537,6 +539,7 @@ export async function setupSharedNode(
       gate: openGate,
       resolve: async () => ({ cli, version: cliVersion }),
       atlas,
+      areOnIpfs: async (cids) => hooks?.onIpfs?.(cids) ?? false,
       diskProbe: async () => 500 * DECIMAL_GB,
     },
   );

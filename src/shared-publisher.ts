@@ -1,5 +1,6 @@
 import { buildInputBytes, publicationStorage } from "./build-space.ts";
 import {
+  areOnIpfs,
   downloadBaseline,
   localBaseline,
   packCar,
@@ -668,6 +669,8 @@ export function sharedPublisher(deps: {
   limitUpload?: LimitUpload;
   /** The node goes down: no command starts any more, and no step fails. */
   stopping?: AbortSignal;
+  /** Replaced in tests. */
+  areOnIpfs?: typeof areOnIpfs;
   /** Not while the node may still return to a release that cannot unpack. */
   mayPackCars?: () => boolean;
   /** Not while the node may still return to a release that needs them all. */
@@ -969,7 +972,13 @@ export function sharedPublisher(deps: {
     }
   }
 
-  /** Deletes what the newest CAR replaced, if that one is `intact`. */
+  const isCached = async (work: string, cid: string) =>
+    (await listDir(join(work, "cars"))).some((name) => cachedCid(name) === cid);
+
+  /**
+   * Deletes what the newest CAR replaced, if that one is `intact`. The published
+   * CAR goes as well, before the newest one is uploaded, if IPFS has it.
+   */
   async function reclaim(
     catalog: SharedPublisherCatalog,
     assignment: FencedAssignment,
@@ -988,24 +997,33 @@ export function sharedPublisher(deps: {
         checkCleanup(assignment),
       );
     }
-    const keep = [
-      newest.cid,
-      pending?.cid,
-      last?.cid ?? newest.atlasCid,
-      ...extraKeep,
-    ];
-    const { retention } = garbageCollectionConfig(await deps.load());
-    await pruneCars(
-      work,
-      new Set(keep.filter((cid) => typeof cid === "string")),
-      retention.previousCarDays,
-      now,
-      async () => {
-        if (!(await intact())) return false;
-        await checkCleanup(assignment);
-        return true;
-      },
+    const published = last?.cid ?? newest.atlasCid;
+    const keep = new Set(
+      [newest.cid, pending?.cid, published, ...extraKeep].filter(
+        (cid) => typeof cid === "string",
+      ),
     );
+    // Every later build starts from the newest CAR, which has these records too.
+    if (
+      published &&
+      published !== newest.cid &&
+      published !== pending?.cid &&
+      (await isCached(work, published))
+    ) {
+      const list = catalog.packagedAs(published);
+      const roots = list ? catalog.yearsOf(list).map(({ root }) => root) : [];
+      const served = await (deps.areOnIpfs ?? areOnIpfs)(
+        [list ?? published, ...roots],
+        assignment.publish.carBaseline?.gateway,
+      );
+      if (served) keep.delete(published);
+    }
+    const { retention } = garbageCollectionConfig(await deps.load());
+    await pruneCars(work, keep, retention.previousCarDays, now, async () => {
+      if (!(await intact())) return false;
+      await checkCleanup(assignment);
+      return true;
+    });
   }
 
   async function retirePublished(
@@ -1237,10 +1255,6 @@ export function sharedPublisher(deps: {
     const identity = plan.publicationIdentities?.[assignment.publicationGroup];
     const meta = catalog.readMeta();
     const newest = catalog.newestCar();
-    const isCached = async (cid: string) =>
-      (await listDir(join(work, "cars"))).some(
-        (name) => cachedCid(name) === cid,
-      );
     const builds = catalog.carBuilds(
       identity && JSON.stringify([publish.atlasRepo, key, identity]),
     );
@@ -1289,7 +1303,7 @@ export function sharedPublisher(deps: {
         !catalog.hasCid(s.lastBuild.cid) &&
         !catalog.readAttempt(s.lastBuild.cid) &&
         (await catalog.changedInputs()) > 0 &&
-        (await isCached(s.lastBuild.cid))
+        (await isCached(work, s.lastBuild.cid))
       )
         throw new Blocked(
           "Publisher catalog lost latest build CAR tracked by Restate; restore work directory before continuing",
@@ -1381,7 +1395,8 @@ export function sharedPublisher(deps: {
               : await localBaseline(work, last.cid, pinned, recovery);
           // A missing live CAR is already protected by CID. A damaged
           // cache still warrants suspending deletion until repaired.
-          if (!path && !intact && (await isCached(last.cid))) return false;
+          if (!path && !intact && (await isCached(work, last.cid)))
+            return false;
           const head = await atlasPage(
             liveAtlas(),
             assignment,
