@@ -940,13 +940,12 @@ export function sharedPublisher(deps: {
           groupCli(cli, plan, gKey, catalog),
           publicationStorage(gc),
         ),
-        openYears: () =>
-          openYears(
-            deps.countyDbs.get(fips),
-            plan,
-            publicationGroup,
-            catalog.readMeta(),
-          ),
+        openYears: async () =>
+          openYears(deps.countyDbs.get(fips), plan, publicationGroup, {
+            ...catalog.readMeta(),
+            waiting: await catalog.changedSources(),
+            withRejected: gc.dropYearsWithRejected,
+          }),
         kept: (why) => {
           const group = `${fips}~${gKey}`;
           if (keptYears.get(group) === why) return;

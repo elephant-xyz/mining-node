@@ -624,7 +624,13 @@ const garbageCollection = z.strictObject({
     .boolean()
     .default(true)
     .describe(
-      "Delete the scanned documents of a finished year from this machine once its package is in the public Atlas and was read back in full",
+      "Delete the scanned documents of a finished year from this machine once the public Atlas confirms the upload of its package and nothing of that year waits",
+    ),
+  dropYearsWithRejected: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Delete the documents of a finished year even if records of it were rejected. If a later script accepts one, the node downloads the year from IPFS and uploads it again",
     ),
   schedule: z
     .string()

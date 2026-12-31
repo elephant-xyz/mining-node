@@ -20,10 +20,15 @@ import {
   dropSources,
   requireBaseline,
 } from "../src/car-cache.ts";
-import { isSharedInputCounty, readConfig } from "../src/config.ts";
+import {
+  garbageCollectionConfig,
+  isSharedInputCounty,
+  readConfig,
+} from "../src/config.ts";
 import { openCountyDb } from "../src/county-db.ts";
 import { planCounty } from "../src/county-plan.ts";
-import { requests, sources } from "../src/county-schema.ts";
+import { records, requests, sources, steps } from "../src/county-schema.ts";
+import { transformConsumerId } from "../src/input-state.ts";
 import type { SourceProgress } from "../src/source-worker.ts";
 import {
   buildGroupCar,
@@ -3062,6 +3067,45 @@ test("a mortgage group without its CAR waits for a backup", async (t) => {
   await publish();
 });
 
+/** A downloaded record, as openYears finds it. */
+function addRecord(
+  county: ReturnType<typeof openCountyDb>,
+  runId: string,
+  status: "completed" | "rejected",
+  archiveId = "s-" + runId,
+) {
+  county
+    .insert(records)
+    .values({
+      archiveId,
+      kind: "source",
+      configCommit: COMMIT_A,
+      sourceId: "assessor",
+      runId,
+      recordKey: runId,
+      location: archiveId,
+      sha256: "0",
+      bytes: 1,
+      registeredAt: 1,
+    })
+    .run();
+  county
+    .insert(steps)
+    .values({
+      archiveId,
+      configCommit: COMMIT_A,
+      consumerId: transformConsumerId("parcels", "property"),
+      kind: "transform",
+      datasetId: "parcels",
+      transformId: "property",
+      publicationGroup: "Mortgage",
+      status,
+      attempts: 1,
+      updatedAt: 1,
+    })
+    .run();
+}
+
 /** One mortgage of each year, published and merged, and the public index. */
 async function publishedYears(t: TestContext) {
   const p = await mortgages(t);
@@ -3097,24 +3141,19 @@ async function publishedYears(t: TestContext) {
   return { ...p, cid: last!.cid, index, lacks, day, county, mining };
 }
 
-test("the documents of finished years go once their packages were read back", async (t) => {
+test("the documents of finished years go once their upload is confirmed", async (t) => {
   const p = await publishedYears(t);
-  const { compact, uploads, lacks, day, dir, seed, publish, merge } = p;
+  const { compact, uploads, lacks, dir, seed, publish, merge } = p;
   const link = join(dir, "out", "pinal-mortgage.car");
-  await compact();
-  assert.deepEqual([uploads, await lacks()], [[], []]);
-
-  day();
   assert.ok(existsSync(link));
   await compact();
-  assert.deepEqual([uploads, await lacks()], [["read 2022"], ["2022"]]);
+  assert.deepEqual([uploads, await lacks()], [[], ["2022"]]);
   // With a second name the old file would keep its space.
   assert.ok(!existsSync(link));
   // The oldest year can still grow, and the last one is not over.
   await compact();
   await compact();
-  assert.deepEqual(uploads, ["read 2022", "read 2023"]);
-  assert.deepEqual(await lacks(), ["2022", "2023"]);
+  assert.deepEqual([uploads, await lacks()], [[], ["2022", "2023"]]);
 
   // A build goes on from such a CAR.
   await seed("a", "9999-2=two");
@@ -3130,10 +3169,26 @@ test("the documents of finished years go once their packages were read back", as
   await merge(late.pending!.pr);
   await compact();
   assert.deepEqual(sentYears(uploads).slice(2), []);
+  assert.deepEqual(await lacks(late.pending!.cid), ["2022", "2023"]);
+});
+
+test("a year with rejected records stays, unless the node may delete it", async (t) => {
+  const { compact, lacks, county, cfg } = await publishedYears(t);
+  addRecord(county, "2022-05-10-backfill-1", "rejected");
+  await compact();
+  await compact();
+  assert.deepEqual(await lacks(), ["2023"]);
+  const garbageCollection = {
+    ...garbageCollectionConfig({}),
+    dropYearsWithRejected: true,
+  };
+  Object.assign(cfg, { garbageCollection });
+  await compact();
+  assert.deepEqual(await lacks(), ["2022", "2023"]);
 });
 
 test("the documents of a year stay while the county still works on it", async (t) => {
-  const { compact, uploads, lacks, day, county, mining, faults } =
+  const { compact, lacks, day, county, mining, faults } =
     await publishedYears(t);
   const progress = { mode: "list", cursor: "2020-12-31" } as const;
   const failed = {
@@ -3151,20 +3206,20 @@ test("the documents of a year stay while the county still works on it", async (t
   day();
   await compact();
   // The next year does not wait for it.
-  assert.deepEqual([uploads, await lacks()], [["read 2023"], ["2023"]]);
+  assert.deepEqual(await lacks(), ["2023"]);
   await compact();
   await compact();
   day();
   await compact();
-  assert.deepEqual([uploads, await lacks()], [["read 2023"], ["2023"]]);
+  assert.deepEqual(await lacks(), ["2023"]);
   assert.deepEqual(kept(), [
     "[publish] 04021~mortgage: the documents of 2022 stay: days of assessor have to be listed again",
   ]);
 
-  // Work that comes up during the hours of reading counts too.
+  // Work that comes up while the smaller CAR is made counts too.
   mining("assessor", progress);
   faults.before = async (command, args) => {
-    if (command !== "upload" || !args.includes("--read-back")) return;
+    if (command !== "hash" || !args.includes("--drop-sources")) return;
     county
       .insert(requests)
       .values({
@@ -3184,17 +3239,15 @@ test("the documents of a year stay while the county still works on it", async (t
   assert.deepEqual(await lacks(), ["2023"]);
   county.delete(requests).run();
   await compact();
-  assert.deepEqual(uploads, ["read 2023", "read 2022"]);
   assert.deepEqual(await lacks(), ["2022", "2023"]);
 });
 
 test("documents stay until everything proves that Atlas has them", async (t) => {
   const p = await publishedYears(t);
-  const { compact, uploads, lacks, day, index, cfg, faults, seed, atlas } = p;
-  const stays = async (why: string, read: string[] = []) => {
-    uploads.length = 0;
+  const { compact, lacks, day, index, cfg, seed, atlas } = p;
+  const stays = async (why: string) => {
     await compact();
-    assert.deepEqual([uploads, await lacks()], [read, []], why);
+    assert.deepEqual(await lacks(), [], why);
   };
   day();
   index.cid = "bafkreibefore";
@@ -3216,19 +3269,13 @@ test("documents stay until everything proves that Atlas has them", async (t) => 
   await stays("the node may still go back to the release before");
   uptime.mock.mockImplementation(() => 3600);
 
-  faults.before = async (command) => {
-    if (command === "upload") throw Error("HTTP 504");
-  };
-  await stays("the package cannot be read");
-  delete faults.before;
-  day();
   await seed("a", "9999-2=two");
   await p.publish();
   await stays("a proposal is open");
 });
 
 test("a node that stops before the old CAR is replaced goes on with it", async (t) => {
-  const { cid, dir, compact, uploads, lacks, day } = await publishedYears(t);
+  const { cid, dir, compact, lacks, day } = await publishedYears(t);
   day();
   const car = join(dir, "cars", cid + ".car");
   const before = await readFile(car);
@@ -3251,14 +3298,14 @@ test("a node that stops before the old CAR is replaced goes on with it", async (
   await assert.rejects(stopped, /stopped/);
   assert.deepEqual(await readFile(car), before);
   assert.deepEqual(catalog.missingYears(), [year]);
-  // Reading it once more does not bring the documents back.
-  await catalog.markYear(year, root, "reading", Date.now());
+  // A failure after that does not bring the documents back.
+  await catalog.markYear(year, root, "failed", 0);
   assert.deepEqual(catalog.missingYears(), [year]);
   await catalog.close();
   assert.deepEqual(await readMissingYears(dir), [year]);
   assert.deepEqual(await carNames(dir), [cid]);
   await compact();
-  assert.deepEqual([uploads, await lacks()], [["read " + year], [year]]);
+  assert.deepEqual(await lacks(), [year]);
 });
 
 test("an elephant-cli from before this option takes no CAR without documents", async () => {
@@ -3273,62 +3320,59 @@ test("an elephant-cli from before this option takes no CAR without documents", a
   assert.ok((await cli(["hash", "--input-list", "x"])).ok);
 });
 
-test("a package that could not be read back is tried again a day later", async (t) => {
-  const { compact, uploads, lacks, day, faults } = await publishedYears(t);
-  let tries = 0;
-  faults.before = async (command) => {
-    if (command !== "upload") return;
-    tries++;
-    throw Error("HTTP 504");
-  };
-  day();
-  await compact();
-  assert.equal(tries, 1);
-  // The next year does not wait for it.
-  await compact();
-  await compact();
-  assert.equal(tries, 2);
-  delete faults.before;
-  day();
-  await compact();
-  assert.deepEqual([uploads, await lacks()], [["read 2022"], ["2022"]]);
-});
-
-test("a year whose documents cannot be deleted is not read back again and again", async (t) => {
+test("a year that could not be deleted is tried again a day later", async (t) => {
   const { compact, uploads, lacks, day, faults } = await publishedYears(t);
   const drops: string[] = [];
-  let works = 0;
   faults.before = async (command, args) => {
     if (command !== "hash" || !args.includes("--drop-sources")) return;
     drops.push(cliFlag(args, "--drop-sources"));
-    if (works-- <= 0) throw Error("Insufficient disk space");
+    throw Error("Insufficient disk space");
   };
-  // The trial fails, so nothing is read. Each year is tried once a day.
-  day();
-  for (let i = 0; i < 4; i++) await compact();
-  assert.deepEqual([drops, uploads], [["2022", "2023"], []]);
-
-  // Only the deletion after the reading fails.
-  day();
-  drops.length = 0;
-  works = 1;
-  await compact();
-  assert.deepEqual([drops, uploads], [["2022", "2022"], ["read 2022"]]);
-  for (let i = 0; i < 6; i++) {
+  // The next year does not wait for it.
+  for (let i = 0; i < 2; i++) {
     day();
     drops.length = 0;
-    for (let n = 0; n < 3; n++) await compact();
-    assert.deepEqual([drops, uploads], [["2023"], ["read 2022"]]);
+    for (let n = 0; n < 4; n++) await compact();
+    assert.deepEqual(drops, ["2022", "2023"]);
   }
   assert.deepEqual(await lacks(), []);
-
   delete faults.before;
   day();
   await compact();
-  assert.deepEqual(
-    [uploads, await lacks()],
-    [["read 2022", "read 2022"], ["2022"]],
+  assert.deepEqual([uploads, await lacks()], [[], ["2022"]]);
+});
+
+test("a change that waits keeps only its own year", async (t) => {
+  const p = await publishedYears(t);
+  const { compact, lacks, dir, run, seed, faults, publish, county } = p;
+  const said = t.mock.method(console, "log", () => {});
+  await seed("late", "2022-05-10-recent-1=late");
+  // The publisher takes it, and then has no CAR with it.
+  faults.before = async (command, args) => {
+    if (command === "hash" && !args.includes("--drop-sources"))
+      throw Error("cut off");
+  };
+  assert.match((await run()).error!, /cut off/);
+  const catalog = (await SharedPublisherCatalog.open(dir))!;
+  assert.equal(await catalog.changedInputs(), 1);
+  const [source, ...others] = await catalog.changedSources();
+  assert.deepEqual(others, []);
+  await catalog.close();
+  addRecord(county, "2022-05-10-recent-1", "completed", source);
+
+  for (let i = 0; i < 3; i++) await compact();
+  assert.deepEqual(await lacks(), ["2023"]);
+  assert.ok(
+    said.mock.calls.some(({ arguments: [line] }) =>
+      /documents of 2022 stay: outputs are not in the CAR/.test(String(line)),
+    ),
   );
+
+  // The next build still takes it in.
+  delete faults.before;
+  const { pending } = await publish();
+  assert.match(await readCar(dir, pending!.cid), /2022-05-10-recent-1=late/);
+  assert.deepEqual(await lacks(pending!.cid), ["2023"]);
 });
 
 test("another publisher's packages are replaced only by name", async (t) => {

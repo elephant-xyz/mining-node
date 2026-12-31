@@ -1,7 +1,7 @@
 // Which recording years a county still works on. The documents of such a year
 // must stay on this machine: each mortgage that comes later would download the
 // whole year again.
-import { and, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { isCurrentVersion, readAside, type CountyDb } from "./county-db.ts";
 import type { CountyPlan } from "./county-plan.ts";
 import {
@@ -52,15 +52,23 @@ function openDays(sourceId: string, p: SourceProgress): OpenYear {
 
 /**
  * Looks at everything between the listing of a day and the CAR. Work whose year
- * is not known keeps all years open. A rejected record counts as done: only new
- * scripts can change that, and they make its step ready again.
+ * is not known keeps all years open. With `withRejected` a rejected record counts
+ * as done: only new scripts can change that, and they make its step ready again.
  */
 export async function openYears(
   db: CountyDb,
   plan: CountyPlan,
   group: string,
-  /** How many outputs the publisher has taken, and of which version. */
-  taken: { activePin?: string | null; pinCursor: number },
+  /**
+   * How many outputs the publisher has taken, of which version, and the input
+   * archives of those that its CAR does not have yet.
+   */
+  taken: {
+    activePin?: string | null;
+    pinCursor: number;
+    waiting: string[];
+    withRejected: boolean;
+  },
 ): Promise<OpenYear> {
   const { configCommit } = plan;
   const transforms = plan.publications[group] ?? [];
@@ -96,6 +104,21 @@ export async function openYears(
     ),
     ...datasets.map(assembleConsumerId),
   ];
+  const stepsWhere = (status: SQL) =>
+    readAside<[string | null]>(
+      db,
+      db
+        .selectDistinct({ run: records.runId })
+        .from(steps)
+        .leftJoin(records, eq(records.archiveId, steps.archiveId))
+        .where(
+          and(
+            eq(steps.configCommit, configCommit),
+            inArray(steps.consumerId, consumers),
+            status,
+          ),
+        ),
+    );
   const waiting: [string, Promise<[string | null][]>][] = [
     [
       "records have to be downloaded",
@@ -118,19 +141,8 @@ export async function openYears(
     ],
     [
       "records have to be transformed",
-      readAside(
-        db,
-        db
-          .selectDistinct({ run: records.runId })
-          .from(steps)
-          .leftJoin(records, eq(records.archiveId, steps.archiveId))
-          .where(
-            and(
-              eq(steps.configCommit, configCommit),
-              inArray(steps.consumerId, consumers),
-              notInArray(steps.status, ["completed", "skipped", "rejected"]),
-            ),
-          ),
+      stepsWhere(
+        notInArray(steps.status, ["completed", "skipped", "rejected"]),
       ),
     ],
     [
@@ -168,7 +180,22 @@ export async function openYears(
           ),
       ),
     ],
+    [
+      "outputs are not in the CAR yet",
+      readAside(
+        db,
+        db
+          .selectDistinct({ run: records.runId })
+          .from(sql`json_each(${JSON.stringify(taken.waiting)}) AS waiting`)
+          .leftJoin(records, sql`${records.archiveId} = waiting.value`),
+      ),
+    ],
   ];
+  if (!taken.withRejected)
+    waiting.push([
+      "records were rejected",
+      stepsWhere(eq(steps.status, "rejected")),
+    ]);
   const found = await Promise.all(waiting.map(([, rows]) => rows));
   for (const [i, [why]] of waiting.entries()) {
     const years = new Set(found[i].map(([run]) => run && yearOf(run)));
