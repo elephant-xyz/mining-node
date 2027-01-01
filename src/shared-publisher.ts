@@ -70,6 +70,7 @@ import {
 import { publications } from "./county-schema.ts";
 import { canonicalCounty, resolveCounty } from "./fips.ts";
 import { assertFips, clampPage, type CanonicalCounty } from "./input-state.ts";
+import { ipfsApi, isLocalApi } from "./ipfs.ts";
 import {
   Blocked,
   publishTimeouts,
@@ -961,6 +962,9 @@ export function sharedPublisher(deps: {
           const page = await atlas.page(publish.atlasRepo, atlasPath, true);
           return page?.groups?.[gKey]?.cid;
         },
+        served: (cids) =>
+          (deps.areOnIpfs ?? areOnIpfs)(cids, publish.carBaseline?.gateway),
+        ownIpfs: isLocalApi(ipfsApi()),
         check: () => checkCleanup(assignment),
         stopping: deps.stopping,
       });
