@@ -68,9 +68,9 @@ export function yearToDrop(
 
 /**
  * Deletes the scanned documents of one finished year from the newest CAR. Before
- * that, the public Atlas must name its package, which confirms the upload, and
- * nothing of that year may wait. What waits for another year stays out of it:
- * the next build takes it in as before.
+ * that, the Atlas must name its package, IPFS must serve it, and nothing of that
+ * year may wait. What waits for another year stays out of it: the next build
+ * takes it in as before.
  */
 export async function dropPublishedYear(o: {
   catalog: SharedPublisherCatalog;
@@ -89,6 +89,10 @@ export async function dropPublishedYear(o: {
   kept: (why: string) => void;
   /** What the Atlas repository has for the group now. */
   listed: () => Promise<string | undefined>;
+  /** Whether IPFS serves the root of each of these. */
+  served: (cids: string[]) => Promise<boolean>;
+  /** Uploads stay on this machine until the Atlas has copied them. */
+  ownIpfs: boolean;
   /** Throws if the settings or the owner of the group have changed. */
   check: () => Promise<void>;
   signal?: AbortSignal;
@@ -112,11 +116,13 @@ export async function dropPublishedYear(o: {
   const cars = join(o.work, "cars");
   const car = join(cars, cid + ".car");
   if (!(await lstatOrNull(car))?.isFile()) return;
-  if (
-    (await o.listed()) !== list ||
-    (await indexedCid(o.fips, o.groupKey)) !== list
-  )
-    return;
+  if ((await o.listed()) !== list) return;
+  if (!(await o.served([list, root])))
+    return o.kept(`${year} stay: IPFS does not serve their package`);
+  // A hosted service has pinned all of a package before its upload ends. The
+  // index would only repeat that, hours later: it waits for other counties.
+  if (o.ownIpfs && (await indexedCid(o.fips, o.groupKey)) !== list)
+    return o.kept(`${year} stay: the public Atlas does not have them yet`);
 
   const before = await freeDiskBytes(cars);
   let refused = false;

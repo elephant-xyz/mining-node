@@ -3300,20 +3300,23 @@ function addRecord(
     .run();
 }
 
-/** One mortgage of each year, published and merged, and the public index. */
+/** One mortgage of each year, published and merged, and what IPFS serves. */
 async function publishedYears(t: TestContext) {
   const p = await mortgages(t);
   t.mock.method(process, "uptime", () => 3600);
   // As the fakes count, "9999" is the only year that is not over.
   for (const year of ["2021", "2022", "2023", "9999"])
     await p.seed(year, `${year}-1=one`);
-  const index = { cid: undefined as string | undefined, asked: 0 };
-  t.mock.method(globalThis, "fetch", async (url: string) => {
-    assert.match(url, /\/ipns\/k51\w+\?format=raw$/);
-    index.asked++;
-    const cid = index.cid ?? p.listed().cid;
-    const groups = { mortgage: { cid } };
-    return Response.json({ counties: [{ fips: "04021", groups }] });
+  const ipfs = { lacks: undefined as string | undefined, asked: [""] };
+  p.hooks.onIpfs = (cids) => {
+    ipfs.asked = [...cids];
+    return !cids.includes(ipfs.lacks!);
+  };
+  const before = process.env.IPFS_API;
+  process.env.IPFS_API = "https://rpc.filebase.io";
+  t.after(() => {
+    if (before === undefined) delete process.env.IPFS_API;
+    else process.env.IPFS_API = before;
   });
   const { last } = await p.merge((await p.publish()).pending!.pr);
   p.uploads.length = 0;
@@ -3332,7 +3335,7 @@ async function publishedYears(t: TestContext) {
       })
       .run();
   mining("assessor", { mode: "list", cursor: "2020-12-31" });
-  return { ...p, cid: last!.cid, index, lacks, day, county, mining };
+  return { ...p, cid: last!.cid, ipfs, lacks, day, county, mining };
 }
 
 test("the documents of finished years go once their upload is confirmed", async (t) => {
@@ -3436,18 +3439,24 @@ test("the documents of a year stay while the county still works on it", async (t
   assert.deepEqual(await lacks(), ["2022", "2023"]);
 });
 
-test("documents stay until everything proves that Atlas has them", async (t) => {
+test("documents stay until everything proves that they are on IPFS", async (t) => {
   const p = await publishedYears(t);
-  const { compact, lacks, day, index, cfg, seed, atlas } = p;
-  const stays = async (why: string) => {
+  const { compact, lacks, day, ipfs, cfg, seed, atlas, listed } = p;
+  const stays = async (why: string, cid?: string) => {
     await compact();
-    assert.deepEqual(await lacks(), [], why);
+    assert.deepEqual(await lacks(cid), [], why);
   };
   day();
-  index.cid = "bafkreibefore";
-  await stays("the public index has the list before");
-  assert.ok(index.asked);
-  index.cid = undefined;
+  const list = listed().cid;
+  const root = fakePackages(
+    "2021-1=one,2022-1=one,2023-1=one,9999-1=one",
+  )[2022];
+  for (const cid of [list, root]) {
+    ipfs.lacks = cid;
+    await stays("IPFS does not serve " + cid);
+    assert.deepEqual(ipfs.asked, [list, root]);
+  }
+  ipfs.lacks = undefined;
 
   const page = atlas.pages.get(PAGE)!;
   const mortgage = page.groups.mortgage;
@@ -3464,8 +3473,25 @@ test("documents stay until everything proves that Atlas has them", async (t) => 
   uptime.mock.mockImplementation(() => 3600);
 
   await seed("a", "9999-2=two");
-  await p.publish();
-  await stays("a proposal is open");
+  const { pending } = await p.publish();
+  await stays("a proposal is open", pending!.cid);
+});
+
+test("on the node's own IPFS node documents stay until the public Atlas has them", async (t) => {
+  const { compact, lacks, listed } = await publishedYears(t);
+  process.env.IPFS_API = "http://127.0.0.1:5001";
+  let cid = "bafkreibefore";
+  const asked = t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.match(url, /\/ipns\/k51\w+\?format=raw$/);
+    const groups = { mortgage: { cid } };
+    return Response.json({ counties: [{ fips: "04021", groups }] });
+  });
+  await compact();
+  assert.deepEqual(await lacks(), []);
+  assert.equal(asked.mock.callCount(), 1);
+  cid = listed().cid;
+  await compact();
+  assert.deepEqual(await lacks(), ["2022"]);
 });
 
 test("a node that stops before the old CAR is replaced goes on with it", async (t) => {
