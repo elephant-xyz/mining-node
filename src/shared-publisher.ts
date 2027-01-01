@@ -1421,7 +1421,9 @@ export function sharedPublisher(deps: {
         return true;
       };
       const settled = !meta.pending && !attempts.length && last;
-      if (settled && builds.isUnchecked(last)) {
+      // A group published before it had a record key goes through one build with
+      // it, as only such a build lets its ZIPs go.
+      if (settled && (builds.isUnchecked(last) || builds.isFull(last.cid))) {
         kept = await hasKeptZips(catalog, work);
         if (!kept && !(input.changedCount ?? (await catalog.changedInputs())))
           await builds.finish(last);
@@ -2828,8 +2830,13 @@ export function sharedPublisher(deps: {
           const changes = await catalog.changedInputs();
           // Up to v0.1.281 a CAR could lack a change that its snapshot names.
           // The ZIPs that are left of it are therefore built in once more.
+          // The same goes for a first build with a record key and no new ZIPs.
           const unchecked =
-            !newest && meta.last && builds.isUnchecked(meta.last);
+            identity &&
+            !newest &&
+            meta.last &&
+            (builds.isUnchecked(meta.last) ||
+              (!changes && builds.isFull(meta.last.cid)));
           const recheck = unchecked && cleanup;
           let rechecked = 0;
           // Nothing proves that the CAR has these, so their ZIPs stay.
