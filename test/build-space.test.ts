@@ -7,7 +7,12 @@ import {
   type PublicationStorage,
 } from "../src/build-space.ts";
 import { availableBytesAt } from "../src/disk-pressure.ts";
-import { Blocked, elephantCli, keepFree } from "../src/mortgage-publish.ts";
+import {
+  Blocked,
+  elephantCli,
+  keepFree,
+  stepTimeoutMs,
+} from "../src/mortgage-publish.ts";
 import { NO_ROOM, noRoom, tmpRoot } from "./shared-input-harness.ts";
 
 /** An executable that answers like elephant-cli and logs each call. */
@@ -136,4 +141,15 @@ test("a build takes new ZIPs for half of the free space above the reserve", asyn
   assert.equal(await buildInputBytes(root, free, undefined), 5e9);
   assert.equal(await buildInputBytes(root, free, 3), 3e9);
   assert.equal(await buildInputBytes(root, free, false), Infinity);
+});
+
+test("a command that reads a whole CAR may take longer than an hour", () => {
+  const hours = (...args: string[]) => stepTimeoutMs(args) / 3_600_000;
+  assert.equal(hours("hash", "--base-car", "a.car"), 6);
+  assert.equal(hours("export-tables", "a.car"), 6);
+  assert.equal(hours("validate", "a.car", "--output-csv", "a.csv"), 6);
+  assert.equal(hours("validate", "a.car.zst"), 6);
+  assert.equal(hours("validate", "a.zip"), 1);
+  assert.equal(hours("validate"), 1);
+  assert.equal(hours("transform", "--input-zip", "a.zip"), 1);
 });

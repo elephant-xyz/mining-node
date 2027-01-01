@@ -77,9 +77,21 @@ export type Cli = (
   timeoutMs?: number,
   env?: NodeJS.ProcessEnv,
 ) => Promise<{ ok: boolean; report: unknown }>;
+/**
+ * How long a command may take. One that reads a whole CAR needs more than an
+ * hour once the CAR has the documents of 100,000 mortgages.
+ */
+export function stepTimeoutMs([command, input]: readonly string[]) {
+  const wholeCar =
+    command === "hash" ||
+    command === "export-tables" ||
+    (command === "validate" && /\.car(\.zst)?$/.test(input));
+  return (wholeCar ? 6 : 1) * 3_600_000;
+}
+
 export function elephantCli(binary: string): Cli {
   const run = promisify(execFile);
-  return async (args, timeoutMs = 3600000, env) => {
+  return async (args, timeoutMs = stepTimeoutMs(args), env) => {
     // An upload to this machine's Kubo needs that node running: report it as
     // blocked rather than as a failed upload.
     if (args[0] === "upload") await checkLocalIpfs({ ...process.env, ...env });

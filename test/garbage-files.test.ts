@@ -1049,12 +1049,14 @@ test("CAR recovery scratch expires under the publisher lock without touching con
     `.tmp-${id}.car.zst`,
     `.validate-${id}.csv`,
     `.retired-${id}.tmp`,
+    ".tmp63TIq5",
   ];
   const keep = [
     "root.car",
     "pending.car",
     ".retired.json",
     ".unrecognized.tmp",
+    ".tmp-notes",
   ];
   for (const name of [...expired, ...keep])
     await putFile(join(cars, name), "content", NOW - HOUR);
