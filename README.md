@@ -810,7 +810,7 @@ Mortgage CARs contain the scanned documents, so they can have more than 100 GB, 
 - None of its records were rejected, unless `garbageCollection.dropYearsWithRejected: true` is set. Then rejected records count as done. If a later script accepts them, the node downloads the documents of that year from IPFS once and uploads the year again with the new ones.
 - No proposal is open, and no change to a mortgage of that year waits. Changes to other years can wait: the next build takes them in.
 - Its upload is confirmed: the Atlas repository names the current list of packages, and a gateway serves that list and the root of the year's package. On a hosted service such as Filebase this is enough, as an upload ends only once the service has pinned the whole package. A node that uploads to its own Kubo also waits until the public Atlas index names the list, because until then the only copy is on this machine. The node does not read the documents back.
-- The new CAR has the same root and passes `validate`. Only then does it replace the old one. If this fails, nothing is deleted and the node tries that year again a day later.
+- The new CAR has the same root and passes `validate`. Only then does it replace the old one. If this fails, nothing is deleted and the node tries that year again a day later. Each of the two steps may take six hours, as does every step that reads a whole CAR.
 
 If a mortgage of such a year changes later, the node first downloads the other documents of that year again, because a package goes up as a whole. That needs the space of one year until the upload has ended. The new documents then stay until the year qualifies again.
 

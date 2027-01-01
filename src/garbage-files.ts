@@ -74,8 +74,10 @@ const GROUP_KEY_RE = /^[a-z0-9_]+$/;
 const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const TRANSFORM_ATTEMPT_RE = new RegExp(`^[sa]-[0-9a-f]{64}-${UUID_RE}$`, "i");
 const MATERIALIZE_TMP_RE = new RegExp(`^\\.materialize-${UUID_RE}$`, "i");
+// An elephant-cli that is stopped leaves its own temporary file, `.tmp` and six
+// letters or digits. It can share its blocks with a CAR, whose space then stays taken.
 const CAR_TEMP_RE = new RegExp(
-  `^\\.(?:(?:download|tmp)-${UUID_RE}\\.car(?:\\.zst)?|validate-${UUID_RE}\\.csv|retired-${UUID_RE}\\.tmp)$`,
+  `^\\.(?:(?:download|tmp)-${UUID_RE}\\.car(?:\\.zst)?|tmp[a-z0-9]{6}|validate-${UUID_RE}\\.csv|retired-${UUID_RE}\\.tmp)$`,
   "i",
 );
 const LOCK_TMP_RE = new RegExp(`^\\.lock\\.${UUID_RE}$`, "i");
