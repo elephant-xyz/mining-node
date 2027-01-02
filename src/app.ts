@@ -8,6 +8,7 @@ const [
   { bringDashboard },
   { installLauncher },
   { runtimePorts, start },
+  { quickExit },
   { openSettings },
 ] = await Promise.all([
   import("node:path"),
@@ -15,6 +16,7 @@ const [
   import("./dashboard.ts"),
   import("./launcher.ts"),
   import("./main.ts"),
+  import("./quick-exit.ts"),
   import("./settings.ts"),
 ]);
 if (sharesSqliteLocks())
@@ -31,6 +33,8 @@ const app = await start({
 for (const sig of ["SIGTERM", "SIGINT"])
   process.once(sig, async () => {
     await app.close();
+    // The supervisor goes on after any exit. Without one, the exit code counts.
+    if (process.env.MINING_RELEASES) quickExit();
     process.exit(0);
   });
 // Under the supervisor, the folder of the releases is in the install root.
