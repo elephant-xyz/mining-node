@@ -197,6 +197,8 @@ async function makePublisher(
     protect?: string;
     /** Leaves `protected` out of the report. */
     silent?: boolean;
+    /** Orders the records of a build with record keys another way. */
+    reversed?: boolean;
     crashAt?: string;
     /** The step for which elephant-cli finds too little space. */
     fullAt?: string;
@@ -297,10 +299,9 @@ async function makePublisher(
       const added = records.size - prior;
       const updated = kept.length - added;
       if (faults.lose) records.delete(faults.lose);
-      await writeFile(
-        cliFlag(args, "--output-car"),
-        fakeCar([...records.values()].sort().join(","), lacks),
-      );
+      const sorted = [...records.values()].sort();
+      const text = (faults.reversed ? sorted.reverse() : sorted).join(",");
+      await writeFile(cliFlag(args, "--output-car"), fakeCar(text, lacks));
       return {
         ok: true,
         report: {
@@ -309,9 +310,7 @@ async function makePublisher(
             ? cliFlag(args, "--base-cid")
             : null,
           car: {
-            root:
-              "bagu" +
-              sha256([...records.values()].sort().join(",")).slice(0, 16),
+            root: "bagu" + sha256(text).slice(0, 16),
           },
           properties: changes.length,
           packed: packed.length,
@@ -1390,6 +1389,179 @@ for (const [what, damage] of [
     assert.deepEqual(await readdir(join(dir, "cars")), []);
     assert.ok((await stat(zips.a)).isFile());
   });
+
+for (const hasCar of [true, false])
+  test(`a group that gets its first record key is rebuilt once without new records ${hasCar ? "from its CAR" : "from its ZIPs"}`, async (t) => {
+    const { seed, run, atlas, inputs, zips, dir, liveCid } =
+      await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
+    if (hasCar) {
+      await mkdir(join(dir, "out"), { recursive: true });
+      await writeFile(join(dir, "out", "pinal-county.car"), "100=one,101=two");
+    }
+    const proposals = atlas.proposals.length;
+    const s = await run();
+    assert.equal(s.stage, "unchanged", s.error);
+    assert.equal(s.last!.cid, liveCid);
+    const all = ["100=one", "101=two"];
+    assert.deepEqual(inputs, hasCar ? [all] : [all, all]);
+    for (const zip of Object.values(zips)) assert.ok(!existsSync(zip));
+    assert.equal(await readCar(dir, liveCid), "100=one,101=two");
+
+    assert.equal((await run()).stage, "unchanged");
+    assert.equal(inputs.length, hasCar ? 1 : 2);
+    // The same records have the same CID here, so there is nothing to propose.
+    assert.equal(atlas.proposals.length, proposals);
+
+    await seed("c", "200=new");
+    const next = await run();
+    assert.equal(next.stage, "published", next.error);
+    assert.deepEqual(inputs.at(-1), ["200=new"]);
+    assert.equal(
+      await readCar(dir, next.pending!.cid),
+      "100=one,101=two,200=new",
+    );
+  });
+
+test("the first build with a record key is proposed once if its CID differs", async (t) => {
+  const { run, atlas, inputs, zips, dir, faults, liveCid } =
+    await publishedWithoutCar(t, { a: "100=one", b: "101=two" });
+  faults.reversed = true;
+  const proposals = atlas.proposals.length;
+  const s = await run();
+  assert.equal(s.stage, "published", s.error);
+  assert.notEqual(s.pending!.cid, liveCid);
+  assert.equal(await readCar(dir, s.pending!.cid), "101=two,100=one");
+  assert.equal(atlas.proposals.length, proposals + 1);
+  for (const zip of Object.values(zips)) assert.ok(!existsSync(zip));
+  const builds = inputs.length;
+  assert.equal((await run()).stage, "unchanged");
+  atlas.setPrStatus(s.pending!.pr, "merged");
+  const merged = await run();
+  assert.equal(merged.stage, "unchanged", merged.error);
+  assert.equal(merged.last!.cid, s.pending!.cid);
+  assert.equal(inputs.length, builds);
+  assert.equal(atlas.proposals.length, proposals + 1);
+});
+
+test("a first record key that two published records share deletes nothing", async (t) => {
+  const { run, zips, atlas } = await publishedWithoutCar(t, {
+    a: "100=one",
+    b: "100=two",
+  });
+  const proposals = atlas.proposals.length;
+  for (let i = 0; i < 2; i++) {
+    const s = await run();
+    assert.equal(s.stage, "failed");
+    assert.match(s.error!, /duplicate identity/);
+    for (const zip of Object.values(zips)) assert.ok(existsSync(zip));
+  }
+  assert.equal(atlas.proposals.length, proposals);
+});
+
+test("the first build with a record key keeps the ZIPs if it cannot finish or nothing may be deleted", async (t) => {
+  const { cfg, run, zips, inputs, faults, dir } = await publishedWithoutCar(t, {
+    a: "100=one",
+    b: "101=two",
+  });
+  await mkdir(join(dir, "out"), { recursive: true });
+  await writeFile(join(dir, "out", "pinal-county.car"), "100=one,101=two");
+  const kept = () => Object.values(zips).every((zip) => existsSync(zip));
+  keepZips(cfg);
+  assert.equal((await run()).stage, "unchanged");
+  assert.deepEqual(inputs, []);
+  Reflect.deleteProperty(cfg, "garbageCollection");
+  faults.fullAt = "hash+";
+  assert.match((await run()).error!, /Insufficient disk space/);
+  assert.ok(kept());
+  delete faults.fullAt;
+  faults.empty = "101=two";
+  const short = await run();
+  assert.equal(short.stage, "blocked", short.error);
+  assert.match(short.error!, /took 1 of 2/);
+  assert.ok(kept());
+  delete faults.empty;
+  const s = await run();
+  assert.equal(s.stage, "unchanged", s.error);
+  assert.ok(!Object.values(zips).some((zip) => existsSync(zip)));
+  assert.equal(await readCar(dir, s.last!.cid), "100=one,101=two");
+});
+
+test("the first build with a record key takes a record whose ZIP is lost from the CAR", async (t) => {
+  const { run, zips, dir, liveCid } = await publishedWithoutCar(t, {
+    a: "100=one",
+    b: "101=two",
+  });
+  await mkdir(join(dir, "out"), { recursive: true });
+  await writeFile(join(dir, "out", "pinal-county.car"), "100=one,101=two");
+  await rm(zips.b);
+  const s = await run();
+  assert.equal(s.stage, "unchanged", s.error);
+  assert.equal(await readCar(dir, liveCid), "100=one,101=two");
+  assert.ok(!existsSync(zips.a));
+});
+
+for (const all of [false, true])
+  test(`the first build with a record key keeps ${all ? "only damaged ZIPs and does nothing" : "a damaged ZIP and takes its record from the CAR"}`, async (t) => {
+    const { run, zips, dir, inputs, liveCid } = await publishedWithoutCar(t, {
+      a: "100=one",
+      b: "101=two",
+    });
+    await mkdir(join(dir, "out"), { recursive: true });
+    await writeFile(join(dir, "out", "pinal-county.car"), "100=one,101=two");
+    await writeFile(zips.b, "101=bad");
+    if (all) await writeFile(zips.a, "100=bad");
+    for (let i = 0; i < 2; i++) {
+      const s = await run();
+      assert.equal(s.stage, "unchanged", s.error);
+      assert.equal(s.last!.cid, liveCid);
+    }
+    assert.deepEqual(inputs, all ? [] : [["100=one"]]);
+    assert.equal(await readCar(dir, liveCid), "100=one,101=two");
+    assert.equal(existsSync(zips.a), all);
+    assert.equal(await readFile(zips.b, "utf8"), "101=bad");
+  });
+
+for (const what of ["missing", "damaged"] as const)
+  test(`no CAR is downloaded for a first record key alone (one ZIP ${what})`, async (t) => {
+    const { seed, run, zips, inputs } = await publishedWithoutCar(t, {
+      a: "100=one",
+      b: "101=two",
+    });
+    if (what === "missing") await rm(zips.b);
+    else await writeFile(zips.b, "101=bad");
+    for (let i = 0; i < 2; i++) {
+      const s = await run();
+      assert.equal(s.stage, "unchanged", s.error);
+    }
+    assert.deepEqual(inputs, []);
+    assert.ok(existsSync(zips.a));
+    // New records do need it.
+    await seed("c", "200=new");
+    assert.match((await run()).error!, /fetch failed/);
+  });
+
+test("a CAR of the old mortgage publisher is not downloaded without new records", async (t) => {
+  const { run, inputs } = await adoptedPublication(
+    t,
+    [],
+    async (root, cid) => {
+      const old = join(root, "publish", "pinal");
+      await mkdir(join(old, "loans", "2026-01-02-1"), { recursive: true });
+      await writeFile(
+        join(old, "loans", "2026-01-02-1", "transformed.zip"),
+        "1=loan",
+      );
+      await writeFile(
+        join(old, "last.json"),
+        JSON.stringify({ cid, keys: ["2026-01-02-1", "2026-01-02-2"] }),
+      );
+    },
+    "Mortgage",
+  );
+  const s = await run();
+  assert.equal(s.stage, "unchanged", s.error);
+  assert.deepEqual(inputs, []);
+});
 
 test("a catalog that lost a published record rebuilds nothing", async (t) => {
   const { seed, run, inputs, dir } = await publishedWithoutCar(t, {
