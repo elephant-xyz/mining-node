@@ -1500,6 +1500,69 @@ test("the first build with a record key takes a record whose ZIP is lost from th
   assert.ok(!existsSync(zips.a));
 });
 
+for (const all of [false, true])
+  test(`the first build with a record key keeps ${all ? "only damaged ZIPs and does nothing" : "a damaged ZIP and takes its record from the CAR"}`, async (t) => {
+    const { run, zips, dir, inputs, liveCid } = await publishedWithoutCar(t, {
+      a: "100=one",
+      b: "101=two",
+    });
+    await mkdir(join(dir, "out"), { recursive: true });
+    await writeFile(join(dir, "out", "pinal-county.car"), "100=one,101=two");
+    await writeFile(zips.b, "101=bad");
+    if (all) await writeFile(zips.a, "100=bad");
+    for (let i = 0; i < 2; i++) {
+      const s = await run();
+      assert.equal(s.stage, "unchanged", s.error);
+      assert.equal(s.last!.cid, liveCid);
+    }
+    assert.deepEqual(inputs, all ? [] : [["100=one"]]);
+    assert.equal(await readCar(dir, liveCid), "100=one,101=two");
+    assert.equal(existsSync(zips.a), all);
+    assert.equal(await readFile(zips.b, "utf8"), "101=bad");
+  });
+
+for (const what of ["missing", "damaged"] as const)
+  test(`no CAR is downloaded for a first record key alone (one ZIP ${what})`, async (t) => {
+    const { seed, run, zips, inputs } = await publishedWithoutCar(t, {
+      a: "100=one",
+      b: "101=two",
+    });
+    if (what === "missing") await rm(zips.b);
+    else await writeFile(zips.b, "101=bad");
+    for (let i = 0; i < 2; i++) {
+      const s = await run();
+      assert.equal(s.stage, "unchanged", s.error);
+    }
+    assert.deepEqual(inputs, []);
+    assert.ok(existsSync(zips.a));
+    // New records do need it.
+    await seed("c", "200=new");
+    assert.match((await run()).error!, /fetch failed/);
+  });
+
+test("a CAR of the old mortgage publisher is not downloaded without new records", async (t) => {
+  const { run, inputs } = await adoptedPublication(
+    t,
+    [],
+    async (root, cid) => {
+      const old = join(root, "publish", "pinal");
+      await mkdir(join(old, "loans", "2026-01-02-1"), { recursive: true });
+      await writeFile(
+        join(old, "loans", "2026-01-02-1", "transformed.zip"),
+        "1=loan",
+      );
+      await writeFile(
+        join(old, "last.json"),
+        JSON.stringify({ cid, keys: ["2026-01-02-1", "2026-01-02-2"] }),
+      );
+    },
+    "Mortgage",
+  );
+  const s = await run();
+  assert.equal(s.stage, "unchanged", s.error);
+  assert.deepEqual(inputs, []);
+});
+
 test("a catalog that lost a published record rebuilds nothing", async (t) => {
   const { seed, run, inputs, dir } = await publishedWithoutCar(t, {
     a: "100=one",

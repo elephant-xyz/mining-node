@@ -94,6 +94,8 @@ export type GatherInput = PublicationZips & {
   leave: ReadonlySet<string>;
   /** Whether to compare the hashes, not only the size of the ZIP. */
   verify: boolean;
+  /** With "unchanged": whether a damaged ZIP counts as missing. */
+  skipDamaged?: boolean;
 };
 
 /**
@@ -108,6 +110,14 @@ export async function gatherZips(
 ) {
   const { key, county, mode } = input;
   const isRecheck = mode === "unchanged";
+  const mayLack = (error: unknown) => {
+    if (!isRecheck) return false;
+    if (error instanceof MissingArtifact) return true;
+    if (!input.skipDamaged || !(error instanceof ArtifactIntegrityError))
+      return false;
+    console.error("Left out a damaged ZIP:", error.message);
+    return true;
+  };
   const artifacts = zipStore(input);
   let added = 0;
   let lines = "";
@@ -134,8 +144,7 @@ export async function gatherZips(
         const path = await artifacts.pathOf(entry.archive);
         await add(`${slotId}.zip`, path, entry.archive);
       } catch (error) {
-        if (isRecheck && error instanceof MissingArtifact)
-          return void missing.push(entry.workId);
+        if (mayLack(error)) return void missing.push(entry.workId);
         if (mode === "changes" && error instanceof MissingArtifact)
           throw new Blocked(
             `Missing changed ZIP for slot ${slotId} under ${entry.configCommit}. Restore the archive or make the record again.`,
@@ -151,8 +160,7 @@ export async function gatherZips(
       try {
         await add(`l-${name}`, await adoptedZipPath(work, name, rec), rec);
       } catch (error) {
-        if (isRecheck && error instanceof MissingArtifact)
-          return void missing.push("legacy/" + name);
+        if (mayLack(error)) return void missing.push("legacy/" + name);
         if (
           error instanceof MissingArtifact ||
           error instanceof ArtifactIntegrityError

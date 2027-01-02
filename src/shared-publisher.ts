@@ -2743,6 +2743,7 @@ export function sharedPublisher(deps: {
               leave: left,
               // These are deleted once they are in a CAR.
               verify: Boolean(identity),
+              skipDamaged: first,
             });
             if (mode === "unchanged") rechecked += added;
             for (const id of missing) unproven.add(id);
@@ -2830,13 +2831,25 @@ export function sharedPublisher(deps: {
           const changes = await catalog.changedInputs();
           // Up to v0.1.281 a CAR could lack a change that its snapshot names.
           // The ZIPs that are left of it are therefore built in once more.
+          const unproved =
+            !newest && meta.last && builds.isUnchecked(meta.last);
           // The same goes for a first build with a record key and no new ZIPs.
-          const unchecked =
+          // It only frees space: the published CAR has all records.
+          const first =
             identity &&
             !newest &&
-            meta.last &&
-            (builds.isUnchecked(meta.last) ||
-              (!changes && builds.isFull(meta.last.cid)));
+            !changes &&
+            meta.last?.snapshotHash === summary.snapshotHash &&
+            builds.isFull(meta.last.cid);
+          const unchecked = unproved || first;
+          const noBuild = (cid: string) => ({
+            ok: true as const,
+            action: "unchanged" as const,
+            records: summary.totalRecords,
+            snapshotHash: summary.snapshotHash,
+            cid,
+            pending: undefined as SharedPublishPending | undefined,
+          });
           const recheck = unchecked && cleanup;
           let rechecked = 0;
           // Nothing proves that the CAR has these, so their ZIPs stay.
@@ -2896,6 +2909,8 @@ export function sharedPublisher(deps: {
               !path && !newest && meta.last
                 ? await rebuildPublished(meta.last)
                 : undefined;
+            // That is no reason to download a CAR, which can take much space.
+            if (!path && !rebuilt && first) return noBuild(startCid);
             // Atlas has the packages, not the CAR they were read from.
             const own = catalog.packagedAs(startCid);
             if (!path && !rebuilt && (own || isRawCid(startCid)))
@@ -2968,6 +2983,7 @@ export function sharedPublisher(deps: {
             const list = join(out, "inputs.tsv");
             await listZips(list, mode);
             if (recheck) await listZips(list, "unchanged");
+            if (first && !rechecked) return null;
 
             return buildGroupCar({
               incremental: identity
@@ -3002,6 +3018,7 @@ export function sharedPublisher(deps: {
             throw error;
           };
           const built = await runBuild().catch(clearIfFull);
+          if (!built) return noBuild(baseCid!);
           const { car, records, delta } = built;
           const exportTables = () =>
             exportGroupCar({
